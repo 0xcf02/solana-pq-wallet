@@ -1,0 +1,27 @@
+# Rust / Solana
+/target/
+**/*-keypair.json
+*.so.tmp
+test-ledger/
+
+# Node
+node_modules/
+dist/
+.next/
+out/
+*.tsbuildinfo
+.turbo/
+.vercel/
+
+# Env and secrets
+.env
+.env.*
+!.env.example
+*.pem
+keys/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

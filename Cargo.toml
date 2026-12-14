@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/pq-xmss", "programs/pq-vault", "tests/litesvm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/0xcf02/solana-pq-vault"
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = 3
