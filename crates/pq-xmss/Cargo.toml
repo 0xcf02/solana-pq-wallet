@@ -1,0 +1,27 @@
+[package]
+name = "pq-xmss"
+description = "Merkle-Winternitz (XMSS-style WOTS+) primitives shared by the Solana PQ Vault program, tests and tooling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Key generation and signing. Never enabled for the on-chain program.
+signer = ["std"]
+std = []
+
+[target.'cfg(target_os = "solana")'.dependencies]
+solana-define-syscall = "5"
+
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(target_os, values("solana"))']
+
+[[example]]
+name = "vectors"
+required-features = ["signer"]
