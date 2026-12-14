@@ -1,0 +1,33 @@
+{
+  "name": "solana-pq-wallet-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Solana PQ Wallet mobile app (Expo / React Native, iOS and Android)",
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo start --android",
+    "ios": "expo start --ios",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && expo export --platform android --platform ios --output-dir dist",
+    "apk": "eas build -p android --profile preview"
+  },
+  "dependencies": {
+    "@0xcf02/solana-pq": "file:../../packages/sdk",
+    "@solana/web3.js": "^1.99.0",
+    "@types/react": "~19.3.0",
+    "buffer": "^6.0.3",
+    "expo": "^58.0.0",
+    "expo-clipboard": "~58.0.4",
+    "expo-secure-store": "~58.0.4",
+    "expo-status-bar": "~58.0.6",
+    "react": "19.3.0",
+    "react-native": "0.88.2",
+    "react-native-get-random-values": "^2.1.0",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-url-polyfill": "^4.0.0"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3"
+  }
+}

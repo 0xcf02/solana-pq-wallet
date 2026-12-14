@@ -1,0 +1,19 @@
+{
+  "expo": {
+    "name": "Solana PQ Wallet",
+    "slug": "solana-pq-wallet",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#07090d",
+    "ios": {
+      "bundleIdentifier": "xyz.cf02.solanapqwallet",
+      "supportsTablet": false
+    },
+    "android": {
+      "package": "xyz.cf02.solanapqwallet",
+      "backgroundColor": "#07090d"
+    },
+    "plugins": ["expo-secure-store"]
+  }
+}
