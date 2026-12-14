@@ -1,0 +1,136 @@
+//! Instruction handlers plus the shared post-quantum authorization step.
+//!
+//! Every PQ-authorized instruction starts with the same 668-byte header:
+//!
+//! | Offset | Size | Field        |
+//! |--------|------|--------------|
+//! | 0      | 4    | leaf (u32)   |
+//! | 4      | 8    | expiry_slot (u64, 0 = never expires) |
+//! | 12     | 560  | WOTS+ signature (35 x 16 bytes)      |
+//! | 572    | 96   | Merkle authentication path (6 x 16)  |
+//!
+//! followed by action-specific arguments.
+
+pub mod execute;
+pub mod initialize;
+pub mod rotate;
+pub mod transfer_sol;
+pub mod transfer_token;
+
+use crate::{
+    error::VaultError,
+    state::{VaultState, DISCRIMINATOR, OFF_DISC, OFF_VERSION, STATE_LEN, VERSION},
+    tag, WALLET_SEED,
+};
+use pinocchio::{
+    error::ProgramError,
+    sysvars::{clock::Clock, Sysvar},
+    AccountView, Address,
+};
+use pq_xmss::{message_digest, verify, AUTH_PATH_BYTES, LEAVES, SIG_BYTES};
+
+pub const AUTH_HEADER_LEN: usize = 4 + 8 + SIG_BYTES + AUTH_PATH_BYTES;
+
+pub struct AuthHeader<'a> {
+    pub leaf: u32,
+    pub expiry_slot: u64,
+    pub sig: &'a [u8; SIG_BYTES],
+    pub auth_path: &'a [u8; AUTH_PATH_BYTES],
+}
+
+/// Split instruction data into the PQ authorization header and the
+/// remaining action arguments.
+#[inline(always)]
+pub fn split_auth(data: &[u8]) -> Result<(AuthHeader<'_>, &[u8]), ProgramError> {
+    if data.len() < AUTH_HEADER_LEN {
+        return Err(VaultError::InvalidInstruction.into());
+    }
+    let (head, args) = data.split_at(AUTH_HEADER_LEN);
+    let leaf = u32::from_le_bytes(head[0..4].try_into().unwrap());
+    let expiry_slot = u64::from_le_bytes(head[4..12].try_into().unwrap());
+    let sig: &[u8; SIG_BYTES] = head[12..12 + SIG_BYTES].try_into().unwrap();
+    let auth_path: &[u8; AUTH_PATH_BYTES] = head[12 + SIG_BYTES..].try_into().unwrap();
+    Ok((AuthHeader { leaf, expiry_slot, sig, auth_path }, args))
+}
+
+/// Result of a successful authorization: what is needed to sign as the wallet.
+pub struct Authorized {
+    pub vault_id: [u8; 32],
+    pub wallet_bump: u8,
+}
+
+/// Verify a Merkle-Winternitz signature over the action and burn its leaf.
+///
+/// Checks, in order: state account ownership and layout, leaf range, the
+/// rotation-reserved leaf, expiry, the spent-leaf bitmask (replay
+/// protection), and finally the signature itself. The leaf is marked spent
+/// before any CPI runs (checks-effects-interactions).
+pub fn authorize(
+    program_id: &Address,
+    state: &mut AccountView,
+    action_tag: u8,
+    auth: &AuthHeader,
+    body: &[&[u8]],
+) -> Result<Authorized, ProgramError> {
+    if !state.owned_by(program_id) || !state.is_writable() {
+        return Err(VaultError::InvalidStateAccount.into());
+    }
+    let leaf = auth.leaf;
+    if leaf as usize >= LEAVES {
+        return Err(VaultError::InvalidLeafIndex.into());
+    }
+    if leaf as usize == LEAVES - 1 && action_tag != tag::ROTATE {
+        return Err(VaultError::ReservedLeaf.into());
+    }
+    if auth.expiry_slot != 0 && Clock::get()?.slot > auth.expiry_slot {
+        return Err(VaultError::SignatureExpired.into());
+    }
+
+    let state_key = *state.address();
+    let mut data = state.try_borrow_mut()?;
+    if data.len() != STATE_LEN || data[OFF_DISC] != DISCRIMINATOR || data[OFF_VERSION] != VERSION {
+        return Err(VaultError::InvalidStateAccount.into());
+    }
+    let mut st = VaultState(&mut data);
+
+    let bit = 1u64 << leaf;
+    let spent = st.spent();
+    if spent & bit != 0 {
+        return Err(VaultError::LeafAlreadySpent.into());
+    }
+
+    let digest = message_digest(
+        program_id.as_array(),
+        state_key.as_array(),
+        st.epoch(),
+        leaf,
+        auth.expiry_slot,
+        action_tag,
+        body,
+    )
+    .ok_or(VaultError::InvalidInstruction)?;
+
+    if !verify(&st.root(), &st.pub_seed(), leaf, &digest, auth.sig, auth.auth_path) {
+        return Err(VaultError::InvalidSignature.into());
+    }
+
+    st.set_spent(spent | bit);
+    st.set_actions(st.actions().saturating_add(1));
+    Ok(Authorized { vault_id: st.vault_id(), wallet_bump: st.wallet_bump() })
+}
+
+/// Check that `wallet` is the vault's wallet PDA (one SHA-256, no curve check
+/// needed because the bump was validated as canonical at initialization).
+#[inline(always)]
+pub fn check_wallet(
+    program_id: &Address,
+    wallet: &AccountView,
+    auth: &Authorized,
+) -> Result<(), ProgramError> {
+    let expected =
+        Address::derive_address(&[WALLET_SEED, &auth.vault_id], Some(auth.wallet_bump), program_id);
+    if wallet.address() != &expected {
+        return Err(VaultError::InvalidWalletAccount.into());
+    }
+    Ok(())
+}
