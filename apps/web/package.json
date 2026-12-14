@@ -1,0 +1,30 @@
+{
+  "name": "@solana-pq-wallet/web",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Solana PQ Wallet web hub and live Devnet playground",
+  "scripts": {
+    "sync-data": "node scripts/sync-data.mjs",
+    "dev": "npm run sync-data && next dev",
+    "build": "npm run sync-data && next build",
+    "start": "next start",
+    "typecheck": "npm run sync-data && tsc --noEmit"
+  },
+  "dependencies": {
+    "@0xcf02/solana-pq": "*",
+    "@solana/spl-token": "^0.4.14",
+    "@solana/web3.js": "^1.98.4",
+    "buffer": "^6.0.3",
+    "next": "^16.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "~5.9.3"
+  }
+}

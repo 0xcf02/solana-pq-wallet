@@ -1,0 +1,39 @@
+import type { Metadata } from 'next';
+import Link from 'next/link';
+import './globals.css';
+
+export const metadata: Metadata = {
+  title: 'Solana PQ Wallet: post-quantum smart wallet on Solana today',
+  description:
+    'A persistent, rotatable Merkle-Winternitz (XMSS) post-quantum smart wallet for Solana: Pinocchio program, TypeScript SDK, browser extension, mobile app and live Devnet playground.',
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body className="min-h-screen antialiased">
+        <header className="sticky top-0 z-20 border-b border-edge/70 bg-ink/80 backdrop-blur">
+          <nav className="mx-auto flex max-w-6xl items-center justify-between px-5 py-3">
+            <Link href="/" className="flex items-center gap-2 font-semibold">
+              <span className="grid h-7 w-7 place-items-center rounded-md bg-pq text-xs font-black text-ink">PQ</span>
+              Solana PQ Wallet
+            </Link>
+            <div className="flex items-center gap-5 text-sm text-mute">
+              <Link href="/#how" className="hover:text-pq">How it works</Link>
+              <Link href="/#benchmarks" className="hover:text-pq">Benchmarks</Link>
+              <Link href="/#download" className="hover:text-pq">Download</Link>
+              <Link href="/playground" className="btn-primary !py-1.5">Devnet playground</Link>
+              <a href="https://github.com/0xcf02/solana-pq-wallet" className="hover:text-pq" target="_blank" rel="noreferrer">
+                GitHub
+              </a>
+            </div>
+          </nav>
+        </header>
+        <main className="mx-auto max-w-6xl px-5 pb-24">{children}</main>
+        <footer className="border-t border-edge/70 py-8 text-center text-xs text-mute">
+          Solana PQ Wallet is experimental software deployed on Devnet. Not audited. Apache-2.0.
+        </footer>
+      </body>
+    </html>
+  );
+}

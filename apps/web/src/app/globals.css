@@ -1,0 +1,55 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-ink: #07090d;
+  --color-panel: #0e131b;
+  --color-edge: #1c2533;
+  --color-mute: #8a97ab;
+  --color-pq: #5eead4;
+  --color-pq-deep: #14b8a6;
+  --color-warn: #fbbf24;
+  --color-bad: #f87171;
+  --color-rot: #a78bfa;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html,
+body {
+  background: var(--color-ink);
+  color: #e6edf6;
+}
+
+body {
+  background-image:
+    radial-gradient(60rem 30rem at 80% -10%, rgba(94, 234, 212, 0.08), transparent),
+    radial-gradient(40rem 20rem at -10% 10%, rgba(167, 139, 250, 0.07), transparent);
+  background-attachment: fixed;
+}
+
+@utility card {
+  @apply rounded-2xl border border-edge bg-panel/80 p-5 backdrop-blur;
+}
+
+@utility btn {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-40;
+}
+
+@utility btn-primary {
+  @apply btn bg-pq text-ink hover:bg-pq-deep;
+}
+
+@utility btn-ghost {
+  @apply btn border border-edge text-slate-200 hover:border-pq/60 hover:text-pq;
+}
+
+@utility input {
+  @apply w-full rounded-lg border border-edge bg-ink px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-pq/70;
+}
+
+@utility label {
+  @apply mb-1 block text-xs uppercase tracking-wider text-mute;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}

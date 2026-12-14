@@ -1,0 +1,137 @@
+{
+  "cluster": "devnet",
+  "programId": "PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp",
+  "wallet": "EdHae6H3KUwTh3FaUhexWQZCBBBNZARuLdXhM5VV33Qe",
+  "state": "AaVRGAPzFwWujEu48cPBW1AM7msp8JNoeaH1Ce52mKvd",
+  "walletExplorer": "https://explorer.solana.com/address/EdHae6H3KUwTh3FaUhexWQZCBBBNZARuLdXhM5VV33Qe?cluster=devnet",
+  "mint": "76oKMxjbhy5VjGgNurughyukFfLAkTiNCUj88ZKuN9XH",
+  "recipient": "FDtJWuHt7szk2ceDLxANLKQiifbmhiDrYbdAE9YmZrmD",
+  "gasBurner": "2jzmPDgVEbQVV1FsXqBwC1u325LzNJMjaWEE3E7EwJSe",
+  "keygenMs": 62,
+  "signatureBytes": 560,
+  "authPathBytes": 96,
+  "final": {
+    "epoch": 1,
+    "actions": 7,
+    "spentBitmask": "1000000000000000000000000000000000000000000000000000000000000000",
+    "remainingLeaves": 62,
+    "root": "314fbd0a80ad5a4b5745f9f54dee74aa"
+  },
+  "ranAt": "2026-12-14T22:24:30.051Z",
+  "evidence": [
+    {
+      "step": "Fund ephemeral Ed25519 gas burner (fees only)",
+      "signature": "3MtvpYkbibPS1vuGMhTBhU7ueiKHhxGF96rGTrBxdjDPxAa6gZvtLTNVpgbFq8zHenCFCESDmpV59Pod8dcN19hn",
+      "explorer": "https://explorer.solana.com/tx/3MtvpYkbibPS1vuGMhTBhU7ueiKHhxGF96rGTrBxdjDPxAa6gZvtLTNVpgbFq8zHenCFCESDmpV59Pod8dcN19hn?cluster=devnet",
+      "ok": true
+    },
+    {
+      "step": "Initialize wallet (binds the persistent PDA to Merkle root #0)",
+      "signature": "3dS9nwnDSqvvgQ1pSMaC2orq4q1Pu87LakgW54sJYgqBL7qWoxZp3NXFx6PSHkxcz2rAhJUWApUeLkT9BQNVmQL5",
+      "explorer": "https://explorer.solana.com/tx/3dS9nwnDSqvvgQ1pSMaC2orq4q1Pu87LakgW54sJYgqBL7qWoxZp3NXFx6PSHkxcz2rAhJUWApUeLkT9BQNVmQL5?cluster=devnet",
+      "ok": true,
+      "txBytes": 269,
+      "computeUnits": 9023
+    },
+    {
+      "step": "Fund the wallet PDA with 0.1 SOL (plain transfer)",
+      "signature": "2pTCDe2RVuJ22QZEvu391iy52hWuSoR1yTduSdqgh4LYBZxHjZJnojTeSemxnHtSgNhrz6X4fi5ahgKdx7wftgBw",
+      "explorer": "https://explorer.solana.com/tx/2pTCDe2RVuJ22QZEvu391iy52hWuSoR1yTduSdqgh4LYBZxHjZJnojTeSemxnHtSgNhrz6X4fi5ahgKdx7wftgBw?cluster=devnet",
+      "ok": true
+    },
+    {
+      "step": "PQ transfer #1: 0.001 SOL",
+      "signature": "5UNGyXZuCRkSUVUqVXaipFkWVhKtYUZD5RSRyZVttzGphbDee5mK3RNR9RN6qsPJnvRj6RL4Eu4tZ9JDJQQaJJ2F",
+      "explorer": "https://explorer.solana.com/tx/5UNGyXZuCRkSUVUqVXaipFkWVhKtYUZD5RSRyZVttzGphbDee5mK3RNR9RN6qsPJnvRj6RL4Eu4tZ9JDJQQaJJ2F?cluster=devnet",
+      "ok": true,
+      "txBytes": 979,
+      "computeUnits": 44398,
+      "leaf": 0,
+      "epoch": 0
+    },
+    {
+      "step": "PQ transfer #2: 0.0005 SOL",
+      "signature": "2G4ANxdaBuL2Lx6nXBwKR4x9thfReedjzx9Zys7sFRsm8mzLZo4ipakcrWVN1cz7Djm8KF3m4nnvcY3t3XmZ4FCP",
+      "explorer": "https://explorer.solana.com/tx/2G4ANxdaBuL2Lx6nXBwKR4x9thfReedjzx9Zys7sFRsm8mzLZo4ipakcrWVN1cz7Djm8KF3m4nnvcY3t3XmZ4FCP?cluster=devnet",
+      "ok": true,
+      "txBytes": 979,
+      "computeUnits": 40534,
+      "leaf": 1,
+      "epoch": 0
+    },
+    {
+      "step": "PQ transfer #3: 0.00025 SOL",
+      "signature": "KnswYT4cA7RM6hyGrgb1XM9scVoj8GNsMMrN9j1E8t8ATv46iRasNqn2jQqvZRps75JWFCiuv4t5nMey8MpQU2z",
+      "explorer": "https://explorer.solana.com/tx/KnswYT4cA7RM6hyGrgb1XM9scVoj8GNsMMrN9j1E8t8ATv46iRasNqn2jQqvZRps75JWFCiuv4t5nMey8MpQU2z?cluster=devnet",
+      "ok": true,
+      "txBytes": 979,
+      "computeUnits": 36654,
+      "leaf": 2,
+      "epoch": 0
+    },
+    {
+      "step": "Replay attack: resubmit transfer #1 (expected LeafAlreadySpent)",
+      "signature": "3ZRZvR2rPNUtELKMprZBhesPLxA8oD5e2z7HemkM5bCrNukp9TJrjKo9CDNjLwjF2ALhxSx2NBVfYqSGae1zJGJN",
+      "explorer": "https://explorer.solana.com/tx/3ZRZvR2rPNUtELKMprZBhesPLxA8oD5e2z7HemkM5bCrNukp9TJrjKo9CDNjLwjF2ALhxSx2NBVfYqSGae1zJGJN?cluster=devnet",
+      "ok": true,
+      "txBytes": 979,
+      "error": "LeafAlreadySpent (0x2)",
+      "note": "expected failure"
+    },
+    {
+      "step": "Tampered intent: forged leaf + amount (expected InvalidSignature)",
+      "signature": "5uPJHAjKdZej6Wn9eMcmPvsZ8XotSnT49BckZNzyo6LEjGHjJkFejSwpCxcMPdoTAdUKH3wj58UbP8PAuj2AHQou",
+      "explorer": "https://explorer.solana.com/tx/5uPJHAjKdZej6Wn9eMcmPvsZ8XotSnT49BckZNzyo6LEjGHjJkFejSwpCxcMPdoTAdUKH3wj58UbP8PAuj2AHQou?cluster=devnet",
+      "ok": true,
+      "txBytes": 979,
+      "error": "InvalidSignature (0x3)",
+      "note": "expected failure"
+    },
+    {
+      "step": "Create test SPL mint and mint 1,000 tokens to the wallet PDA",
+      "signature": "3yogLqjx2RhLHxLbqzJsYvYnp2WmibzCqEJ8sKQETdM5Mda6sfRxmsGPbmppE6LkCFo6NX46xqLu7DZkTJtg5jum",
+      "explorer": "https://explorer.solana.com/tx/3yogLqjx2RhLHxLbqzJsYvYnp2WmibzCqEJ8sKQETdM5Mda6sfRxmsGPbmppE6LkCFo6NX46xqLu7DZkTJtg5jum?cluster=devnet",
+      "ok": true
+    },
+    {
+      "step": "PQ SPL transfer: 125 test tokens (TransferChecked CPI)",
+      "signature": "3oauHAPyeG6CjS9xg7xqM1LhzyWzteuPB8Zyvsy9xypfLmutE12VfF72LqehcVv5KEnRaDPadPHyHRGeTVg8pHCf",
+      "explorer": "https://explorer.solana.com/tx/3oauHAPyeG6CjS9xg7xqM1LhzyWzteuPB8Zyvsy9xypfLmutE12VfF72LqehcVv5KEnRaDPadPHyHRGeTVg8pHCf?cluster=devnet",
+      "ok": true,
+      "txBytes": 1152,
+      "computeUnits": 49859,
+      "leaf": 3,
+      "epoch": 0
+    },
+    {
+      "step": "Arbitrary CPI: SPL Memo signed by the wallet PDA",
+      "signature": "H9apDh3rgG83mzsuH2gDKMcCib7mcGPDp52KcHr1gjk6X6FNzaPixE3G7qo3sh88tr2jiSkx7XCytbqZM4MZnaU",
+      "explorer": "https://explorer.solana.com/tx/H9apDh3rgG83mzsuH2gDKMcCib7mcGPDp52KcHr1gjk6X6FNzaPixE3G7qo3sh88tr2jiSkx7XCytbqZM4MZnaU?cluster=devnet",
+      "ok": true,
+      "txBytes": 1018,
+      "computeUnits": 88256,
+      "leaf": 4,
+      "epoch": 0
+    },
+    {
+      "step": "rotate_root: epoch 0 -> 1 (same address)",
+      "signature": "3E8BgBrE9Ch1vS1zxeb4TWjYqsVUCYEomAaNU8eHD1aVBktEcyU58ZC7nGj5agtRREWZtXC5guBfVhMTcJREqg31",
+      "explorer": "https://explorer.solana.com/tx/3E8BgBrE9Ch1vS1zxeb4TWjYqsVUCYEomAaNU8eHD1aVBktEcyU58ZC7nGj5agtRREWZtXC5guBfVhMTcJREqg31?cluster=devnet",
+      "ok": true,
+      "txBytes": 904,
+      "computeUnits": 46856,
+      "leaf": 63,
+      "epoch": 0
+    },
+    {
+      "step": "PQ transfer from tree #1 after rotation",
+      "signature": "5ErAR7WaHLPtPxbqonwFeusbMybGEApuewKRdPi33tZshHBymHX9Y9DRvmE7F5iearvViEZTDNuBfgekYo3bgHnZ",
+      "explorer": "https://explorer.solana.com/tx/5ErAR7WaHLPtPxbqonwFeusbMybGEApuewKRdPi33tZshHBymHX9Y9DRvmE7F5iearvViEZTDNuBfgekYo3bgHnZ?cluster=devnet",
+      "ok": true,
+      "txBytes": 979,
+      "computeUnits": 46343,
+      "leaf": 0,
+      "epoch": 1
+    }
+  ]
+}
