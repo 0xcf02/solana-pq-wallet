@@ -1,6 +1,6 @@
 [package]
-name = "pq-vault"
-description = "Solana PQ Vault: a persistent Merkle-Winternitz (XMSS) post-quantum smart wallet written with Pinocchio"
+name = "pq-wallet"
+description = "Solana PQ Wallet: a persistent, rotatable Merkle-Winternitz (XMSS) post-quantum smart wallet written with Pinocchio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

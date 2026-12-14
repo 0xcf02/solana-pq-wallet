@@ -1,7 +1,7 @@
 //! # pq-xmss
 //!
 //! Merkle-Winternitz (XMSS-style) one-time-signature primitives used by the
-//! Solana PQ Vault program.
+//! Solana PQ Wallet program.
 //!
 //! The construction follows the WOTS+ and Merkle-tree layers of SLH-DSA
 //! (FIPS 205, "simple" SHA-2 instantiation) with the parameters of the
@@ -56,7 +56,7 @@ pub const AUTH_PATH_BYTES: usize = HEIGHT * N;
 pub const ADRS_BYTES: usize = 8;
 
 /// Domain separator mixed into every signed vault message.
-pub const MESSAGE_DOMAIN: &[u8] = b"SOLANA-PQ-VAULT-v1";
+pub const MESSAGE_DOMAIN: &[u8] = b"SOLANA-PQ-WALLET-v1";
 
 /// A truncated hash value.
 pub type Hash = [u8; N];
@@ -272,7 +272,7 @@ pub const MAX_BODY_PARTS: usize = 48;
 /// Compute the 16-byte digest a vault action is signed over:
 ///
 /// ```text
-/// Trunc16(SHA-256( "SOLANA-PQ-VAULT-v1" || program_id || state_pda
+/// Trunc16(SHA-256( "SOLANA-PQ-WALLET-v1" || program_id || state_pda
 ///                  || epoch_le32 || leaf_le32 || expiry_slot_le64
 ///                  || action_tag || action_body ))
 /// ```

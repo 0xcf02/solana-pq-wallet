@@ -1,4 +1,4 @@
-//! Test harness for the Solana PQ Vault program: a Rust mirror of the
+//! Test harness for the Solana PQ Wallet program: a Rust mirror of the
 //! TypeScript SDK instruction builders, running against LiteSVM.
 
 use litesvm::{types::FailedTransactionMetadata, LiteSVM};
@@ -21,9 +21,9 @@ pub const TAG_INITIALIZE: u8 = 0;
 pub const TAG_TRANSFER_SOL: u8 = 1;
 pub const TAG_TRANSFER_TOKEN: u8 = 2;
 pub const TAG_EXECUTE: u8 = 3;
-pub const TAG_ROTATE: u8 = 4;
+pub const TAG_ROTATE_ROOT: u8 = 4;
 
-/// Custom error codes (mirror of `programs/pq-vault/src/error.rs`).
+/// Custom error codes (mirror of `programs/pq-wallet/src/error.rs`).
 pub mod err {
     pub const INVALID_INSTRUCTION: u32 = 0;
     pub const INVALID_LEAF_INDEX: u32 = 1;
@@ -40,8 +40,8 @@ pub mod err {
 }
 
 pub fn program_so_path() -> PathBuf {
-    std::env::var("PQ_VAULT_SO").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy/pq_vault.so")
+    std::env::var("PQ_WALLET_SO").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy/pq_wallet.so")
     })
 }
 
@@ -205,11 +205,11 @@ impl Vault {
     }
 
     /// Build a rotation to the next tree generation and return it with the new keys.
-    pub fn rotate_ix(&self, leaf: u32, expiry: u64) -> (Instruction, XmssKeypair) {
+    pub fn rotate_root_ix(&self, leaf: u32, expiry: u64) -> (Instruction, XmssKeypair) {
         let next = XmssKeypair::from_master_seed(&self.master, self.keys.epoch + 1);
         let mut args = next.root().to_vec();
         args.extend_from_slice(&next.pub_seed);
-        let mut data = self.auth_header(TAG_ROTATE, leaf, expiry, &[&args]);
+        let mut data = self.auth_header(TAG_ROTATE_ROOT, leaf, expiry, &[&args]);
         data.extend_from_slice(&args);
         let ix = Instruction {
             program_id: PROGRAM_ID,

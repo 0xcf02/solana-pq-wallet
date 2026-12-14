@@ -4,10 +4,10 @@
   "signatureBytes": 560,
   "authPathBytes": 96,
   "results": [
-    {"action": "initialize", "samples": 10, "cuMin": 4575, "cuMean": 8325, "cuMax": 12075, "ixDataBytes": 33, "txBytes": 269},
-    {"action": "transfer_sol", "samples": 62, "cuMin": 30633, "cuMean": 39224, "cuMax": 46134, "ixDataBytes": 677, "txBytes": 979},
-    {"action": "transfer_token", "samples": 30, "cuMin": 34644, "cuMean": 40390, "cuMax": 46270, "ixDataBytes": 678, "txBytes": 1046},
-    {"action": "execute_system_transfer", "samples": 30, "cuMin": 31084, "cuMean": 39919, "cuMax": 48509, "ixDataBytes": 686, "txBytes": 989},
-    {"action": "rotate", "samples": 10, "cuMin": 29174, "cuMean": 36157, "cuMax": 42734, "ixDataBytes": 701, "txBytes": 904}
+    {"action": "initialize", "samples": 10, "cuMin": 4523, "cuMean": 6773, "cuMax": 9023, "ixDataBytes": 33, "txBytes": 269},
+    {"action": "transfer_sol", "samples": 62, "cuMin": 32644, "cuMean": 40181, "cuMax": 48149, "ixDataBytes": 677, "txBytes": 979},
+    {"action": "transfer_token", "samples": 30, "cuMin": 32781, "cuMean": 40077, "cuMax": 48281, "ixDataBytes": 678, "txBytes": 1046},
+    {"action": "execute_system_transfer", "samples": 30, "cuMin": 35025, "cuMean": 42398, "cuMax": 52471, "ixDataBytes": 686, "txBytes": 989},
+    {"action": "rotate", "samples": 10, "cuMin": 29300, "cuMean": 39363, "cuMax": 44790, "ixDataBytes": 701, "txBytes": 904}
   ]
 }

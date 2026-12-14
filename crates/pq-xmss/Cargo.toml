@@ -1,6 +1,6 @@
 [package]
 name = "pq-xmss"
-description = "Merkle-Winternitz (XMSS-style WOTS+) primitives shared by the Solana PQ Vault program, tests and tooling"
+description = "Merkle-Winternitz (XMSS-style WOTS+) primitives shared by the Solana PQ Wallet program, tests and tooling"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

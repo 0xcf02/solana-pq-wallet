@@ -3,8 +3,8 @@
 //! Key derivation from a 32-byte master seed for tree generation `epoch`:
 //!
 //! ```text
-//! SK.seed = SHA-256("SOLANA-PQ-VAULT/sk-seed"  || master || epoch_le32)
-//! PK.seed = Trunc16(SHA-256("SOLANA-PQ-VAULT/pub-seed" || master || epoch_le32))
+//! SK.seed = SHA-256("SOLANA-PQ-WALLET/sk-seed"  || master || epoch_le32)
+//! PK.seed = Trunc16(SHA-256("SOLANA-PQ-WALLET/pub-seed" || master || epoch_le32))
 //! sk[leaf][i] = Trunc16(SHA-256(PK.seed || ADRS(WOTS_PRF, i, 0, leaf) || SK.seed))
 //! ```
 //!
@@ -13,8 +13,8 @@
 use crate::*;
 use std::vec::Vec;
 
-pub const SK_SEED_DOMAIN: &[u8] = b"SOLANA-PQ-VAULT/sk-seed";
-pub const PUB_SEED_DOMAIN: &[u8] = b"SOLANA-PQ-VAULT/pub-seed";
+pub const SK_SEED_DOMAIN: &[u8] = b"SOLANA-PQ-WALLET/sk-seed";
+pub const PUB_SEED_DOMAIN: &[u8] = b"SOLANA-PQ-WALLET/pub-seed";
 
 /// A full Merkle-Winternitz key pair for one tree generation (`epoch`).
 pub struct XmssKeypair {

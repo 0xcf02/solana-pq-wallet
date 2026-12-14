@@ -1,13 +1,13 @@
-//! End-to-end tests of the PQ Vault program running on LiteSVM.
+//! End-to-end tests of the PQ Wallet program running on LiteSVM.
 //!
-//! Run: `cargo build-sbf --manifest-path programs/pq-vault/Cargo.toml --sbf-out-dir target/deploy`
-//! then `cargo test -p pq-vault-tests --release -- --nocapture`.
+//! Run: `cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --sbf-out-dir target/deploy`
+//! then `cargo test -p pq-wallet-tests --release -- --nocapture`.
 
 use litesvm_token::{
     get_spl_account, CreateAssociatedTokenAccount,
     CreateMint, MintTo,
 };
-use pq_vault_tests::*;
+use pq_wallet_tests::*;
 use spl_token_interface::state::Account as TokenAccount;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -339,7 +339,7 @@ fn reserved_leaf_rotation_keeps_the_address() {
     send(&mut svm, &payer, &[vault.transfer_sol_ix(0, 0, &dest, SOL)]).unwrap();
     let old_ix = vault.transfer_sol_ix(1, 0, &dest, SOL); // signed under epoch 0
 
-    let (rotate, next) = vault.rotate_ix(63, 0);
+    let (rotate, next) = vault.rotate_root_ix(63, 0);
     let landed = send(&mut svm, &payer, &[rotate]).unwrap();
     println!("rotate: {} CU, {} bytes", landed.compute_units, landed.tx_bytes);
     vault.keys = next;
@@ -377,7 +377,7 @@ fn full_tree_lifecycle_63_spends_then_rotation() {
             err::LEAF_ALREADY_SPENT,
         );
     }
-    let (rotate, next) = vault.rotate_ix(63, 0);
+    let (rotate, next) = vault.rotate_root_ix(63, 0);
     send(&mut svm, &payer, &[rotate]).unwrap();
     vault.keys = next;
     send(&mut svm, &payer, &[vault.transfer_sol_ix(5, 0, &dest, 1_000_000)]).unwrap();

@@ -1800,7 +1800,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pq-vault"
+name = "pq-wallet"
 version = "0.1.0"
 dependencies = [
  "pinocchio",
@@ -1810,7 +1810,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pq-vault-tests"
+name = "pq-wallet-tests"
 version = "0.1.0"
 dependencies = [
  "litesvm",

@@ -12,8 +12,7 @@ if ! rustup toolchain list | grep -q "^${TOOLCHAIN}"; then
   rustup toolchain install "${TOOLCHAIN}" --profile minimal
 fi
 
-cargo build-sbf --manifest-path programs/pq-vault/Cargo.toml --sbf-out-dir target/deploy
-ls -l target/deploy/pq_vault.so
+bash scripts/build-program.sh
 
 cargo +"${TOOLCHAIN}" test -p pq-xmss --features signer --release
-cargo +"${TOOLCHAIN}" test -p pq-vault-tests --release -- --nocapture --test-threads=4 "$@"
+cargo +"${TOOLCHAIN}" test -p pq-wallet-tests --release -- --nocapture --test-threads=4 "$@"

@@ -1,4 +1,4 @@
-//! `Rotate { auth, new_root: [u8; 16], new_pub_seed: [u8; 16] }`
+//! `RotateRoot { auth, new_root: [u8; 16], new_pub_seed: [u8; 16] }`
 //!
 //! Accounts:
 //! 0. `[writable]` state PDA
@@ -8,7 +8,7 @@
 //! Moves the vault to a fresh 64-leaf tree. The wallet address (derived from
 //! the original vault id) does not change, so funds, token accounts and any
 //! authority the wallet holds stay where they are. Leaf 63 of every tree can
-//! only be spent by `Rotate`, so a tree can never be exhausted without a
+//! only be spent by `RotateRoot`, so a tree can never be exhausted without a
 //! successor.
 
 use super::{authorize, split_auth};
@@ -25,7 +25,7 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         return Err(VaultError::InvalidInstruction.into());
     }
     let body: [&[u8]; 1] = [args];
-    authorize(program_id, state, tag::ROTATE, &auth, &body)?;
+    authorize(program_id, state, tag::ROTATE_ROOT, &auth, &body)?;
 
     let new_root: Hash = args[..N].try_into().unwrap();
     let new_pub_seed: Hash = args[N..].try_into().unwrap();

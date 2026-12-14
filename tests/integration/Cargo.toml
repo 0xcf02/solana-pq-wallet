@@ -1,6 +1,6 @@
 [package]
-name = "pq-vault-tests"
-description = "LiteSVM integration tests and CU / byte-size benchmarks for the Solana PQ Vault program"
+name = "pq-wallet-tests"
+description = "LiteSVM integration tests and CU / byte-size benchmarks for the Solana PQ Wallet program"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

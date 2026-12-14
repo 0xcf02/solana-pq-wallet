@@ -15,7 +15,7 @@ pub enum VaultError {
     InvalidSignature = 3,
     /// The signed intent's expiry slot has passed.
     SignatureExpired = 4,
-    /// Leaf 63 is reserved for `Rotate`, so a vault can never be bricked.
+    /// Leaf 63 is reserved for `RotateRoot`, so a vault can never be bricked.
     ReservedLeaf = 5,
     /// State account has the wrong owner, size, discriminator or address.
     InvalidStateAccount = 6,

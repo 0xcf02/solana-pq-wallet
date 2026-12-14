@@ -5,7 +5,7 @@
 //! different leaves/digests and reported as min / mean / max.
 
 use litesvm_token::{CreateAssociatedTokenAccount, CreateMint, MintTo};
-use pq_vault_tests::*;
+use pq_wallet_tests::*;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -67,7 +67,7 @@ fn benchmarks() {
 
     // Rotate with the reserved leaf.
     let mut rot = Series::default();
-    let (ix, next) = vault.rotate_ix(63, 0);
+    let (ix, next) = vault.rotate_root_ix(63, 0);
     rot.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
     vault.keys = next;
 
@@ -107,7 +107,7 @@ fn benchmarks() {
 
     // More rotations to get several samples.
     for _ in 0..9 {
-        let (ix, next) = vault.rotate_ix(63, 0);
+        let (ix, next) = vault.rotate_root_ix(63, 0);
         rot.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
         vault.keys = next;
     }

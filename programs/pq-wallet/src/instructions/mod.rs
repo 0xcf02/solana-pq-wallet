@@ -13,7 +13,7 @@
 
 pub mod execute;
 pub mod initialize;
-pub mod rotate;
+pub mod rotate_root;
 pub mod transfer_sol;
 pub mod transfer_token;
 
@@ -79,7 +79,7 @@ pub fn authorize(
     if leaf as usize >= LEAVES {
         return Err(VaultError::InvalidLeafIndex.into());
     }
-    if leaf as usize == LEAVES - 1 && action_tag != tag::ROTATE {
+    if leaf as usize == LEAVES - 1 && action_tag != tag::ROTATE_ROOT {
         return Err(VaultError::ReservedLeaf.into());
     }
     if auth.expiry_slot != 0 && Clock::get()?.slot > auth.expiry_slot {

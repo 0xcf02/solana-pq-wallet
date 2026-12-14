@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/pq-xmss", "programs/pq-vault", "tests/litesvm"]
+members = ["crates/pq-xmss", "programs/pq-wallet", "tests/integration"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/0xcf02/solana-pq-vault"
+repository = "https://github.com/0xcf02/solana-pq-wallet"
 
 [profile.release]
 overflow-checks = true

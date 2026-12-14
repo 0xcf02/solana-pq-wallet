@@ -1,4 +1,4 @@
-//! # Solana PQ Vault
+//! # Solana PQ Wallet
 //!
 //! A persistent post-quantum smart wallet. Funds live in a system-owned
 //! "wallet" PDA whose address never changes. Every outgoing action (SOL
@@ -20,7 +20,7 @@
 //! * `1` TransferSol     (PQ-authorized)
 //! * `2` TransferToken   (PQ-authorized, SPL Token and Token-2022)
 //! * `3` Execute         (PQ-authorized arbitrary CPI signed by the wallet)
-//! * `4` Rotate          (PQ-authorized move to a fresh 64-leaf tree)
+//! * `4` RotateRoot          (PQ-authorized move to a fresh 64-leaf tree)
 
 #![no_std]
 
@@ -49,7 +49,7 @@ pub mod tag {
     pub const TRANSFER_SOL: u8 = 1;
     pub const TRANSFER_TOKEN: u8 = 2;
     pub const EXECUTE: u8 = 3;
-    pub const ROTATE: u8 = 4;
+    pub const ROTATE_ROOT: u8 = 4;
 }
 
 #[inline(never)]
@@ -64,7 +64,7 @@ pub fn process_instruction(
         tag::TRANSFER_SOL => instructions::transfer_sol::process(program_id, accounts, rest),
         tag::TRANSFER_TOKEN => instructions::transfer_token::process(program_id, accounts, rest),
         tag::EXECUTE => instructions::execute::process(program_id, accounts, rest),
-        tag::ROTATE => instructions::rotate::process(program_id, accounts, rest),
+        tag::ROTATE_ROOT => instructions::rotate_root::process(program_id, accounts, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }
