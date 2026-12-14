@@ -25,3 +25,9 @@ keys/
 Thumbs.db
 .idea/
 .vscode/
+
+# Build artifacts of apps
+.expo/
+apps/extension/dist-zip/
+apps/mobile/dist/
+next-env.d.ts

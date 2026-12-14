@@ -1,0 +1,77 @@
+import { PublicKey } from '@solana/web3.js';
+
+/** Devnet program id of the Solana PQ Wallet program. */
+export const PROGRAM_ID = new PublicKey('PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp');
+
+/** Security parameter: bytes per hash value (SLH-DSA category 1). */
+export const N = 16;
+/** Bits per Winternitz digit. */
+export const LOG_W = 4;
+/** Winternitz parameter. */
+export const W = 16;
+/** Message digits. */
+export const LEN1 = 32;
+/** Checksum digits. */
+export const LEN2 = 3;
+/** Total WOTS+ chains per one-time key. */
+export const LEN = LEN1 + LEN2;
+/** Merkle tree height. */
+export const HEIGHT = 6;
+/** One-time keys per tree (one bit each in the on-chain u64 bitmask). */
+export const LEAVES = 1 << HEIGHT;
+/** Leaf reserved for `RotateRoot` in every tree. */
+export const ROTATION_LEAF = LEAVES - 1;
+/** WOTS+ signature size in bytes. */
+export const SIG_BYTES = LEN * N;
+/** Merkle authentication path size in bytes. */
+export const AUTH_PATH_BYTES = HEIGHT * N;
+/** `tag || leaf || expiry || signature || auth_path`. */
+export const AUTH_HEADER_BYTES = 1 + 4 + 8 + SIG_BYTES + AUTH_PATH_BYTES;
+/** Solana transaction packet limit (IPv6 MTU minus headers). */
+export const TX_PACKET_LIMIT = 1232;
+/** Maximum accounts of an inner instruction wrapped by `Execute`. */
+export const MAX_EXEC_ACCOUNTS = 16;
+/** Size of the on-chain state account. */
+export const STATE_LEN = 88;
+
+const enc = new TextEncoder();
+export const MESSAGE_DOMAIN = enc.encode('SOLANA-PQ-WALLET-v1');
+export const SK_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/sk-seed');
+export const PUB_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/pub-seed');
+export const STATE_SEED = enc.encode('pq-state');
+export const WALLET_SEED = enc.encode('pq-wallet');
+
+export const Tag = {
+  Initialize: 0,
+  TransferSol: 1,
+  TransferToken: 2,
+  Execute: 3,
+  RotateRoot: 4,
+} as const;
+export type Tag = (typeof Tag)[keyof typeof Tag];
+
+/** Hash address types (first byte of ADRS). */
+export const AdrsType = {
+  WotsHash: 0,
+  WotsPk: 1,
+  Tree: 2,
+  WotsPrf: 3,
+} as const;
+
+/** Custom program errors, indexed by code. */
+export const PROGRAM_ERRORS: Record<number, { name: string; message: string }> = {
+  0: { name: 'InvalidInstruction', message: 'Instruction data has the wrong length or layout' },
+  1: { name: 'InvalidLeafIndex', message: 'Leaf index is outside the 64-leaf tree' },
+  2: { name: 'LeafAlreadySpent', message: 'One-time key already used (replay rejected)' },
+  3: { name: 'InvalidSignature', message: 'Merkle-Winternitz signature does not verify' },
+  4: { name: 'SignatureExpired', message: 'The signed intent expired' },
+  5: { name: 'ReservedLeaf', message: 'Leaf 63 is reserved for RotateRoot' },
+  6: { name: 'InvalidStateAccount', message: 'Invalid state account' },
+  7: { name: 'InvalidWalletAccount', message: 'Account is not the wallet PDA' },
+  8: { name: 'InvalidProgram', message: 'Unexpected program account' },
+  9: { name: 'TooManyAccounts', message: 'Execute supports at most 16 inner accounts' },
+  10: { name: 'SelfCpiForbidden', message: 'Execute may not call the wallet program' },
+  11: { name: 'AlreadyInitialized', message: 'Wallet already initialized' },
+  12: { name: 'InvalidPda', message: 'PDA does not match its seeds' },
+  13: { name: 'InvalidAccountFlags', message: 'Unknown account flag bits' },
+};
