@@ -28,7 +28,9 @@ import {
   PqWalletClient,
   planDappTransaction as planInstructions,
   randomBytes,
-  remainingLeaves,
+  isLeafSpent,
+  ROTATION_FALLBACK_LEAVES,
+  ROTATION_LEAF,
   StorageLeafTracker,
   toHex,
   type KeyValueStore,
@@ -38,6 +40,14 @@ import { matchSwapFeeTiers } from '@0xcf02/solana-pq/swap-fee';
 import { decryptSeed, encryptSeed, type EncryptedSeed } from './crypto-store.js';
 import type { ActionResult, BudgetView, DappRequest, Envelope, PendingView, PopupRequest, Reply, StatusResult, SwapFeeView } from './shared.js';
 import { RPC_URL } from './shared.js';
+
+/** Leaves open to regular actions: 0..60 (61 and 62 are rotation fallbacks, 63 is the rotation leaf). */
+const REGULAR_LEAVES = ROTATION_LEAF - ROTATION_FALLBACK_LEAVES;
+function regularLeavesLeft(spent: bigint): number {
+  let n = 0;
+  for (let i = 0; i < REGULAR_LEAVES; i++) if (!isLeafSpent(spent, i)) n++;
+  return n;
+}
 
 const connection = createConnection(RPC_URL);
 
@@ -271,7 +281,8 @@ async function handlePopup(req: PopupRequest): Promise<unknown> {
         initialized: !!st,
         epoch: st?.epoch,
         spentBitmask: st ? bitmaskString(st.spent) : undefined,
-        remainingLeaves: st ? remainingLeaves(st.spent) : undefined,
+        remainingLeaves: st ? regularLeavesLeft(st.spent) : undefined,
+        keyTotal: REGULAR_LEAVES,
         actions: st?.actions.toString(),
         walletSol: walletLamports / LAMPORTS_PER_SOL,
         burner: client.feePayer.publicKey.toBase58(),
@@ -305,12 +316,6 @@ async function handlePopup(req: PopupRequest): Promise<unknown> {
     }
     case 'initialize':
       return toResult(await (await requireClient()).initialize());
-    case 'airdrop': {
-      const client = await requireClient();
-      const sig = await connection.requestAirdrop(client.feePayer.publicKey, LAMPORTS_PER_SOL);
-      await connection.confirmTransaction({ signature: sig, ...(await connection.getLatestBlockhash()) });
-      return { signature: sig };
-    }
     case 'sendSol': {
       const lamports = BigInt(Math.round(parseFloat(req.sol) * LAMPORTS_PER_SOL));
       if (lamports <= 0n) throw new Error('invalid amount');

@@ -4,6 +4,8 @@ import type { ActionResult, Envelope, Finding, PendingView, PopupRequest, Reply,
 const app = document.getElementById('app')!;
 const approveId = new URLSearchParams(location.search).get('approve');
 let tab: 'send' | 'token' | 'more' = 'send';
+let showKeys = false;
+let showImport = false;
 let flash: { kind: 'ok' | 'err'; html: string } | null = null;
 
 function send<T>(request: PopupRequest): Promise<T> {
@@ -20,6 +22,26 @@ function send<T>(request: PopupRequest): Promise<T> {
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const val = (id: string) => $<HTMLInputElement>(id).value.trim();
+const short = (a: string) => `${a.slice(0, 4)}...${a.slice(-4)}`;
+const explorer = (a: string) => `https://explorer.solana.com/address/${a}?cluster=devnet`;
+
+/** Shortened address with copy and Explorer buttons; the full address stays in the tooltip. */
+function addressHtml(addr: string, big = false): string {
+  return `<div class="addr${big ? ' big-addr' : ''}"><span class="mono" title="${esc(addr)}">${esc(short(addr))}</span>
+    <button class="icon" data-copy="${esc(addr)}" title="Copy address">Copy</button>
+    <a class="icon" href="${explorer(addr)}" target="_blank" title="Open in Solana Explorer">&#8599;</a></div>`;
+}
+
+function wireCopy() {
+  document.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach(
+    (b) =>
+      (b.onclick = () =>
+        void navigator.clipboard.writeText(b.dataset.copy!).then(() => {
+          b.textContent = 'Copied';
+          setTimeout(() => (b.textContent = 'Copy'), 1200);
+        })),
+  );
+}
 
 function txFlash(label: string, r: ActionResult) {
   flash = {
@@ -51,18 +73,26 @@ function onboarding() {
   app.innerHTML = `
     <div class="card">
       <b>Create a post-quantum wallet</b>
-      <p class="muted">A 32-byte master seed derives unlimited 64-key Merkle-Winternitz trees. Your address is a
-      program-derived address that never changes, even when the tree is rotated.</p>
-      <label>Password (encrypts the seed: PBKDF2 600k + AES-GCM)</label>
-      <input id="pw" type="password" placeholder="at least 8 characters" />
-      <div class="row" style="margin-top:10px"><button class="primary" id="create">Create wallet</button></div>
-    </div>
-    <div class="card">
-      <b>Import</b>
-      <label>Master seed (64 hex characters)</label><input id="seed" class="mono" />
-      <div class="row" style="margin-top:10px"><button id="import">Import with password above</button></div>
+      <p class="muted">Hash-based one-time keys. One address, forever.</p>
+      <label>Password</label>
+      <input id="pw" type="password" placeholder="8+ characters, encrypts the seed here" />
+      <div class="row" style="margin-top:10px"><button class="primary wide" id="create">Create wallet</button></div>
+      <button class="link" id="toggle-import">${showImport ? 'Cancel import' : 'Import seed'}</button>
+      ${
+        showImport
+          ? `<label>Master seed (64 hex)</label><input id="seed" class="mono" />
+             <div class="row" style="margin-top:10px"><button id="import">Import with this password</button></div>`
+          : ''
+      }
     </div>
     <div id="flash"></div>`;
+  $('toggle-import').onclick = () => {
+    const pw = val('pw');
+    showImport = !showImport;
+    onboarding();
+    $<HTMLInputElement>('pw').value = pw;
+    paintFlash();
+  };
   $('create').onclick = () =>
     act('Creating wallet', async () => {
       const r = await send<{ seedHex: string }>({ type: 'create', password: val('pw') });
@@ -71,11 +101,12 @@ function onboarding() {
         html: `Wallet created. Back up this master seed now, it is shown once:<div class="mono warn" style="margin-top:6px">${r.seedHex}</div>`,
       };
     });
-  $('import').onclick = () =>
-    act('Importing', async () => {
-      await send({ type: 'import', seedHex: val('seed'), password: val('pw') });
-      flash = { kind: 'ok', html: 'Wallet imported.' };
-    });
+  if (showImport)
+    $('import').onclick = () =>
+      act('Importing', async () => {
+        await send({ type: 'import', seedHex: val('seed'), password: val('pw') });
+        flash = { kind: 'ok', html: 'Wallet imported.' };
+      });
 }
 
 function locked(after?: () => void) {
@@ -94,31 +125,45 @@ function locked(after?: () => void) {
 }
 
 function dashboard(s: StatusResult) {
+  const total = s.keyTotal ?? 61;
+  const left = s.remainingLeaves ?? 0;
+  const low = left / total < 0.15;
   const cells = (s.spentBitmask ?? '0'.repeat(64))
     .split('')
-    .map((c, i) => `<div class="cell ${c === '1' ? 'spent' : ''} ${i === 63 ? 'rot' : ''}" title="leaf ${i}"></div>`)
+    .map((c, i) => `<div class="cell ${c === '1' ? 'spent' : ''} ${i >= total && c !== '1' ? 'rot' : ''}" title="leaf ${i}"></div>`)
     .join('');
+  const health = `
+      <div class="health-head">
+        <span class="muted">Epoch ${s.epoch} &middot; ${s.actions} PQ actions</span>
+        <button class="link${low ? ' warn' : ''}" id="keys">${left} / ${total} keys left ${showKeys ? '&#9652;' : '&#9662;'}</button>
+      </div>
+      <div class="bar"><div class="${low ? 'low' : ''}" style="width:${(left / total) * 100}%"></div></div>
+      ${
+        showKeys
+          ? `<div class="grid">${cells}</div>
+             <div class="legend"><span><i class="sw spent"></i>spent</span><span><i class="sw rot"></i>${total}&ndash;63 reserved for rotation</span></div>`
+          : ''
+      }`;
   app.innerHTML = `
     <div class="card">
-      <label>Your post-quantum address</label>
-      <div class="mono">${s.address}</div>
+      ${addressHtml(s.address!, true)}
       <div class="big" style="margin-top:6px">${s.walletSol?.toFixed(4)} SOL</div>
       ${
         s.initialized
-          ? `<div class="muted">epoch ${s.epoch} | ${s.remainingLeaves} one-time keys left | ${s.actions} PQ actions</div><div class="grid">${cells}</div>`
+          ? health
           : `<p class="warn">Not initialized on chain yet.</p><button class="primary" id="init">Initialize wallet</button>`
       }
     </div>
-    <div class="card">
-      <label>Gas burner (Ed25519, fees only, no authority)</label>
-      <div class="mono muted">${s.burner}</div>
-      <div class="row" style="margin-top:6px;align-items:center"><span>${s.burnerSol?.toFixed(4)} SOL</span>
-      <button id="airdrop">Airdrop 1 SOL</button><a href="https://faucet.solana.com" target="_blank">faucet</a></div>
+    <div class="card burner">
+      <div class="burner-row"><span class="muted">Gas burner</span>${addressHtml(s.burner!)}<span class="mono">${s.burnerSol?.toFixed(4)} SOL</span></div>
+      <a href="https://faucet.solana.com" target="_blank">Fund it at faucet.solana.com &#8599;</a>
     </div>
     <div class="tabs"><button id="t-send">Send SOL</button><button id="t-token">Send SPL</button><button id="t-more">More</button></div>
     <div class="card" id="pane"></div>
     <div id="flash"></div>`;
   $(`t-${tab}`).classList.add('active');
+  wireCopy();
+  if (s.initialized) $('keys').onclick = () => ((showKeys = !showKeys), dashboard(s), paintFlash());
   (['send', 'token', 'more'] as const).forEach((t) => ($(`t-${t}`).onclick = () => ((tab = t), dashboard(s), paintFlash())));
   const pane = $('pane');
   if (tab === 'send') {
@@ -154,7 +199,6 @@ function dashboard(s: StatusResult) {
     );
   }
   if (!s.initialized) $('init').onclick = () => act('Initializing', async () => txFlash('Initialized', await send<ActionResult>({ type: 'initialize' })));
-  $('airdrop').onclick = () => act('Requesting airdrop', async () => void (await send({ type: 'airdrop' })));
 }
 
 const RISK_LABEL: Record<Finding['level'], string> = { block: 'BLOCKED', high: 'HIGH RISK', warn: 'MOVES VALUE', info: 'INFO' };
@@ -215,8 +259,8 @@ async function approval(id: string) {
           ? `<div class="card"><label class="ack"><input type="checkbox" id="ack" /> I understand this instruction can move funds or authorities held by my wallet, and I trust ${esc(view.origin)}.</label></div>`
           : ''
     }
-    <div class="card"><label>Signing as</label><div class="mono">${status.address}</div>
-      <div class="muted">${status.remainingLeaves ?? '?'} one-time keys left in epoch ${status.epoch ?? '?'}</div></div>
+    <div class="card"><label>Signing as</label>${addressHtml(status.address!)}
+      <div class="muted">${status.remainingLeaves ?? '?'} / ${status.keyTotal ?? 61} keys left &middot; epoch ${status.epoch ?? '?'}</div></div>
     <div class="row">${blocked ? '' : `<button class="primary" id="yes"${needsAck ? ' disabled' : ''}>Approve</button>`}<button class="danger" id="no">Reject</button></div>`;
   const done = async (approved: boolean) => {
     const acknowledged = needsAck && $<HTMLInputElement>('ack').checked;
@@ -228,6 +272,7 @@ async function approval(id: string) {
     if (needsAck) $<HTMLInputElement>('ack').onchange = () => ($<HTMLButtonElement>('yes').disabled = !$<HTMLInputElement>('ack').checked);
   }
   $('no').onclick = () => void done(false);
+  wireCopy();
 }
 
 async function render() {

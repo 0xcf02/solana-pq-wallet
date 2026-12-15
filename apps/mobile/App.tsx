@@ -31,7 +31,7 @@ import {
   PqWallet,
   PqWalletClient,
   randomBytes,
-  remainingLeaves,
+  ROTATION_FALLBACK_LEAVES,
   ROTATION_LEAF,
   StorageLeafTracker,
   toHex,
@@ -50,6 +50,10 @@ const secureStore: KeyValueStore = {
   setItem: (k, v) => SecureStore.setItemAsync(k.replace(/[^A-Za-z0-9._-]/g, '_'), v),
 };
 
+/** Leaves open to regular actions: 0..60 (61 and 62 are rotation fallbacks, 63 is the rotation leaf). */
+const REGULAR_LEAVES = ROTATION_LEAF - ROTATION_FALLBACK_LEAVES;
+const short = (a: string) => `${a.slice(0, 4)}...${a.slice(-4)}`;
+
 const C = { ink: '#07090d', panel: '#0e131b', edge: '#1c2533', mute: '#8a97ab', pq: '#5eead4', bad: '#f87171', rot: '#a78bfa', warn: '#fbbf24' };
 
 function Button({ title, onPress, kind = 'ghost', disabled }: { title: string; onPress: () => void; kind?: 'primary' | 'ghost' | 'rot'; disabled?: boolean }) {
@@ -61,6 +65,30 @@ function Button({ title, onPress, kind = 'ghost', disabled }: { title: string; o
     >
       <Text style={[s.btnText, kind === 'primary' && { color: C.ink }, kind === 'rot' && { color: C.rot }]}>{title}</Text>
     </Pressable>
+  );
+}
+
+/** Shortened address with copy and Explorer buttons. */
+function Address({ address, large }: { address: string; large?: boolean }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <View style={s.row}>
+      <Text style={[s.mono, large && { fontSize: 15 }]}>{short(address)}</Text>
+      <Pressable
+        style={s.chip}
+        onPress={() =>
+          void Clipboard.setStringAsync(address).then(() => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1200);
+          })
+        }
+      >
+        <Text style={s.chipText}>{copied ? 'Copied' : 'Copy'}</Text>
+      </Pressable>
+      <Pressable style={s.chip} onPress={() => void Linking.openURL(explorerAddressUrl(address))}>
+        <Text style={s.chipText}>Explorer ↗</Text>
+      </Pressable>
+    </View>
   );
 }
 
@@ -77,6 +105,8 @@ export default function App() {
   const [importHex, setImportHex] = useState('');
   const [to, setTo] = useState('');
   const [amount, setAmount] = useState('0.01');
+  const [showKeys, setShowKeys] = useState(false);
+  const [showImport, setShowImport] = useState(false);
 
   useEffect(() => {
     void SecureStore.getItemAsync(SEED_KEY).then((v) => setSeedHex(v));
@@ -130,6 +160,10 @@ export default function App() {
     setSeedHex(hex);
   };
 
+  const keysLeft = state
+    ? Array.from({ length: REGULAR_LEAVES }, (_, i) => i).filter((i) => !isLeafSpent(state.spent, i)).length
+    : REGULAR_LEAVES;
+
   if (seedHex === undefined) {
     return <View style={[s.root, { justifyContent: 'center' }]}><ActivityIndicator color={C.pq} /></View>;
   }
@@ -150,48 +184,65 @@ export default function App() {
           {!seedHex ? (
             <View style={s.card}>
               <Text style={s.h2}>Create a post-quantum wallet</Text>
-              <Text style={s.mute}>
-                A 32-byte seed (kept in the OS keychain) derives 64-key Merkle-Winternitz trees. Your address is a PDA that
-                never changes, even after rotate_root.
-              </Text>
+              <Text style={s.mute}>Hash-based one-time keys. One address, forever.</Text>
               <Button kind="primary" title="Create wallet" onPress={() => void saveSeed(toHex(randomBytes(32)))} />
-              <TextInput style={s.input} placeholder="or paste a 64-hex master seed" placeholderTextColor={C.mute} value={importHex} onChangeText={setImportHex} autoCapitalize="none" />
-              <Button
-                title="Import"
-                disabled={!/^[0-9a-fA-F]{64}$/.test(importHex.trim())}
-                onPress={() => void saveSeed(importHex.trim().toLowerCase())}
-              />
+              <Pressable onPress={() => setShowImport((v) => !v)} style={{ alignSelf: 'center', padding: 4 }}>
+                <Text style={s.mute}>{showImport ? 'Cancel import' : 'Import seed'}</Text>
+              </Pressable>
+              {showImport && (
+                <>
+                  <TextInput style={s.input} placeholder="64-hex master seed" placeholderTextColor={C.mute} value={importHex} onChangeText={setImportHex} autoCapitalize="none" />
+                  <Button
+                    title="Import"
+                    disabled={!/^[0-9a-fA-F]{64}$/.test(importHex.trim())}
+                    onPress={() => void saveSeed(importHex.trim().toLowerCase())}
+                  />
+                </>
+              )}
             </View>
           ) : !client ? (
             <View style={s.card}><ActivityIndicator color={C.pq} /><Text style={s.mute}>Deriving 64 one-time keys...</Text></View>
           ) : (
             <>
               <View style={s.card}>
-                <Text style={s.label}>Your post-quantum address</Text>
-                <Pressable onPress={() => void Clipboard.setStringAsync(client.wallet.address.toBase58())}>
-                  <Text style={s.mono}>{client.wallet.address.toBase58()}</Text>
-                </Pressable>
+                <Address address={client.wallet.address.toBase58()} large />
                 <Text style={s.big}>{balances.wallet.toFixed(4)} SOL</Text>
-                <Pressable onPress={() => void Linking.openURL(explorerAddressUrl(client.wallet.address.toBase58()))}>
-                  <Text style={s.link}>View on Solana Explorer</Text>
-                </Pressable>
                 {state ? (
                   <>
-                    <Text style={s.mute}>
-                      epoch {state.epoch} | {remainingLeaves(state.spent)} one-time keys left | {state.actions.toString()} PQ actions
-                    </Text>
-                    <View style={s.grid}>
-                      {Array.from({ length: LEAVES }, (_, i) => (
-                        <View
-                          key={i}
-                          style={[
-                            s.cell,
-                            isLeafSpent(state.spent, i) && { backgroundColor: C.bad, borderColor: C.bad },
-                            i === ROTATION_LEAF && !isLeafSpent(state.spent, i) && { borderColor: C.rot },
-                          ]}
-                        />
-                      ))}
+                    <View style={[s.row, { justifyContent: 'space-between' }]}>
+                      <Text style={s.mute}>Epoch {state.epoch} · {state.actions.toString()} PQ actions</Text>
+                      <Pressable onPress={() => setShowKeys((v) => !v)} hitSlop={8}>
+                        <Text style={[s.mono, { color: keysLeft / REGULAR_LEAVES < 0.15 ? C.warn : '#e6edf6' }]}>
+                          {keysLeft} / {REGULAR_LEAVES} keys left {showKeys ? '▴' : '▾'}
+                        </Text>
+                      </Pressable>
                     </View>
+                    <View style={s.bar}>
+                      <View
+                        style={[
+                          s.barFill,
+                          { width: `${(keysLeft / REGULAR_LEAVES) * 100}%` },
+                          keysLeft / REGULAR_LEAVES < 0.15 && { backgroundColor: C.warn },
+                        ]}
+                      />
+                    </View>
+                    {showKeys && (
+                      <>
+                        <View style={s.grid}>
+                          {Array.from({ length: LEAVES }, (_, i) => (
+                            <View
+                              key={i}
+                              style={[
+                                s.cell,
+                                isLeafSpent(state.spent, i) && { backgroundColor: C.bad, borderColor: C.bad },
+                                i >= REGULAR_LEAVES && !isLeafSpent(state.spent, i) && { borderColor: C.rot },
+                              ]}
+                            />
+                          ))}
+                        </View>
+                        <Text style={s.mute}>Red: spent · purple: {REGULAR_LEAVES}–63 reserved for rotation</Text>
+                      </>
+                    )}
                   </>
                 ) : (
                   <Button kind="primary" title="Initialize wallet on Devnet" disabled={!!busy} onPress={() => void run('Initialize', () => client.initialize())} />
@@ -199,22 +250,14 @@ export default function App() {
               </View>
 
               <View style={s.card}>
-                <Text style={s.label}>Gas burner (Ed25519, fees only, no authority)</Text>
-                <Text style={[s.mono, { color: C.mute }]}>{client.feePayer.publicKey.toBase58()}</Text>
-                <Text style={s.mute}>{balances.burner.toFixed(4)} SOL</Text>
-                <View style={s.row}>
-                  <Button
-                    title="Airdrop 1 SOL"
-                    disabled={!!busy}
-                    onPress={() =>
-                      void run('Airdrop', async () => {
-                        const sig = await connection.requestAirdrop(client.feePayer.publicKey, LAMPORTS_PER_SOL);
-                        await connection.confirmTransaction({ signature: sig, ...(await connection.getLatestBlockhash()) });
-                      })
-                    }
-                  />
-                  <Button title="Faucet" onPress={() => void Linking.openURL('https://faucet.solana.com')} />
+                <View style={[s.row, { justifyContent: 'space-between' }]}>
+                  <Text style={s.label}>Gas burner (fees only)</Text>
+                  <Text style={s.mono}>{balances.burner.toFixed(4)} SOL</Text>
                 </View>
+                <Address address={client.feePayer.publicKey.toBase58()} />
+                <Pressable onPress={() => void Linking.openURL('https://faucet.solana.com')}>
+                  <Text style={s.link}>Fund it at faucet.solana.com ↗</Text>
+                </Pressable>
               </View>
 
               <View style={s.card}>
@@ -278,4 +321,8 @@ const s = StyleSheet.create({
   row: { flexDirection: 'row', gap: 8, alignItems: 'center' },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 3, marginTop: 6 },
   cell: { width: 16, height: 16, borderRadius: 3, borderWidth: 1, borderColor: C.edge },
+  bar: { height: 5, borderRadius: 3, backgroundColor: C.ink, overflow: 'hidden' },
+  barFill: { height: 5, borderRadius: 3, backgroundColor: C.pq },
+  chip: { borderColor: C.edge, borderWidth: 1, borderRadius: 6, paddingVertical: 3, paddingHorizontal: 8 },
+  chipText: { color: C.mute, fontSize: 11 },
 });

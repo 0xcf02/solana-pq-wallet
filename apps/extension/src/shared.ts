@@ -10,7 +10,6 @@ export type PopupRequest =
   | { type: 'unlock'; password: string }
   | { type: 'lock' }
   | { type: 'initialize' }
-  | { type: 'airdrop' }
   | { type: 'sendSol'; to: string; sol: string }
   | { type: 'sendToken'; mint: string; to: string; amount: string }
   | { type: 'rotate' }
@@ -39,7 +38,10 @@ export interface StatusResult {
   initialized?: boolean;
   epoch?: number;
   spentBitmask?: string;
+  /** One-time keys left for regular actions (leaves 61-63 are kept for rotation). */
   remainingLeaves?: number;
+  /** Regular-action keys per tree (61). */
+  keyTotal?: number;
   actions?: string;
   walletSol?: number;
   burner?: string;

@@ -41,3 +41,23 @@ a { color: #5eead4; }
 .finding.info .badge { color: #8a97ab; }
 label.ack { display: flex; gap: 8px; align-items: flex-start; text-transform: none; letter-spacing: 0; font-size: 12px; color: #e6edf6; margin: 0; }
 label.ack input { width: auto; margin-top: 2px; }
+button.wide { width: 100%; }
+button.link { background: none; border: 0; padding: 0; color: #8a97ab; font-size: 11px; }
+button.link:hover { color: #5eead4; }
+button.link.warn { color: #fbbf24; }
+#toggle-import { display: block; margin: 10px auto 0; }
+.addr { display: flex; align-items: center; gap: 6px; }
+.addr .mono { word-break: normal; }
+.big-addr .mono { font-size: 14px; }
+.icon { padding: 2px 6px; font-size: 10px; border-radius: 6px; text-decoration: none; border: 1px solid #1c2533; color: #8a97ab; }
+.icon:hover { border-color: #5eead4; color: #5eead4; }
+.health-head { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
+.bar { height: 5px; border-radius: 3px; background: #07090d; overflow: hidden; margin-top: 6px; }
+.bar > div { height: 100%; background: #5eead4; border-radius: 3px; }
+.bar > div.low { background: #fbbf24; }
+.legend { display: flex; gap: 12px; margin-top: 6px; font-size: 10px; color: #8a97ab; }
+.sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; border: 1px solid #1c2533; vertical-align: -1px; }
+.sw.spent { background: #f87171; border-color: #f87171; }
+.sw.rot { border-color: #a78bfa; }
+.card.burner { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; font-size: 12px; }
+.burner-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
