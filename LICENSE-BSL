@@ -11,6 +11,16 @@ Licensed Work:        Solana PQ Wallet institutional modules, version 0.2.0 and
                         - apps/web/test/relay-policy.test.ts
                         - packages/sdk/src/governance.ts
                         - packages/sdk/scripts/governance-devnet.ts
+                        - apps/web/src/lib/relay-metering.ts
+                        - apps/web/test/relay-metering.test.ts
+                        - apps/web/src/lib/authority-scanner.ts
+                        - apps/web/test/authority-scanner.test.ts
+                        - apps/web/src/app/api/scan/route.ts
+                        - apps/web/src/app/enterprise/page.tsx
+                        - apps/web/src/components/AuthorityScanner.tsx
+                        - packages/sdk/src/paymaster.ts
+                        - packages/sdk/src/swap-fee.ts
+                        - packages/sdk/test/commercial.test.ts
                       Every other file of the repository is licensed under the
                       Apache License, Version 2.0 (see LICENSE).
                       The Licensed Work is (c) 2026 0xcf02.

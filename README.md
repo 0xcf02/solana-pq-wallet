@@ -13,10 +13,12 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | PQ-governed program | [`BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr`](https://explorer.solana.com/address/BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr?cluster=devnet): its upgrade authority is a PQ wallet PDA, upgraded on Devnet by a PQ signature |
 | Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 36 real transactions (core wallet, hybrid mode, gas relayer, governance) including 5 attacks rejected on chain |
 | Web hub + playground + relayer | [`apps/web`](apps/web) (Next.js 16, `/api/relay` Devnet paymaster, deploys on Vercel) |
-| SDK | [`packages/sdk`](packages/sdk) (`@0xcf02/solana-pq`, governance at `@0xcf02/solana-pq/governance`) |
+| SDK | [`packages/sdk`](packages/sdk) (`@0xcf02/solana-pq`; commercial subpaths `/governance`, `/paymaster`, `/swap-fee`) |
+| Pricing and enterprise | [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) (4 offerings, cost estimator) and [`/enterprise`](https://solana-pq-wallet.vercel.app/enterprise) (live upgrade-authority exposure scanner) |
 | Browser extension | [`solana-pq-wallet-extension.zip`](apps/web/public/downloads/solana-pq-wallet-extension.zip) (Chrome / Brave / Edge, Manifest V3, Wallet Standard) |
 | Mobile | [`apps/mobile`](apps/mobile) (Expo, iOS + Android) |
-| License | Open core: Apache-2.0, with five institutional files under BSL 1.1 ([details](#18-licensing-open-core)) |
+| License | Open core: Apache-2.0, with the paymaster, metering, governance and enterprise-onboarding modules under BSL 1.1 ([details](#18-licensing-open-core)) |
+| Business plan | [docs/BUSINESS_PLAN.md](docs/BUSINESS_PLAN.md): products, pricing, unit economics and go-to-market |
 
 Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, not audited, Devnet only.**
 
@@ -25,7 +27,7 @@ Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, not audite
 ## Contents
 
 1. [Why: the threat, and who faces it first](#1-why-the-threat-and-who-faces-it-first)
-2. [What is new in v0.2 (institutional upgrades)](#2-what-is-new-in-v02-institutional-upgrades)
+2. [What is new in v0.2 and v0.3](#2-what-is-new-in-v02-and-v03)
 3. [Components and architecture](#3-components-and-architecture)
 4. [Cryptographic specification (protocol v2)](#4-cryptographic-specification-protocol-v2)
 5. [Threat model and security model](#5-threat-model-and-security-model)
@@ -79,7 +81,7 @@ an optional classical co-signer.
 > dates above come from the secondary reports linked here, and the design does not depend on any unreleased
 > protocol feature.
 
-## 2. What is new in v0.2 (institutional upgrades)
+## 2. What is new in v0.2 and v0.3
 
 | Upgrade | What it does | Cost |
 |---|---|---|
@@ -100,6 +102,17 @@ was upgraded in place: the program id is unchanged, and v1 state accounts are re
 | Rotation intents valid for about 24 h, persisted before broadcast and resent byte for byte on retry; 2 regular leaves (61, 62) kept as rotation fallbacks | A failed or dropped `RotateRoot` is retried without ever signing leaf 63 twice, and an expired one can still rotate |
 | Extension approval screen decodes the instruction the wallet PDA would sign: System `Assign` / `Allocate` of the wallet are **blocked**, authority changes, closes, delegations, upgrades and unrecognized programs (**Unverified CPI (High Risk)**) need an explicit acknowledgment | One blind approval of `Assign(wallet)` would let another program debit all of the wallet's SOL |
 | Relayer: priority fee capped at 1,000 micro-lamports per CU, per-wallet budget (charged only after simulation passes), per-IP and global `Initialize` budgets, platform-wide per-IP firewall rule | Bounds what transactions that pass simulation and revert on chain can cost the relayer |
+
+**v0.3.0 (commercial layer, no on-chain change).** It turns the [business plan](docs/BUSINESS_PLAN.md) into live
+product surfaces. `crates/pq-xmss` and `programs/pq-wallet` are unchanged; the new commercial modules are BSL 1.1.
+
+| Module | What it does |
+|---|---|
+| Paymaster tiers and metering (`/api/relay`, `@0xcf02/solana-pq/paymaster`) | `Authorization: Bearer <key>` selects Pro ($199/month, $0.015 per action, +10% gas), Business ($999, $0.008, +8%) or Enterprise (custom, +3-5%); no key is the free public Devnet tier. Every sponsored transaction gets a structured metering log and `x-pq-*` headers; `RotateRoot` is metered at $0. A tier changes only the record: the anti-drain policy, budgets and fee-payer-only invariant are identical for everyone, and Devnet traffic is recorded `devnet-free`, never charged |
+| Swap-fee helper (`@0xcf02/solana-pq/swap-fee`) | `TREASURY_FEE_TIERS` (35 / 20 / 10 / 10 / 5 bps), `resolveSwapFeeBps`, `buildJupiterSwapFeeQuote` for Jupiter Swap V2 `/build` (`platformFeeBps`, `feeAccount`, `maxAccounts` capped at 16), and `checkJupiterBuild`, which refuses a route unless the fee signed in the instruction equals the tier, the route is one direct pool (`/build` has no direct-routes flag, so this is enforced client-side), the fee account is present and the PQ `Execute` fits 1,232 bytes. No second fee-transfer instruction is ever added |
+| Fee transparency (`decodeJupiterSwap`, `estimateExecuteTransactionBytes`, Apache-2.0 core) | Decodes Jupiter v6 `route` / `route_v2` families (fee, slippage, route steps; layouts checked against mainnet transactions) and computes the exact PQ transaction size before any leaf is reserved. The extension shows both next to the P4 review, and refuses an oversized transaction before reserving a one-time key. Measured today: a direct route fits only with at most 6 inner accounts, and Jupiter's `route_v2` alone needs 10, so swap routing waits for v0 transactions with lookup tables inside `Execute` (planned Q2 2027) |
+| [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) | The four offerings and tiers of the plan, an interactive paymaster / swap / assessment estimator built on the SDK tables, the "Complements Squads" positioning and a Devnet / pre-audit disclosure |
+| [`/enterprise`](https://solana-pq-wallet.vercel.app/enterprise) | Live `BPFLoaderUpgradeable` (and loader-v4) authority scanner on Mainnet, Devnet or a custom RPC: Single On-Curve Ed25519 Key, Squads v3 / v4 Vault, SPL Governance, PQ Wallet PDA (re-derived from the seeds when possible), Other PDA or Immutable; registry eligibility, migration scope, a copy-ready `@0xcf02/solana-pq/governance` command and an Assessment request |
 
 ## 3. Components and architecture
 
@@ -378,8 +391,8 @@ Solana still needs one Ed25519 fee-payer signature per transaction. The hub's
 protocol-level fee sponsorship:
 
 ```
-GET  /api/relay                          -> { relayer, programId, dripLamports, policy }
-POST /api/relay { transaction: base64 }  -> { signature, transaction }   (relayer signs as fee payer)
+GET  /api/relay                          -> { relayer, programId, dripLamports, policy, tier, metering }
+POST /api/relay { transaction: base64 }  -> { signature, transaction, metering }   (relayer signs as fee payer)
 POST /api/relay { op: "drip", state, wallet } -> 0.02 Devnet SOL to an initialized PQ wallet
 ```
 
@@ -400,6 +413,23 @@ sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/
   its budget; 3 sponsored `Initialize` per IP and 60 in total per hour (each costs about 0.0018 SOL of rent);
   600 sponsored transactions per hour in total. These counters are per server instance. A Vercel Firewall
   rule (60 `POST /api/relay` per IP per 10 minutes) applies across instances and regions.
+
+**Paymaster tiers and metering (v0.3.0).** An optional `Authorization: Bearer <api key>` header selects a tier
+(`PQ_PRO_API_KEYS`, `PQ_BUSINESS_API_KEYS`, `PQ_ENTERPRISE_API_KEYS`; keys are compared as SHA-256 digests in
+constant time, and an unknown key is refused with 401, never downgraded). After broadcast the relay logs one JSON
+event (`type: "pq.paymaster.metering"`, the API key only as a fingerprint) and answers with:
+
+| Header | Meaning |
+|---|---|
+| `x-pq-tier` | `public-devnet`, `pro`, `business` or `enterprise` |
+| `x-pq-action-fee-usd` | action fee recorded for this transaction (`RotateRoot` and the free tier: 0) |
+| `x-pq-gas-admin-bps` | admin fee on the sponsored network cost (1,000 / 800 / 300-500 bps) |
+| `x-pq-estimated-network-lamports` | base fee + priority fee on the CU limit + rent funded by the relayer |
+| `x-pq-billable-action` | `true` when the transaction holds an action billed at a non-zero price |
+| `x-pq-metered-actions`, `x-pq-settlement`, `x-pq-metering-id` | the actions, `devnet-free` or `ledger`, the event id |
+
+The SDK exposes them as `RelayFeePayer.lastTelemetry` (`RelayFeePayer.connect(url, fetch, { apiKey })`). Tiers
+never change the policy, the budgets or what the relayer signs.
 
 Residual cost, by design: simulation cannot prove that a transaction will succeed on chain (an `Execute` can
 target a program that behaves differently in simulation, or two copies of one intent can race). Such a
@@ -478,6 +508,11 @@ in the memory-backed `chrome.storage.session`. The extension registers through t
 needs the wallet's signature is wrapped into a PQ-signed `Execute`. v0.2 of the extension speaks protocol v2;
 wallets created with v0.1 must be re-created.
 
+**Fees and routing (v0.3.0).** For a Jupiter swap the approval screen also shows the integrator fee signed in the
+swap (`platformFeeBps`), whether it matches a Solana PQ Wallet tier, the slippage and the route length, plus the
+exact size of the PQ transaction. A transaction that cannot fit one `Execute` is refused before a one-time key is
+reserved. The P4 review below is unchanged: Jupiter remains an Unverified CPI that needs an acknowledgment.
+
 **Approval screen (v0.2.1).** Before you approve a dApp transaction, the extension decodes the instruction the
 wallet PDA would sign (System, SPL Token, Token-2022, Associated Token Account, loader-v3, Memo):
 
@@ -513,7 +548,7 @@ platform-tools v1.58 for SBPFv3 (downloaded by `cargo build-sbf`), Node.js 20 or
 # Rust: SBPFv3 build of both programs + 12 crypto unit tests + 21 LiteSVM integration tests + benchmarks
 bash scripts/test-program.sh
 
-# TypeScript: SDK (10 tests incl. Rust<->TS vectors) + relay policy (6 tests), builds, typecheck
+# TypeScript: SDK (39 tests incl. Rust<->TS vectors) + web (23: relay policy, metering, scanner), builds, typecheck
 npm install
 npm test
 npm run build            # sdk -> extension (.zip) -> web
@@ -547,6 +582,13 @@ resumes interrupted uploads, skips chunks already on chain, and records `docs/de
    | `RELAY_DRIP_LAMPORTS` | no | Drip size (default 20,000,000 = 0.02 SOL; `0` disables) |
    | `RELAY_FLOOR_LAMPORTS` | no | Drips stop below this relayer balance (default 0.5 SOL) |
    | `NEXT_PUBLIC_RPC_URL` | no | Browser RPC (default public Devnet, rate-limited) |
+   | `PQ_PRO_API_KEYS`, `PQ_BUSINESS_API_KEYS`, `PQ_ENTERPRISE_API_KEYS` | no | Comma-separated paymaster API keys (24+ characters each) per tier; none set = public tier only |
+   | `PQ_ENTERPRISE_ACTION_FEE_USD`, `PQ_ENTERPRISE_GAS_ADMIN_BPS` | no | Enterprise contract terms, clamped to $0.002-0.005 and 300-500 bps (default 0.005 and 500) |
+   | `PQ_METERING_SETTLEMENT` | no | `ledger` to mark Devnet events billable (default `devnet-free`) |
+   | `MAINNET_RPC_URL` | no | Private mainnet RPC for `/api/scan` (tried first, never sent to the browser) |
+   | `NEXT_PUBLIC_MAINNET_RPC_URL` | no | Mainnet RPC for the scanner's browser fallback (default public mainnet, rate-limited) |
+   | `TREASURY_FEE_RECIPIENT` | no | Treasury owner (ideally a PQ wallet PDA) whose USDC fee account the swap-fee preview shows |
+   | `NEXT_PUBLIC_ASSESSMENT_URL` | no | Private intake form for Readiness Assessment requests (default: a GitHub issue with no program details) |
 
    Without `RELAYER_SECRET_KEY` the relay answers 503 and the playground falls back to the gas burner.
 3. Deploy: `cd apps/web && vercel link && vercel --prod`.
@@ -614,7 +656,7 @@ governance (live on Devnet), the policy-checked gas relayer, SDK, extension, mob
 | Scope | License |
 |---|---|
 | Everything not listed below, including the verifiable core `crates/pq-xmss` and `programs/pq-wallet`, the SDK core, the extension, the mobile app and the hub UI | [Apache-2.0](LICENSE) |
-| Institutional modules: `apps/web/src/app/api/relay/route.ts`, `apps/web/src/lib/relay-policy.ts`, `apps/web/test/relay-policy.test.ts`, `packages/sdk/src/governance.ts`, `packages/sdk/scripts/governance-devnet.ts` | [Business Source License 1.1](LICENSE-BSL) |
+| Commercial modules: the paymaster (`apps/web/src/app/api/relay/route.ts`, `apps/web/src/lib/relay-policy.ts`, `apps/web/src/lib/relay-metering.ts`, `packages/sdk/src/paymaster.ts`), swap-fee tiering (`packages/sdk/src/swap-fee.ts`), governance (`packages/sdk/src/governance.ts`, `packages/sdk/scripts/governance-devnet.ts`), enterprise onboarding (`apps/web/src/lib/authority-scanner.ts`, `apps/web/src/app/api/scan/route.ts`, `apps/web/src/app/enterprise/page.tsx`, `apps/web/src/components/AuthorityScanner.tsx`) and their tests (the full list is in [LICENSE-BSL](LICENSE-BSL)) | [Business Source License 1.1](LICENSE-BSL) |
 
 - **Why the split.** The cryptography and the on-chain program stay under Apache-2.0 so anyone can verify, audit,
   build and deploy them. The paymaster and the governance tooling are the commercial layer.
@@ -626,4 +668,8 @@ governance (live on Devnet), the policy-checked gas relayer, SDK, extension, mob
     need a commercial license.
   - Change Date: 2030-12-16, when these files become Apache-2.0.
 - Each BSL file carries an `SPDX-License-Identifier: BUSL-1.1` header. The SDK package is
-  `(Apache-2.0 AND BUSL-1.1)`, and its BSL part lives only at the `@0xcf02/solana-pq/governance` subpath.
+  `(Apache-2.0 AND BUSL-1.1)`, and its BSL part lives only at the `@0xcf02/solana-pq/governance`, `/paymaster` and
+  `/swap-fee` subpaths. Fee transparency stays open: the Jupiter decoder and the `Execute` size budget are in the
+  Apache-2.0 core.
+- **Commercial model.** Pricing tiers, revenue flows and the sales plan built on this split are in
+  [docs/BUSINESS_PLAN.md](docs/BUSINESS_PLAN.md).

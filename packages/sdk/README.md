@@ -16,7 +16,14 @@ program governance on Solana with persistent, rotatable Merkle-Winternitz (WOTS+
 - `inspectWalletInstruction`: decodes an instruction the wallet PDA would sign and grades it `block`, `high`,
   `warn` or `info`, for approval screens.
 - Fee payers: a local Ed25519 gas burner, or `RelayFeePayer` for a sponsoring relayer (no user Ed25519 key).
+- `decodeJupiterSwap` and `estimateExecuteTransactionBytes`: read the integrator fee of a Jupiter v6 swap, and
+  compute the exact size of an `Execute` transaction before any leaf is reserved.
+- `RelayFeePayer.connect(url, fetch, { apiKey })`: paid paymaster tiers; `lastTelemetry` holds the `x-pq-*`
+  metering headers of the last sponsored transaction.
 - `@0xcf02/solana-pq/governance`: a PQ wallet as `BPFLoaderUpgradeable` upgrade authority (BSL 1.1, see below).
+- `@0xcf02/solana-pq/paymaster`: paymaster tiers, per-transaction metering and monthly estimates (BSL 1.1).
+- `@0xcf02/solana-pq/swap-fee`: swap-fee tiers and the Jupiter Swap V2 `/build` helper with direct-route, fee and
+  byte-budget checks (BSL 1.1).
 
 ```ts
 import { createConnection, PqWallet, PqWalletClient, randomBytes, RelayFeePayer } from '@0xcf02/solana-pq';
@@ -48,6 +55,16 @@ await gov.setAuthority(program, successorWalletPda);                 // PQ -> PQ
 Scripts (from the repository root): `npm test -w packages/sdk`, `npm run deploy:devnet`, `npm run e2e:devnet`,
 `npm run governance:devnet`.
 
-License: `(Apache-2.0 AND BUSL-1.1)`. Everything is Apache-2.0 except `src/governance.ts` and
-`scripts/governance-devnet.ts`, which are under the Business Source License 1.1 (Devnet / Testnet and evaluation
+```ts
+import { buildJupiterSwapFeeQuote, checkJupiterBuild, fetchJupiterSwapBuild, treasuryFeeAccount } from '@0xcf02/solana-pq/swap-fee';
+
+const quote = buildJupiterSwapFeeQuote({ inputMint, outputMint, amount, taker: wallet.address, tier: 'vault-plus',
+  feeAccount: treasuryFeeAccount(treasury, outputMint) });                   // platformFeeBps = 20
+const plan = checkJupiterBuild(quote, await fetchJupiterSwapBuild(quote, { apiKey }), { wallet: wallet.address });
+if (!plan.ok) throw new Error(plan.problems.join('; '));                     // fee, direct route, 1,232 bytes
+await client.execute(plan.swapInstruction);
+```
+
+License: `(Apache-2.0 AND BUSL-1.1)`. Everything is Apache-2.0 except `src/governance.ts`, `src/paymaster.ts`,
+`src/swap-fee.ts`, their tests and `scripts/governance-devnet.ts`, which are under the Business Source License 1.1 (Devnet / Testnet and evaluation
 use granted; Change Date 2030-12-16, Change License Apache-2.0). See the repository's `LICENSE` and `LICENSE-BSL`.
