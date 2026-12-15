@@ -364,3 +364,40 @@ fn squads_vault_as_hybrid_guardian(rows: &mut Rows) {
     rows.push(("squads vault_transaction_execute -> PQ TransferSol (vault as guardian)", l.compute_units, l.tx_bytes, "v1"));
     assert_eq!(svm.get_balance(&dest).unwrap(), SOL);
 }
+
+/// Cross-language vectors for `packages/sdk/src/squads.ts` (no Squads binary
+/// needed): the instruction bytes and account lists the LiteSVM tests above
+/// execute, for fixed inputs.
+#[test]
+fn squads_vectors() {
+    let metas = |ix: &Instruction| -> String {
+        ix.accounts
+            .iter()
+            .map(|m| format!("{{\"pubkey\": \"{}\", \"isSigner\": {}, \"isWritable\": {}}}", m.pubkey, m.is_signer, m.is_writable))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let ixj = |name: &str, ix: &Instruction| format!("    \"{name}\": {{\"dataHex\": \"{}\", \"keys\": [{}]}}", hex(&ix.data), metas(ix));
+    let (treasury, create_key, creator) = (det_keypair(201).pubkey(), det_keypair(202).pubkey(), det_keypair(203).pubkey());
+    let members: Vec<Address> = (204..207u8).map(|t| det_keypair(t).pubkey()).collect();
+    let multisig = multisig_pda(&create_key);
+    let vault = vault_pda(&multisig, 0);
+    let upgrade = loader_v3::upgrade_ix(&det_keypair(207).pubkey(), &det_keypair(208).pubkey(), &creator, &vault);
+    let (message, remaining) = vault_message(&vault, &[upgrade]);
+    let rem = Instruction { program_id: SQUADS, accounts: remaining.clone(), data: vec![] };
+    let out = format!(
+        "{{\n  \"generator\": \"tests/integration/tests/squads.rs (squads_vectors)\",\n  \"inputs\": {{\"treasury\": \"{treasury}\", \"createKey\": \"{create_key}\", \"creator\": \"{creator}\", \"members\": [{}], \"threshold\": 2, \"timeLock\": 3600, \"program\": \"{}\", \"buffer\": \"{}\"}},\n  \"multisig\": \"{multisig}\",\n  \"vault\": \"{vault}\",\n  \"vaultMessageHex\": \"{}\",\n  \"remaining\": [{}],\n{},\n{},\n{},\n{},\n{}\n}}\n",
+        members.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", "),
+        det_keypair(207).pubkey(),
+        det_keypair(208).pubkey(),
+        hex(&message),
+        metas(&rem),
+        ixj("multisigCreateV2", &multisig_create_ix(&treasury, &create_key, &creator, &members, 2, 3600)),
+        ixj("vaultTransactionCreate", &vault_transaction_create_ix(&multisig, 1, &members[0], &creator, &message)),
+        ixj("proposalCreate", &proposal_create_ix(&multisig, 1, &members[0], &creator)),
+        ixj("proposalApprove", &proposal_approve_ix(&multisig, 1, &members[1])),
+        ixj("vaultTransactionExecute", &vault_transaction_execute_ix(&multisig, 1, &members[0], &remaining)),
+    );
+    std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/sdk/test/squads-vectors.json"), out).unwrap();
+}
