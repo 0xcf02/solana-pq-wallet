@@ -1,0 +1,9 @@
+Proof-of-concept check, scripts/poc-check.mjs, 2026-12-15.
+Each fix is reverted in turn; the exploit-replaying test must fail (KILLED).
+
+KILLED   SR-01 no on-chain leaf-history scan before the first signature in a tree  (SR-01: a restored device finds the leaf exposed by a failed transaction and never signs it again; SR-01: a published rotation that did not land is found on chain and resent byte for byte)
+KILLED   SR-02 the relay reply's message is not compared with the submitted one  (SR-02: relay replies are rejected unless they carry the submitted message and its own signature)
+KILLED   SR-03 the relayer's simulated balance drop is not capped  (SR-03: the relayer may lose at most the fee plus the listed rent in simulation, and rent is counted)
+KILLED   SR-04 dApp instructions that list the gas burner are not refused  (SR-04: dApp setup instructions that list the gas burner are refused, whatever signer flag they declare)
+KILLED   SR-05 an upgrade is signed without checking the buffer's authority  (SR-05: an upgrade from a buffer the PQ wallet does not control is refused before a leaf is reserved)
+KILLED   SR-09 rate budgets checked without reserving (check-then-charge)  (concurrent reservations never exceed the cap (the v0.3.1 check-then-charge overshoot); one transaction with several Initialize is charged all its uses)

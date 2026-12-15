@@ -38,6 +38,8 @@ jobs:
         run: npm test
       - name: Typecheck every workspace
         run: npm run typecheck
+      - name: Medium findings and SR-09 - each fix reverted must fail its exploit test
+        run: node scripts/poc-check.mjs && git diff --exit-code -- packages apps/web/src
       - name: Build SDK, extension and web hub
         run: npm run build
 
