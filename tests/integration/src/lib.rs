@@ -525,6 +525,17 @@ pub fn send_v1(
     ixs: &[Instruction],
     extra: &[&Keypair],
 ) -> Result<(Landed, TransactionMetadata), FailedTransactionMetadata> {
+    send_v1_cu(svm, payer, ixs, extra, V1_COMPUTE_UNIT_LIMIT)
+}
+
+/// [`send_v1`] with an explicit compute-unit limit (at most 1,400,000).
+pub fn send_v1_cu(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    ixs: &[Instruction],
+    extra: &[&Keypair],
+    cu_limit: u32,
+) -> Result<(Landed, TransactionMetadata), FailedTransactionMetadata> {
     use solana_message::{v1, VersionedMessage};
     use solana_transaction::versioned::VersionedTransaction;
     let mut signers: Vec<&Keypair> = vec![payer];
@@ -534,7 +545,7 @@ pub fn send_v1(
         ixs,
         svm.latest_blockhash(),
         v1::TransactionConfig::empty()
-            .with_compute_unit_limit(V1_COMPUTE_UNIT_LIMIT)
+            .with_compute_unit_limit(cu_limit)
             .with_loaded_accounts_data_size_limit(V1_LOADED_ACCOUNTS_LIMIT),
     )
     .expect("compile v1 message");
@@ -546,6 +557,22 @@ pub fn send_v1(
     svm.expire_blockhash();
     let meta = res?;
     Ok((Landed { compute_units: meta.compute_units_consumed, tx_bytes }, meta))
+}
+
+/// Wire size `ixs` would have as one v1 transaction from `payer` (one
+/// signature), without sending it.
+pub fn v1_size(payer: &Address, ixs: &[Instruction]) -> usize {
+    use solana_message::v1;
+    let msg = v1::Message::try_compile_with_config(
+        payer,
+        ixs,
+        Default::default(),
+        v1::TransactionConfig::empty()
+            .with_compute_unit_limit(V1_COMPUTE_UNIT_LIMIT)
+            .with_loaded_accounts_data_size_limit(V1_LOADED_ACCOUNTS_LIMIT),
+    )
+    .expect("compile v1 message");
+    msg.serialize().len() + 64 * msg.header.num_required_signatures as usize
 }
 
 /// Assert a failed v1 transaction carries `Custom(code)`.

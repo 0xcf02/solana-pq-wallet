@@ -37,6 +37,13 @@ cargo build-sbf \
   --arch "${ARCH}" \
   --sbf-out-dir target/deploy
 
+# Benchmark-only HSS/LMS verifier (HSM feasibility study).
+cargo build-sbf \
+  --manifest-path programs/lms-bench/Cargo.toml \
+  --tools-version "${TOOLS_VERSION}" \
+  --arch "${ARCH}" \
+  --sbf-out-dir target/deploy
+
 # NIST category 3 build (n = 24): a separate program with its own id.
 cargo build-sbf \
   --manifest-path programs/pq-wallet/Cargo.toml \
