@@ -1,0 +1,38 @@
+[package]
+name = "pq-wallet-fuzz"
+description = "cargo-fuzz targets: instruction parsing, authorization policy and WOTS+/Merkle verification"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pq-wallet = { path = "../programs/pq-wallet", features = ["no-entrypoint"] }
+pq-xmss = { path = "../crates/pq-xmss", features = ["signer"] }
+
+# Standalone workspace: cargo-fuzz needs nightly and sanitizers, which the
+# main workspace does not use.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "parse_instruction"
+path = "fuzz_targets/parse_instruction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
