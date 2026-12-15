@@ -2,6 +2,7 @@
 //!
 //! Accounts:
 //! 0. `[writable]` state PDA
+//! 1.. optional: the guardian as signer (hybrid mode)
 //!
 //! Signed body: `new_root || new_pub_seed`.
 //!
@@ -16,7 +17,7 @@ use crate::{error::VaultError, state::VaultState, tag};
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use pq_xmss::{Hash, N};
 
-pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
     let [state, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -25,11 +26,12 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         return Err(VaultError::InvalidInstruction.into());
     }
     let body: [&[u8]; 1] = [args];
-    authorize(program_id, state, tag::ROTATE_ROOT, &auth, &body)?;
+    authorize(program_id, accounts, state, tag::ROTATE_ROOT, &auth, &body)?;
 
     let new_root: Hash = args[..N].try_into().unwrap();
     let new_pub_seed: Hash = args[N..].try_into().unwrap();
-    let mut data = state.try_borrow_mut()?;
+    let mut state_view = *state;
+    let mut data = state_view.try_borrow_mut()?;
     let mut st = VaultState(&mut data);
     let epoch = st.epoch().checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?;
     st.set_epoch(epoch);

@@ -15,7 +15,7 @@ pub enum VaultError {
     InvalidSignature = 3,
     /// The signed intent's expiry slot has passed.
     SignatureExpired = 4,
-    /// Leaf 63 is reserved for `RotateRoot`, so a vault can never be bricked.
+    /// Leaf 63 is reserved for `RotateRoot`, so a wallet can never be bricked.
     ReservedLeaf = 5,
     /// State account has the wrong owner, size, discriminator or address.
     InvalidStateAccount = 6,
@@ -33,6 +33,11 @@ pub enum VaultError {
     InvalidPda = 12,
     /// An Execute account flag byte has unknown bits set.
     InvalidAccountFlags = 13,
+    /// Hybrid mode is on and the guardian (Ed25519 co-signer) did not sign,
+    /// or `SetGuardian` names a new guardian that did not sign.
+    GuardianSignatureMissing = 14,
+    /// The guardian may not be the wallet PDA, the state PDA or the program.
+    InvalidGuardian = 15,
 }
 
 impl From<VaultError> for ProgramError {

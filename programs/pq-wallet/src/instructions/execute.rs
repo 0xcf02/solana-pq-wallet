@@ -9,6 +9,7 @@
 //! 1. `[]`         wallet PDA (mark writable if the CPI writes to it)
 //! 2. `[]`         target program
 //! 3.. `n` accounts, in the exact order of the inner instruction
+//! *. optional trailing accounts: the guardian as signer (hybrid mode)
 //!
 //! `flags[i]`: bit 0 = writable, bit 1 = signer. Other bits must be zero.
 //!
@@ -35,7 +36,7 @@ pub const MAX_EXEC_ACCOUNTS: usize = 16;
 const FLAG_WRITABLE: u8 = 0b01;
 const FLAG_SIGNER: u8 = 0b10;
 
-pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
     let [state, wallet, target, metas @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -77,8 +78,8 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
     body[k + 1] = cpi_data;
     k += 2;
 
-    let ok = authorize(program_id, state, tag::EXECUTE, &auth, &body[..k])?;
-    check_wallet(program_id, wallet, &ok)?;
+    let ok = authorize(program_id, accounts, state, tag::EXECUTE, &auth, &body[..k])?;
+    check_wallet(wallet, &ok)?;
 
     let mut ix_accounts =
         [const { MaybeUninit::<InstructionAccount>::uninit() }; MAX_EXEC_ACCOUNTS];

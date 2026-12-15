@@ -1,9 +1,9 @@
-//! Vault state account layout (88 bytes, little-endian, no padding).
+//! Wallet state account layout (128 bytes, little-endian, no padding).
 //!
 //! | Offset | Size | Field         | Notes                                    |
 //! |--------|------|---------------|------------------------------------------|
 //! | 0      | 1    | discriminator | `0x50` ('P')                             |
-//! | 1      | 1    | version       | `1`                                      |
+//! | 1      | 1    | version       | `2`                                      |
 //! | 2      | 1    | state_bump    | canonical bump of the state PDA          |
 //! | 3      | 1    | wallet_bump   | canonical bump of the wallet PDA         |
 //! | 4      | 4    | epoch         | tree generation, +1 on every rotation    |
@@ -11,13 +11,15 @@
 //! | 16     | 8    | actions       | total PQ-authorized actions executed     |
 //! | 24     | 32   | vault_id      | `root_0 || pub_seed_0`, PDA seed         |
 //! | 56     | 16   | root          | current Merkle root                      |
-//! | 72     | 16   | pub_seed      | current public seed (hash tweak)         |
+//! | 72     | 16   | pub_seed      | current public seed                      |
+//! | 88     | 32   | guardian      | Ed25519 co-signer, all-zero = PQ only    |
+//! | 120    | 8    | reserved      | zero                                     |
 
 use pq_xmss::{Hash, N};
 
 pub const DISCRIMINATOR: u8 = 0x50;
-pub const VERSION: u8 = 1;
-pub const STATE_LEN: usize = 88;
+pub const VERSION: u8 = 2;
+pub const STATE_LEN: usize = 128;
 
 pub const OFF_DISC: usize = 0;
 pub const OFF_VERSION: usize = 1;
@@ -29,6 +31,10 @@ pub const OFF_ACTIONS: usize = 16;
 pub const OFF_VAULT_ID: usize = 24;
 pub const OFF_ROOT: usize = 56;
 pub const OFF_PUB_SEED: usize = 72;
+pub const OFF_GUARDIAN: usize = 88;
+
+/// Guardian value meaning "no classical co-signer".
+pub const NO_GUARDIAN: [u8; 32] = [0u8; 32];
 
 /// Zero-copy view over the raw state bytes.
 pub struct VaultState<'a>(pub &'a mut [u8]);
@@ -78,5 +84,13 @@ impl VaultState<'_> {
     pub fn set_tree(&mut self, root: &Hash, pub_seed: &Hash) {
         self.0[OFF_ROOT..OFF_ROOT + N].copy_from_slice(root);
         self.0[OFF_PUB_SEED..OFF_PUB_SEED + N].copy_from_slice(pub_seed);
+    }
+    #[inline(always)]
+    pub fn guardian(&self) -> [u8; 32] {
+        self.0[OFF_GUARDIAN..OFF_GUARDIAN + 32].try_into().unwrap()
+    }
+    #[inline(always)]
+    pub fn set_guardian(&mut self, g: &[u8; 32]) {
+        self.0[OFF_GUARDIAN..OFF_GUARDIAN + 32].copy_from_slice(g);
     }
 }

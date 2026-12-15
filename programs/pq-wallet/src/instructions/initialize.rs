@@ -9,6 +9,11 @@
 //! so whoever initializes a given id can only ever bind it to that root.
 //! Front-running an initialization therefore yields the identical state.
 //!
+//! A guardian (hybrid mode) cannot be set here: an unauthenticated
+//! initializer could otherwise front-run the owner with a guardian of its own
+//! and freeze the wallet. Hybrid mode is enabled afterwards with the
+//! PQ-authorized `SetGuardian`.
+//!
 //! The state PDA may already hold lamports (anyone can send SOL to any
 //! address). Instead of failing with `AccountAlreadyInUse`, which would let a
 //! griefer block a vault forever, a pre-funded PDA is topped up, allocated
@@ -28,7 +33,7 @@ use pinocchio::{
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pq_xmss::{vault_id, Hash, N};
 
-pub fn process(program_id: &Address, accounts: &mut [AccountView], args: &[u8]) -> ProgramResult {
+pub fn process(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> ProgramResult {
     let [payer, state_acc, system_program, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -78,7 +83,8 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], args: &[u8]) 
         Assign { account: state_acc, owner: program_id }.invoke_signed(&[signer])?;
     }
 
-    let mut data = state_acc.try_borrow_mut()?;
+    let mut state_view = *state_acc;
+    let mut data = state_view.try_borrow_mut()?;
     data[state::OFF_DISC] = state::DISCRIMINATOR;
     data[state::OFF_VERSION] = state::VERSION;
     data[state::OFF_STATE_BUMP] = state_bump;
@@ -89,5 +95,6 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], args: &[u8]) 
     st.set_spent(0);
     st.set_actions(0);
     st.set_tree(&root, &pub_seed);
+    st.set_guardian(&state::NO_GUARDIAN);
     Ok(())
 }

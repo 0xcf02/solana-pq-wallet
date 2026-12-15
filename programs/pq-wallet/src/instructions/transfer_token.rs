@@ -7,6 +7,7 @@
 //! 3. `[]`         mint
 //! 4. `[writable]` destination token account
 //! 5. `[]`         token program (SPL Token or Token-2022)
+//! *. optional trailing accounts: the guardian as signer (hybrid mode)
 //!
 //! Signed body:
 //! `token_program || source || mint || destination || amount (u64 le) || decimals (u8)`.
@@ -23,7 +24,7 @@ use pinocchio::{
 };
 use pinocchio_token::{instructions::TransferChecked, TokenInterface, TokenProgram};
 
-pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
     let [state, wallet, source, mint, destination, token_program, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -42,8 +43,8 @@ pub fn process(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         destination.address().as_array(),
         args,
     ];
-    let ok = authorize(program_id, state, tag::TRANSFER_TOKEN, &auth, &body)?;
-    check_wallet(program_id, wallet, &ok)?;
+    let ok = authorize(program_id, accounts, state, tag::TRANSFER_TOKEN, &auth, &body)?;
+    check_wallet(wallet, &ok)?;
 
     let bump = [ok.wallet_bump];
     let seeds = [Seed::from(WALLET_SEED), Seed::from(&ok.vault_id), Seed::from(&bump)];
