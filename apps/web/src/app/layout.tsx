@@ -18,10 +18,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               <span className="grid h-7 w-7 place-items-center rounded-md bg-pq text-xs font-black text-ink">PQ</span>
               Solana PQ Wallet
             </Link>
-            <div className="flex items-center gap-5 text-sm text-mute">
+            <div className="flex flex-wrap items-center justify-end gap-x-5 gap-y-2 text-sm text-mute">
               <Link href="/#how" className="hover:text-pq">How it works</Link>
               <Link href="/#benchmarks" className="hover:text-pq">Benchmarks</Link>
               <Link href="/#download" className="hover:text-pq">Download</Link>
+              <Link href="/pricing" className="hover:text-pq">Pricing</Link>
+              <Link href="/enterprise" className="hover:text-pq">Enterprise</Link>
               <Link href="/playground" className="btn-primary !py-1.5">Devnet playground</Link>
               <a href="https://github.com/0xcf02/solana-pq-wallet" className="hover:text-pq" target="_blank" rel="noreferrer">
                 GitHub
@@ -31,7 +33,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         </header>
         <main className="mx-auto max-w-6xl px-5 pb-24">{children}</main>
         <footer className="border-t border-edge/70 py-8 text-center text-xs text-mute">
-          Solana PQ Wallet is experimental software deployed on Devnet. Not audited. Apache-2.0.
+          Solana PQ Wallet is experimental software deployed on Devnet. Not audited. Open core: Apache-2.0, with the paymaster, metering, governance and enterprise modules under BSL 1.1.
         </footer>
       </body>
     </html>

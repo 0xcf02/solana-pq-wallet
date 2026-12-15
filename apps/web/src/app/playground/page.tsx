@@ -1,6 +1,14 @@
 import Playground from '@/components/Playground';
+import SwapFeePreview from '@/components/SwapFeePreview';
 
 export const metadata = { title: 'Devnet playground: Solana PQ Wallet' };
+
+/** Treasury owner of the swap fee accounts (server env, read at build time). */
+function treasury(): string | null {
+  const v = process.env.TREASURY_FEE_RECIPIENT?.trim();
+  if (!v || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) return null;
+  return v;
+}
 
 export default function Page() {
   return (
@@ -13,6 +21,7 @@ export default function Page() {
         browser&apos;s localStorage. Devnet only.
       </p>
       <Playground />
+      <SwapFeePreview treasury={treasury()} />
     </div>
   );
 }
