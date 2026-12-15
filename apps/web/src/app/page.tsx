@@ -96,8 +96,9 @@ export default function Home() {
                 (Solana is going post-quantum, Dec 3, 2026)
               </a>{' '}
               targets post-quantum protection of mainnet assets by March 31, 2027 and post-quantum consensus by the end of
-              2027. A 60-company working group coordinates the migration. Until then, lattice signatures such as ML-DSA-44
-              (2,420 bytes) do not fit a 1,232-byte transaction and have no SBF syscall.
+              2027. A 60-company working group coordinates the migration. Lattice signatures now fit 4,096-byte v1
+              transactions (SIMD-0385, active), but a software Falcon-512 verify costs ~175k CU with no syscall (SIMD-0461 was
+              closed). Solana PQ Wallet verifies in ~43k CU inside a legacy 1,232-byte transaction, on hash assumptions only.
             </li>
           </ul>
         </div>
@@ -327,13 +328,14 @@ eas build -p android --profile preview   # installable APK`}</pre>
           </div>
           <div>
             <div className="font-semibold text-slate-200">Phase 2: Q1 2027</div>
-            External cryptographic and program audit, formal verification of the u64 bitmask transitions, air-gapped
-            offline signing (intents sign no blockhash).
+            Solana Audit Skill review rounds with public findings (no third-party firm audit is required; one can be
+            client-funded or grant-sponsored), formal verification of the u64 bitmask transitions, air-gapped offline
+            signing (intents sign no blockhash).
           </div>
           <div>
             <div className="font-semibold text-slate-200">Phase 3: Q2 2027</div>
-            Migration bridge to Solana&apos;s native PQ Key Registry (targeted for March 31, 2027) and to Falcon-512 / ML-DSA-44
-            verification once the runtime exposes it.
+            Migration bridge to Solana&apos;s native PQ Key Registry (targeted for March 31, 2027), Falcon-512 / ML-DSA-44 as a
+            second signature family, and larger parameter sets on 4,096-byte v1 transactions.
           </div>
           <div>
             <div className="font-semibold text-slate-200">Phase 4: H2 2027</div>

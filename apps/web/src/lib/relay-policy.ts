@@ -42,7 +42,7 @@ export const CAPS = {
   txPerIp: { max: 40, windowMs: 10 * 60_000 },
   /** Sponsored (simulation-passing) transactions per PQ wallet. */
   txPerWallet: { max: 20, windowMs: 10 * 60_000 },
-  /** Sponsored `Initialize` (relayer pays about 0.0018 SOL of rent) per client IP. */
+  /** Sponsored `Initialize` (relayer pays the state account's rent, 659,200 lamports) per client IP. */
   initializePerIp: { max: 3, windowMs: 60 * 60_000 },
   /** Sponsored `Initialize`, all clients together. */
   initializeGlobal: { max: 60, windowMs: 60 * 60_000 },

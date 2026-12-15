@@ -102,7 +102,7 @@ export default function PricingPage() {
       </header>
 
       <div className="rounded-2xl border border-warn/40 bg-warn/5 p-4 text-sm text-warn" role="note">
-        <b>Devnet / pre-audit status.</b> {STATUS_DISCLOSURE}
+        <b>Devnet and assurance status.</b> {STATUS_DISCLOSURE}
       </div>
 
       <section className="grid gap-4 md:grid-cols-[1.3fr_1fr]">

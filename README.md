@@ -20,7 +20,8 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | License | Open core: Apache-2.0, with the paymaster, metering, governance and enterprise-onboarding modules under BSL 1.1 ([details](#18-licensing-open-core)) |
 | Business plan | [docs/BUSINESS_PLAN.md](docs/BUSINESS_PLAN.md): products, pricing, unit economics and go-to-market |
 
-Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, not audited, Devnet only.**
+Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, Devnet only, not audited by a third-party
+firm** (assurance: structured Solana Audit Skill reviews, see [section 5](#5-threat-model-and-security-model)).
 
 ---
 
@@ -60,8 +61,8 @@ Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, not audite
   March 31, 2027
   ([crypto.news](https://crypto.news/solana-post-quantum-asset-protection-march-2027/),
   [Solana Compass](https://solanacompass.com/news/anza-details-solanas-post-quantum-key-registry-and-a-falcon-512-prototype-that-averaged-18400-tps)),
-  and a proposed Falcon verification syscall (SIMD-0416) that, as of this writing, we found no evidence of being
-  activated.
+  and a Falcon verification proposal (SIMD-0461, first a precompile, then a syscall) that was closed without
+  merging on June 17, 2026.
 - **Retail users can wait for the registry. Protocols cannot.** A user can rotate keys once a migration path
   exists. A DeFi protocol, a DAO or an institutional treasury usually cannot move the things that matter most
   after the fact:
@@ -70,8 +71,12 @@ Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, not audite
   - **treasury, mint and DAO-executor authorities**, which are single Ed25519 keys or multisigs of them.
 
   These keys are high-value, long-lived and already public, which makes them the first systemic target.
-- **Until then, lattice signatures do not fit.** ML-DSA-44 signatures are 2,420 bytes, larger than a whole
-  1,232-byte transaction, and there is no SBF verification syscall for them today.
+- **Lattice signatures are possible on chain, but heavy.** Since 4,096-byte v1 transactions (SIMD-0385) activated
+  (mainnet slot 447,120,000, epoch 1035; Devnet slot 492,480,000), a Falcon-512 (666 B) or ML-DSA-44 (2,420 B)
+  signature fits in a transaction, and Blueshift's open-source verifier checks Falcon-512 without any syscall at
+  **~175k CU** (~133k CU with nonstandard TurboSHAKE). Solana PQ Wallet verifies its XMSS / WOTS+ signature in
+  **~43k CU (about 4× less)** with the native `sol_sha256` syscall, inside a **legacy 1,232-byte transaction** that
+  every wallet, RPC and relayer already handles, and relies only on hash assumptions (no lattice risk).
 
 **Solana PQ Wallet closes that gap now.** The same smart wallet holds SOL, SPL and Token-2022 balances, and acts
 as the upgrade authority, mint authority or DAO executor of any program. Its security rests only on SHA-256, plus
@@ -80,6 +85,16 @@ an optional classical co-signer.
 > Note on sources: the solana.com article rate-limited automated fetches during development (HTTP 429). The
 > dates above come from the secondary reports linked here, and the design does not depend on any unreleased
 > protocol feature.
+
+### How it compares (verified December 15, 2026; details in [docs/REFERENCES.md](docs/REFERENCES.md))
+
+| Project | Scheme and cost | Status | Difference from Solana PQ Wallet |
+|---|---|---|---|
+| **Solana PQ Wallet** (this repo) | WOTS+ / XMSS, SHA-256 via `sol_sha256`; 685-byte authorization header (693 B instruction data for a SOL transfer); 42,728 CU mean for a full PQ transfer | Live on Devnet; 36 Devnet transactions; not third-party audited | On-chain spent-leaf bitmask, hybrid Ed25519 co-signing, loader-v3 upgrade-authority governance, legacy 1,232-B transactions |
+| **Blueshift Vector** | Winternitz 849 B at 36.2k CU; XMSS (256 signatures per key) 1,037 B at 37.8k CU; Keccak-256 (verify + advance only) | Not deployed, audit not complete | Same PDA + hash-based pattern; rotation does not track spent keys or require a new key; no upgrade-authority governance |
+| **Blueshift `solana-falcon512`** | Falcon-512, 666 B signature, 897 B key; ~175k CU (SHAKE256), ~133k CU (TurboSHAKE256), no syscall | Verifier crate, not audited | Lattice; about 4× our CU; runtime wire keys need v1 transactions |
+| **Anza PoKoS** (`ed25519-pokos-program`) | STARK proof of knowledge of the Ed25519 seed: ~66 KB proof, ~5.6 GB prover RAM, 25 planned `Verify` steps assuming 4,096-B transactions | On-chain verifier still a placeholder | Keeps the address for seed-derived keys (registry path); institutional authorities need custody that works today |
+| **Anza Quantumglow** | Hash-based XMSS-style "Ax" votes for consensus | Research proposal | Same cryptographic family for consensus; it notes that user vaults do not protect fee-payer accounts, and our fee-payer-only relayer lets users hold no fee-payer key at all (the relayer's own key stays exposed, bounded by float caps) |
 
 ## 2. What is new in v0.2 and v0.3
 
@@ -111,7 +126,7 @@ product surfaces. `crates/pq-xmss` and `programs/pq-wallet` are unchanged; the n
 | Paymaster tiers and metering (`/api/relay`, `@0xcf02/solana-pq/paymaster`) | `Authorization: Bearer <key>` selects Pro ($199/month, $0.015 per action, +10% gas), Business ($999, $0.008, +8%) or Enterprise (custom, +3-5%); no key is the free public Devnet tier. Every sponsored transaction gets a structured metering log and `x-pq-*` headers; `RotateRoot` is metered at $0. A tier changes only the record: the anti-drain policy, budgets and fee-payer-only invariant are identical for everyone, and Devnet traffic is recorded `devnet-free`, never charged |
 | Swap-fee helper (`@0xcf02/solana-pq/swap-fee`) | `TREASURY_FEE_TIERS` (35 / 20 / 10 / 10 / 5 bps), `resolveSwapFeeBps`, `buildJupiterSwapFeeQuote` for Jupiter Swap V2 `/build` (`platformFeeBps`, `feeAccount`, `maxAccounts` capped at 16), and `checkJupiterBuild`, which refuses a route unless the fee signed in the instruction equals the tier, the route is one direct pool (`/build` has no direct-routes flag, so this is enforced client-side), the fee account is present and the PQ `Execute` fits 1,232 bytes. No second fee-transfer instruction is ever added |
 | Fee transparency (`decodeJupiterSwap`, `estimateExecuteTransactionBytes`, Apache-2.0 core) | Decodes Jupiter v6 `route` / `route_v2` families (fee, slippage, route steps; layouts checked against mainnet transactions) and computes the exact PQ transaction size before any leaf is reserved. The extension shows both next to the P4 review, and refuses an oversized transaction before reserving a one-time key. Measured today: a direct route fits only with at most 6 inner accounts, and Jupiter's `route_v2` alone needs 10, so swap routing waits for v0 transactions with lookup tables inside `Execute` (planned Q2 2027) |
-| [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) | The four offerings and tiers of the plan, an interactive paymaster / swap / assessment estimator built on the SDK tables, the "Complements Squads" positioning and a Devnet / pre-audit disclosure |
+| [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) | The four offerings and tiers of the plan, an interactive paymaster / swap / assessment estimator built on the SDK tables, the "Complements Squads" positioning and a Devnet / assurance-status disclosure |
 | [`/enterprise`](https://solana-pq-wallet.vercel.app/enterprise) | Live `BPFLoaderUpgradeable` (and loader-v4) authority scanner on Mainnet, Devnet or a custom RPC: Single On-Curve Ed25519 Key, Squads v3 / v4 Vault, SPL Governance, PQ Wallet PDA (re-derived from the seeds when possible), Other PDA or Immutable; registry eligibility, migration scope, a copy-ready `@0xcf02/solana-pq/governance` command and an Assessment request |
 
 ## 3. Components and architecture
@@ -263,9 +278,9 @@ randomizers, roots, digests, signatures and authentication paths, enforced by cr
 **Why n = 16?** With `w` = 16, `n` = 20 needs an 860-byte signature and `n` = 24 a 1,224-byte one. With the
 authentication path, an SPL transfer's accounts and the fee-payer signature, both exceed 1,232 bytes. `n` = 16 is
 the SLH-DSA-128 security parameter; v2's domain separation and randomized digest are what make that truncation
-sound. SIMD-0296 (4,096-byte transactions, per
-[solana.com/upgrades](https://solana.com/pt/upgrades/larger-transaction-sizes)) would allow `n` = 24 or 32
-(category 3 / 5) as a later parameter set.
+sound. 4,096-byte v1 transactions (SIMD-0385, active on mainnet and Devnet; the size was first proposed in
+SIMD-0296, still in Review) make room for `n` = 24 or 32 (category 3 / 5) as a later parameter set, once the
+program, SDK and relayer support v1 (today they build and sponsor legacy transactions only).
 
 **Why h = 6?** 64 leaves fill exactly one u64 bitmask word and cost 6 hashes per proof. `rotate_root` chains
 unlimited trees behind the same address.
@@ -295,8 +310,15 @@ transaction signatures it verifies.
 | Compromised classical guardian | PQ signature still required | None for theft; the guardian can refuse to co-sign |
 | Upgrade-authority hijack | Authority is the wallet PDA; only `Execute` (PQ, plus guardian) can upgrade or move it; the old Ed25519 deployer is rejected on chain (`IncorrectAuthority`) | Same as the wallet |
 
-**Not covered:** side channels in client devices, seed backup hygiene, the Devnet relayer's availability, and the
-unaudited status of the code.
+**Not covered:** side channels in client devices, seed backup hygiene, and the Devnet relayer's availability.
+
+**Assurance.** The code is **not externally audited by a third-party firm**. Security assurance is driven by
+structured Solana Audit Skill reviews (`auditor-skill` methodology), with findings and fixes tracked publicly in
+this repository; the v0.2.1 P1-P4 hardening (section 2) is the first published round. Institutional trust rests on
+(a) hybrid defense in depth: `SetGuardian` keeps the customer's existing Squads or HSM key a mandatory co-signer;
+(b) a minimal, reproducible Apache-2.0 core: a 34,584-byte Pinocchio program and Rust / TypeScript parity vectors;
+(c) 36 live Devnet transactions and the v0.2.1 hardening. A third-party firm audit is optional, client-funded or
+Foundation-grant-sponsored.
 
 ## 6. On-chain program
 
@@ -410,7 +432,7 @@ sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/
   initialized PQ wallets below 0.05 SOL, and only while the relayer holds its floor balance;
 - budgets: 40 requests per IP per 10 minutes; 20 sponsored transactions per PQ wallet (keyed by its state PDA) per
   10 minutes, charged only after simulation passes, so forged requests naming someone else's wallet cannot use up
-  its budget; 3 sponsored `Initialize` per IP and 60 in total per hour (each costs about 0.0018 SOL of rent);
+  its budget; 3 sponsored `Initialize` per IP and 60 in total per hour (each costs 659,200 lamports, about 0.00066 SOL, of rent);
   600 sponsored transactions per hour in total. These counters are per server instance. A Vercel Firewall
   rule (60 `POST /api/relay` per IP per 10 minutes) applies across instances and regions.
 
@@ -595,7 +617,7 @@ resumes interrupted uploads, skips chunks already on chain, and records `docs/de
 
 ## 16. Limitations
 
-- **Experimental and unaudited. Devnet only.**
+- **Experimental, Devnet only, not audited by a third-party firm** (Solana Audit Skill reviews, section 5).
 - **One-time keys must never sign twice.** The SDK reserves every leaf locally, under a lock, before anything is
   signed (`LeafTracker`); a leaf-state write that cannot be verified aborts the action. This state lives on one
   device.
@@ -607,7 +629,8 @@ resumes interrupted uploads, skips chunks already on chain, and records `docs/de
   byte for byte if the first attempt does not land. Regular actions stop two leaves early (leaves 61 and 62 are
   kept), so an expired rotation can still be signed on a fresh leaf.
 - **One PQ-authorized action per transaction** (684-byte header). Address lookup tables would allow larger CPIs.
-- **Category 1 only.** Higher categories need the larger transactions of SIMD-0296.
+- **Category 1 only.** 4,096-byte v1 transactions (SIMD-0385) are active and have room for `n` = 24 / 32, but the
+  program, SDK and relayer use legacy transactions only, so a category 3 / 5 parameter set is a new program version.
 - **The Devnet relayer** is a single server. Its budgets are in-memory and per instance (backed by a platform-wide
   per-IP firewall rule), and transactions that pass simulation can still revert on chain at a bounded fee cost.
 - **The pq-wallet program's own upgrade authority** on Devnet is still the deployer's Ed25519 key, so the program
@@ -621,8 +644,9 @@ domain-separated hashing, randomized wallet-bound intents, hybrid Ed25519 + XMSS
 governance (live on Devnet), the policy-checked gas relayer, SDK, extension, mobile app and public benchmarks.
 
 **Phase 2: Q1 2027. Assurance.**
-- External cryptographic review (parameter choice, tweakable hash, randomizer, key derivation) and an independent
-  program audit.
+- Structured Solana Audit Skill review rounds (parameter choice, tweakable hash, randomizer, key derivation,
+  program and relayer), with findings and fixes published. No third-party firm audit is required or budgeted; one
+  can be client-funded or Foundation-grant-sponsored.
 - Formal verification of the u64 bitmask transitions: a leaf bit only ever goes 0 to 1 within an epoch, the bit is
   set before any CPI, rotation is the only reset, and leaf 63 is reachable only by `RotateRoot`. Proven at the
   instruction level, for example with a model checker over the state machine.
@@ -639,9 +663,11 @@ governance (live on Devnet), the policy-checked gas relayer, SDK, extension, mob
 - Bridge to Solana's native **PQ Key Registry** (targeted for March 31, 2027): register the wallet's keys there and
   keep the same addresses, so assets and authorities move to the protocol-native path without a migration
   transaction.
-- Falcon-512 / ML-DSA-44 verification as soon as the runtime exposes it (SIMD-0416 proposes a Falcon syscall): a
-  second PQ signature family beside XMSS, either as an alternative or in a PQ-PQ hybrid.
-- Larger parameter sets (`n` = 24 / 32) once 4,096-byte transactions (SIMD-0296) are live.
+- Falcon-512 / ML-DSA-44 as a second PQ signature family beside XMSS (alternative or PQ-PQ hybrid): in software
+  today (~175k CU for Falcon-512, since SIMD-0461 was closed without merging), cheaper if a Keccak syscall
+  (SIMD-0579, status Idea) lands.
+- Larger parameter sets (`n` = 24 / 32) on 4,096-byte v1 transactions (SIMD-0385, active since mainnet epoch 1035),
+  which needs v1 support in the program build, SDK and relayer.
 
 **Phase 4: H2 2027. Institutional custody.**
 - On-chain **timelocks** for upgrades and authority changes (queue, delay, cancel), with public visibility.

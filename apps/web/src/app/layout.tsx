@@ -33,7 +33,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         </header>
         <main className="mx-auto max-w-6xl px-5 pb-24">{children}</main>
         <footer className="border-t border-edge/70 py-8 text-center text-xs text-mute">
-          Solana PQ Wallet is experimental software deployed on Devnet. Not audited. Open core: Apache-2.0, with the paymaster, metering, governance and enterprise modules under BSL 1.1.
+          Solana PQ Wallet is experimental software deployed on Devnet only. Reviewed with the Solana Audit Skill; not audited by a
+          third-party firm. Open core: Apache-2.0 core, with the paymaster, metering, governance and enterprise modules under BSL 1.1.
         </footer>
       </body>
     </html>

@@ -68,7 +68,7 @@ export default function EnterprisePage() {
       </section>
 
       <div className="rounded-2xl border border-warn/40 bg-warn/5 p-4 text-xs text-warn" role="note">
-        <b>Devnet / pre-audit status.</b> {STATUS_DISCLOSURE} Exposure reports are informational and private to the requester; we never publish a
+        <b>Devnet and assurance status.</b> {STATUS_DISCLOSURE} Exposure reports are informational and private to the requester; we never publish a
         protocol&apos;s key setup.
       </div>
     </div>

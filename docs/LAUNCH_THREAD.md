@@ -55,9 +55,9 @@ Numbers (LiteSVM + Devnet):
 
 **8/**
 Roadmap:
-Q1 2027: external crypto audit, formal verification of the bitmask, air-gapped signing
-Q2 2027: bridge to the native PQ Key Registry + Falcon-512/ML-DSA-44
-H2 2027: timelocks, M-of-N PQ thresholds, HSMs
+Q1 2027: Solana Audit Skill review rounds (not a third-party audit), formal verification of the bitmask, air-gapped signing
+Q2 2027: PQ Key Registry bridge + Falcon-512/ML-DSA-44 (4,096 B v1 txs are live)
+H2 2027: timelocks, M-of-N PQ, HSMs
 
 **9/**
 Try it: generate a tree in your browser, send SOL with a PQ signature, turn on hybrid mode, govern a loader-v3 buffer. No wallet setup.

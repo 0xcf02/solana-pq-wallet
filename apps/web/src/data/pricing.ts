@@ -37,7 +37,7 @@ export const OFFERINGS: Offering[] = [
       { label: 'Network', values: ['Devnet / Testnet', 'Mainnet', 'Mainnet', 'Mainnet, dedicated relayer'] },
       { label: 'Protected authorities', values: ['1 (Devnet)', '3', '15', 'Unlimited'] },
       { label: 'Treasury vaults', values: ['1 (Devnet)', '1', '5', 'Unlimited'] },
-      { label: 'Hybrid guardian (Squads vault, HSM key)', values: ['Yes', 'Yes', 'Yes', 'Yes'] },
+      { label: 'Hybrid guardian (Squads vault*, HSM key)', values: ['Yes', 'Yes', 'Yes', 'Yes'] },
       { label: 'Upgrade console, authority monitoring', values: ['Console only', 'Yes', 'Yes + Slack / PagerDuty', 'Yes + custom integrations'] },
       { label: 'Sponsored PQ actions / month', values: ['100 (Devnet)', '500', '5,000', 'Custom'] },
       { label: 'Timelocks, M-of-N PQ, policy engine (Phase 4)', values: ['-', '-', 'On release', 'On release'] },
@@ -46,6 +46,8 @@ export const OFFERINGS: Offering[] = [
       { label: 'Self-hosted relay / governance license (BSL)', values: ['-', '-', '-', 'Yes'] },
       { label: 'Support / SLA', values: ['Community', 'Email, 2 business days', 'Shared Slack, 99.9%, 4h P1', '24/7, 99.95%, 1h P1'] },
     ],
+    footnote:
+      '* An Ed25519 / HSM guardian is demonstrated on Devnet. A Squads v4 vault PDA as guardian is supported by the CPI design and queued for Devnet integration testing.',
   },
   {
     id: 'B',
@@ -103,4 +105,4 @@ export const OFFERINGS: Offering[] = [
 ];
 
 export const STATUS_DISCLOSURE =
-  'Solana PQ Wallet is experimental, unaudited and live on Devnet only. Mainnet plans start after the Phase 2 assurance work (external cryptographic review, program audit, mainnet canary). Prices are list prices from the v1.0 business plan and may change before mainnet availability. Devnet use, including the public paymaster, is free.';
+  'Solana PQ Wallet is experimental and live on Devnet only. It is not audited by a third-party firm: security assurance comes from structured Solana Audit Skill reviews with findings and fixes tracked publicly, hybrid co-signing with your existing Squads or HSM key, a minimal reproducible Apache-2.0 core and 36 live Devnet transactions. Mainnet plans start after the Phase 2 work (further review rounds, formal verification of the leaf bitmask, mainnet canary); a third-party firm audit is optional and client-funded or grant-sponsored. Prices are list prices from the business plan and may change before mainnet availability. Devnet use, including the public paymaster, is free.';
