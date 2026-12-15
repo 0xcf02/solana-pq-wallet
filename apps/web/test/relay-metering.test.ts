@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ComputeBudgetProgram, Keypair, SystemProgram, Transaction, type TransactionInstruction } from '@solana/web3.js';
-import { PqWallet, PROGRAM_ID } from '@0xcf02/solana-pq';
+import { buildTransaction, decodeTransaction, PqWallet, PROGRAM_ID, serializeTransaction } from '@0xcf02/solana-pq';
 import { checkPolicy } from '../src/lib/relay-policy';
 import {
   ApiKeyRegistry,
@@ -68,12 +68,12 @@ test('network cost counts signatures, priority fee and the rent the relayer fund
     wallet.initializeInstruction(relayer),
   );
   assert.equal(relayNetworkLamports(t, rents), 5_000 + 300 + 1_781_760);
-  const plain = tx(wallet.transferSol({ epoch: 0, leaf: 0, destination: dest, lamports: 1n }).instruction);
+  const plain = tx(wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 0, destination: dest, lamports: 1n }).instruction);
   assert.equal(relayNetworkLamports(plain, rents), 5_000);
 });
 
 test('metering: Pro bills a transfer, RotateRoot is $0, public Devnet is free, policy unchanged', () => {
-  const transfer = tx(wallet.transferSol({ epoch: 0, leaf: 0, destination: dest, lamports: 1n }).instruction);
+  const transfer = tx(wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 0, destination: dest, lamports: 1n }).instruction);
   const rotate = tx(wallet.rotateRoot({ epoch: 0 }).instruction);
   // Tiers never change what the policy accepts.
   const ctx = { relayer, pqProgram: PROGRAM_ID, rentFor: () => 0 };

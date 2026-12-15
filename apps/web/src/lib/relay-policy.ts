@@ -20,7 +20,18 @@
  * sponsored rent to lamport budgets and rejects any transaction whose
  * simulated relayer balance drops by more than its fee plus that rent.
  */
-import { ComputeBudgetProgram, PublicKey, SystemProgram, Transaction, type TransactionInstruction } from '@solana/web3.js';
+import { ComputeBudgetProgram, PublicKey, SystemProgram, type TransactionInstruction } from '@solana/web3.js';
+import type { V1Config } from '@0xcf02/solana-pq';
+
+/**
+ * What the policy reads from a transaction of any format (a web3.js
+ * `Transaction`, or the SDK's `DecodedTransaction` for v0 / v1).
+ */
+export interface PolicyTx {
+  feePayer?: PublicKey | null;
+  signatures: readonly unknown[];
+  instructions: TransactionInstruction[];
+}
 
 export const LOADER_V3 = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
 export const ATA_PROGRAM = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
@@ -66,7 +77,8 @@ export const CAPS = {
 };
 
 export const POLICY_SUMMARY = [
-  'Fee payer must be the relayer; legacy transactions only; at most 3 signatures and 6 instructions.',
+  'Fee payer must be the relayer; legacy, v0 (lookup tables resolved on chain) or v1 (4,096 B) transactions; at most 3 signatures and 6 instructions.',
+  'v1 configuration: compute-unit limit set and <= 400,000, priority fee <= 400 lamports, heap <= 256 KiB, loaded-data limit <= 4 MiB.',
   'Solana PQ Wallet instructions: the relayer may only appear as the rent payer of Initialize.',
   'Compute Budget: unit limit <= 400,000, unit price <= 1,000 micro-lamports (priority fee <= 400 lamports).',
   'System CreateAccount: only loader-v3 buffers of <= 64 bytes, rent-exempt minimum only, each initialized in the same transaction.',
@@ -115,7 +127,7 @@ const TRANSFER_TOKEN = 2;
  * action unless it matches the action's state PDA), and the destinations of
  * its `TransferToken` actions.
  */
-export function pqActors(tx: Transaction, pqProgram: PublicKey): { wallets: PublicKey[]; tokenDestinations: PublicKey[] } {
+export function pqActors(tx: PolicyTx, pqProgram: PublicKey): { wallets: PublicKey[]; tokenDestinations: PublicKey[] } {
   const wallets: PublicKey[] = [];
   const tokenDestinations: PublicKey[] = [];
   for (const ix of tx.instructions) {
@@ -135,7 +147,7 @@ export function pqActors(tx: Transaction, pqProgram: PublicKey): { wallets: Publ
  * that the buffer authority (account 1) is that state's wallet PDA. The
  * route reads them on chain and passes `walletOfState` to `checkPolicy`.
  */
-export function bufferAuthorityStates(tx: Transaction): PublicKey[] {
+export function bufferAuthorityStates(tx: PolicyTx): PublicKey[] {
   return tx.instructions
     .filter((ix) => ix.programId.equals(LOADER_V3) && ix.data.length === 4 && ix.data.readUInt32LE(0) === 0)
     .map((ix) => ix.keys[2]?.pubkey)
@@ -149,7 +161,7 @@ export function bufferAuthorityStates(tx: Transaction): PublicKey[] {
  * account (read on chain), or null.
  */
 export function checkPolicy(
-  tx: Transaction,
+  tx: PolicyTx,
   ctx: {
     relayer: PublicKey;
     pqProgram: PublicKey;
@@ -248,7 +260,7 @@ export function checkPolicy(
  * associated-token-account creation (an idempotent create of an existing
  * account costs nothing, so this over-counts).
  */
-export function sponsoredRentLamports(tx: Transaction, ctx: { pqProgram: PublicKey; stateRent: number; tokenAccountRent: number }): number {
+export function sponsoredRentLamports(tx: PolicyTx, ctx: { pqProgram: PublicKey; stateRent: number; tokenAccountRent: number }): number {
   let rent = 0;
   for (const ix of tx.instructions) {
     const d = ix.data;
@@ -280,7 +292,7 @@ export function checkRelayerOutflow(p: { preLamports: number; postLamports: numb
  * state PDA per wallet PDA, both derived from the same vault id). The state
  * PDA is account 1 of `Initialize` and account 0 of every PQ-signed action.
  */
-export function walletStates(tx: Transaction, pqProgram: PublicKey): string[] {
+export function walletStates(tx: PolicyTx, pqProgram: PublicKey): string[] {
   const out = new Set<string>();
   for (const ix of tx.instructions) {
     if (!ix.programId.equals(pqProgram)) continue;
@@ -291,6 +303,21 @@ export function walletStates(tx: Transaction, pqProgram: PublicKey): string[] {
 }
 
 /** Number of PQ wallet `Initialize` instructions (each costs the relayer rent). */
-export function initializeCount(tx: Transaction, pqProgram: PublicKey): number {
+export function initializeCount(tx: PolicyTx, pqProgram: PublicKey): number {
   return tx.instructions.filter((ix) => ix.programId.equals(pqProgram) && ix.data[0] === 0).length;
 }
+
+/**
+ * v1 transactions carry their compute budget in the config mask (SIMD-0385),
+ * where Compute Budget instructions are ignored: hold it to the same caps.
+ */
+export function checkV1Config(cfg: V1Config | undefined): void {
+  if (!cfg?.computeUnitLimit) fail('v1: compute-unit limit must be set (SIMD-0385 defaults it to 0)');
+  if (cfg!.computeUnitLimit! > LIMITS.maxComputeUnitLimit) fail(`v1: compute-unit limit above ${LIMITS.maxComputeUnitLimit}`);
+  if ((cfg!.priorityFeeLamports ?? 0n) > BigInt(V1_MAX_PRIORITY_FEE_LAMPORTS)) fail(`v1: priority fee above ${V1_MAX_PRIORITY_FEE_LAMPORTS} lamports`);
+  if ((cfg!.heapSize ?? 0) > 256 * 1024) fail('v1: heap above 256 KiB');
+  if ((cfg!.loadedAccountsDataSizeLimit ?? 0) > 4 * 1024 * 1024) fail('v1: loaded-data limit above 4 MiB');
+}
+
+/** Same bound as the Compute Budget path: 400,000 CU x 1,000 micro-lamports. */
+export const V1_MAX_PRIORITY_FEE_LAMPORTS = 400;
