@@ -105,9 +105,17 @@ async function main() {
     console.log(`buffer  ${buffer.publicKey.toBase58()} (resumed)`);
   }
 
-  // 2. Write chunks, a few in parallel, with retries.
+  // 2. Write chunks, a few in parallel, with retries. On resume, chunks that
+  // already hold the right bytes are skipped.
+  const existingBuf = resume ? (await conn.getAccountInfo(buffer.publicKey))?.data : undefined;
   const offsets: number[] = [];
-  for (let o = 0; o < elf.length; o += CHUNK) offsets.push(o);
+  for (let o = 0; o < elf.length; o += CHUNK) {
+    const want = elf.subarray(o, o + CHUNK);
+    const have = existingBuf?.subarray(BUFFER_META + o, BUFFER_META + o + want.length);
+    if (have && Buffer.compare(Buffer.from(have), want) === 0) continue;
+    offsets.push(o);
+  }
+  if (resume) console.log(`resume: ${offsets.length} chunk(s) left to write`);
   const writeChunk = async (offset: number) => {
     const bytes = elf.subarray(offset, offset + CHUNK);
     const data = Buffer.concat([u32(1), u32(offset), u64(bytes.length), bytes]);
@@ -217,6 +225,11 @@ async function main() {
   );
   console.log(`wrote ${out}`);
 }
+
+// Public RPCs answer bursts with HTTP 429; a confirmation poller of
+// sendAndConfirmTransaction can reject outside the retry loop. Log it instead
+// of crashing: the write loop retries and the resume logic skips done chunks.
+process.on('unhandledRejection', (e) => console.warn(`\nwarning: ${(e as Error)?.message ?? e}`));
 
 main().catch((e) => {
   console.error(e);

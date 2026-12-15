@@ -1,137 +1,246 @@
 {
   "cluster": "devnet",
   "programId": "PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp",
-  "wallet": "EdHae6H3KUwTh3FaUhexWQZCBBBNZARuLdXhM5VV33Qe",
-  "state": "AaVRGAPzFwWujEu48cPBW1AM7msp8JNoeaH1Ce52mKvd",
-  "walletExplorer": "https://explorer.solana.com/address/EdHae6H3KUwTh3FaUhexWQZCBBBNZARuLdXhM5VV33Qe?cluster=devnet",
-  "mint": "76oKMxjbhy5VjGgNurughyukFfLAkTiNCUj88ZKuN9XH",
-  "recipient": "FDtJWuHt7szk2ceDLxANLKQiifbmhiDrYbdAE9YmZrmD",
-  "gasBurner": "2jzmPDgVEbQVV1FsXqBwC1u325LzNJMjaWEE3E7EwJSe",
-  "keygenMs": 62,
+  "wallet": "eVQGTCNvWfheQA8KN9WvN9Rt1mG8xa74fNUoAGP7d9y",
+  "state": "AGSJHKUEaS5EFmHbzxXUuRKukLP9BMfAhxBAPCU36eNF",
+  "walletExplorer": "https://explorer.solana.com/address/eVQGTCNvWfheQA8KN9WvN9Rt1mG8xa74fNUoAGP7d9y?cluster=devnet",
+  "mint": "BBWwkycFsmHKxy4D2bTrLfwmL6SLJps9c6NTFi5ecWxN",
+  "recipient": "43uuKZn7SPMZVDKf1HWLcQb6G834yNyxVbQ57QYvgfXR",
+  "gasBurner": "6YZPSzArERzqdxRZULAtHJ5m9MgDazrNFCo5K5coqW7o",
+  "relay": {
+    "url": "http://localhost:3107/api/relay",
+    "relayer": "HZN4YRz3ZDNBcpUnnYTjcprjaYQ2X45xGTcSmPoJUDw1"
+  },
+  "keygenMs": 69,
   "signatureBytes": 560,
   "authPathBytes": 96,
   "final": {
     "epoch": 1,
-    "actions": 7,
-    "spentBitmask": "1000000000000000000000000000000000000000000000000000000000000000",
-    "remainingLeaves": 62,
-    "root": "314fbd0a80ad5a4b5745f9f54dee74aa"
+    "actions": 11,
+    "spentBitmask": "1110110000000000000000000000000000000000000000000000000000000000",
+    "remainingLeaves": 58,
+    "root": "4d2e7cf49beeda26cf031f5bde77b28a"
   },
-  "ranAt": "2026-12-14T22:24:30.051Z",
+  "ranAt": "2026-12-15T01:21:16.027Z",
   "evidence": [
     {
       "step": "Fund ephemeral Ed25519 gas burner (fees only)",
-      "signature": "3MtvpYkbibPS1vuGMhTBhU7ueiKHhxGF96rGTrBxdjDPxAa6gZvtLTNVpgbFq8zHenCFCESDmpV59Pod8dcN19hn",
-      "explorer": "https://explorer.solana.com/tx/3MtvpYkbibPS1vuGMhTBhU7ueiKHhxGF96rGTrBxdjDPxAa6gZvtLTNVpgbFq8zHenCFCESDmpV59Pod8dcN19hn?cluster=devnet",
-      "ok": true
+      "signature": "224GCfHHw4vwVe24YKx2d1uuMPdUNNDC6ddddtyEDFvzkEYbsdPN2XfPFMzonsLJwLJ78UspfX8bkAJqtGe1zZFD",
+      "explorer": "https://explorer.solana.com/tx/224GCfHHw4vwVe24YKx2d1uuMPdUNNDC6ddddtyEDFvzkEYbsdPN2XfPFMzonsLJwLJ78UspfX8bkAJqtGe1zZFD?cluster=devnet",
+      "ok": true,
+      "section": "Core wallet"
     },
     {
       "step": "Initialize wallet (binds the persistent PDA to Merkle root #0)",
-      "signature": "3dS9nwnDSqvvgQ1pSMaC2orq4q1Pu87LakgW54sJYgqBL7qWoxZp3NXFx6PSHkxcz2rAhJUWApUeLkT9BQNVmQL5",
-      "explorer": "https://explorer.solana.com/tx/3dS9nwnDSqvvgQ1pSMaC2orq4q1Pu87LakgW54sJYgqBL7qWoxZp3NXFx6PSHkxcz2rAhJUWApUeLkT9BQNVmQL5?cluster=devnet",
+      "signature": "2gZbrCZtfffmiLYJ2WohPzRGiPA36x1jtL6RHgh7gdji9PcZacyaWH2dHez7faaKtUzKMhCtN8RsxJme9evkLxwB",
+      "explorer": "https://explorer.solana.com/tx/2gZbrCZtfffmiLYJ2WohPzRGiPA36x1jtL6RHgh7gdji9PcZacyaWH2dHez7faaKtUzKMhCtN8RsxJme9evkLxwB?cluster=devnet",
       "ok": true,
       "txBytes": 269,
-      "computeUnits": 9023
+      "computeUnits": 6030,
+      "section": "Core wallet"
     },
     {
       "step": "Fund the wallet PDA with 0.1 SOL (plain transfer)",
-      "signature": "2pTCDe2RVuJ22QZEvu391iy52hWuSoR1yTduSdqgh4LYBZxHjZJnojTeSemxnHtSgNhrz6X4fi5ahgKdx7wftgBw",
-      "explorer": "https://explorer.solana.com/tx/2pTCDe2RVuJ22QZEvu391iy52hWuSoR1yTduSdqgh4LYBZxHjZJnojTeSemxnHtSgNhrz6X4fi5ahgKdx7wftgBw?cluster=devnet",
-      "ok": true
+      "signature": "29h7ipXLDsiU3VZVq6iwX3dyLascS2bV6T8RbnKhHseXfUengN3SdJocJraRLgwUM7rWvfjgQvYU4ezz3w4Z3iep",
+      "explorer": "https://explorer.solana.com/tx/29h7ipXLDsiU3VZVq6iwX3dyLascS2bV6T8RbnKhHseXfUengN3SdJocJraRLgwUM7rWvfjgQvYU4ezz3w4Z3iep?cluster=devnet",
+      "ok": true,
+      "section": "Core wallet"
     },
     {
       "step": "PQ transfer #1: 0.001 SOL",
-      "signature": "5UNGyXZuCRkSUVUqVXaipFkWVhKtYUZD5RSRyZVttzGphbDee5mK3RNR9RN6qsPJnvRj6RL4Eu4tZ9JDJQQaJJ2F",
-      "explorer": "https://explorer.solana.com/tx/5UNGyXZuCRkSUVUqVXaipFkWVhKtYUZD5RSRyZVttzGphbDee5mK3RNR9RN6qsPJnvRj6RL4Eu4tZ9JDJQQaJJ2F?cluster=devnet",
+      "signature": "53FEuLCSgSRsQ44hQfjeefhCWq894sk6YbP9TX8cBPuY9oKcCyNJmPEo63KtBUVYk7XRp2C447qn3j8Re8UbXMnP",
+      "explorer": "https://explorer.solana.com/tx/53FEuLCSgSRsQ44hQfjeefhCWq894sk6YbP9TX8cBPuY9oKcCyNJmPEo63KtBUVYk7XRp2C447qn3j8Re8UbXMnP?cluster=devnet",
       "ok": true,
-      "txBytes": 979,
-      "computeUnits": 44398,
+      "txBytes": 995,
+      "computeUnits": 38355,
       "leaf": 0,
-      "epoch": 0
+      "epoch": 0,
+      "section": "Core wallet"
     },
     {
       "step": "PQ transfer #2: 0.0005 SOL",
-      "signature": "2G4ANxdaBuL2Lx6nXBwKR4x9thfReedjzx9Zys7sFRsm8mzLZo4ipakcrWVN1cz7Djm8KF3m4nnvcY3t3XmZ4FCP",
-      "explorer": "https://explorer.solana.com/tx/2G4ANxdaBuL2Lx6nXBwKR4x9thfReedjzx9Zys7sFRsm8mzLZo4ipakcrWVN1cz7Djm8KF3m4nnvcY3t3XmZ4FCP?cluster=devnet",
+      "signature": "eSYyBZR7eMpF9HeWAGuX811w4X8oCdxSHG4FLJvqGQ2xzfwBTZTWUHGRVVQMaMtbYiKR1YqXNFnbodpM2Xj9b2n",
+      "explorer": "https://explorer.solana.com/tx/eSYyBZR7eMpF9HeWAGuX811w4X8oCdxSHG4FLJvqGQ2xzfwBTZTWUHGRVVQMaMtbYiKR1YqXNFnbodpM2Xj9b2n?cluster=devnet",
       "ok": true,
-      "txBytes": 979,
-      "computeUnits": 40534,
+      "txBytes": 995,
+      "computeUnits": 38361,
       "leaf": 1,
-      "epoch": 0
+      "epoch": 0,
+      "section": "Core wallet"
     },
     {
       "step": "PQ transfer #3: 0.00025 SOL",
-      "signature": "KnswYT4cA7RM6hyGrgb1XM9scVoj8GNsMMrN9j1E8t8ATv46iRasNqn2jQqvZRps75JWFCiuv4t5nMey8MpQU2z",
-      "explorer": "https://explorer.solana.com/tx/KnswYT4cA7RM6hyGrgb1XM9scVoj8GNsMMrN9j1E8t8ATv46iRasNqn2jQqvZRps75JWFCiuv4t5nMey8MpQU2z?cluster=devnet",
+      "signature": "5EpTwrhWfAqKvabyxuhmDfafYJFZoBbU9hS8qanpbKWciHoy84VuCUpnXYEpkoBw9cDnHzxkYuG2pF1PkEeAQQjy",
+      "explorer": "https://explorer.solana.com/tx/5EpTwrhWfAqKvabyxuhmDfafYJFZoBbU9hS8qanpbKWciHoy84VuCUpnXYEpkoBw9cDnHzxkYuG2pF1PkEeAQQjy?cluster=devnet",
       "ok": true,
-      "txBytes": 979,
-      "computeUnits": 36654,
+      "txBytes": 995,
+      "computeUnits": 46346,
       "leaf": 2,
-      "epoch": 0
+      "epoch": 0,
+      "section": "Core wallet"
     },
     {
       "step": "Replay attack: resubmit transfer #1 (expected LeafAlreadySpent)",
-      "signature": "3ZRZvR2rPNUtELKMprZBhesPLxA8oD5e2z7HemkM5bCrNukp9TJrjKo9CDNjLwjF2ALhxSx2NBVfYqSGae1zJGJN",
-      "explorer": "https://explorer.solana.com/tx/3ZRZvR2rPNUtELKMprZBhesPLxA8oD5e2z7HemkM5bCrNukp9TJrjKo9CDNjLwjF2ALhxSx2NBVfYqSGae1zJGJN?cluster=devnet",
+      "signature": "5kmTfPr5x98BWgb9CY6982feWm7kV4eeBX9apqXsuuKXq7scni36b7vDWcBErXFZAzXrWSui9tZco4MHWTpNaDee",
+      "explorer": "https://explorer.solana.com/tx/5kmTfPr5x98BWgb9CY6982feWm7kV4eeBX9apqXsuuKXq7scni36b7vDWcBErXFZAzXrWSui9tZco4MHWTpNaDee?cluster=devnet",
       "ok": true,
-      "txBytes": 979,
+      "txBytes": 995,
       "error": "LeafAlreadySpent (0x2)",
-      "note": "expected failure"
+      "note": "expected failure",
+      "section": "Core wallet"
     },
     {
       "step": "Tampered intent: forged leaf + amount (expected InvalidSignature)",
-      "signature": "5uPJHAjKdZej6Wn9eMcmPvsZ8XotSnT49BckZNzyo6LEjGHjJkFejSwpCxcMPdoTAdUKH3wj58UbP8PAuj2AHQou",
-      "explorer": "https://explorer.solana.com/tx/5uPJHAjKdZej6Wn9eMcmPvsZ8XotSnT49BckZNzyo6LEjGHjJkFejSwpCxcMPdoTAdUKH3wj58UbP8PAuj2AHQou?cluster=devnet",
+      "signature": "4TE127GRVYtnmp4P8dYKG3kZHq18Y2cPi5fpEbxrG3kVyVg4wndcV8GfUKeNYdhv1R6p76KGPMRGEeYBNhCTKGcf",
+      "explorer": "https://explorer.solana.com/tx/4TE127GRVYtnmp4P8dYKG3kZHq18Y2cPi5fpEbxrG3kVyVg4wndcV8GfUKeNYdhv1R6p76KGPMRGEeYBNhCTKGcf?cluster=devnet",
       "ok": true,
-      "txBytes": 979,
+      "txBytes": 995,
       "error": "InvalidSignature (0x3)",
-      "note": "expected failure"
+      "note": "expected failure",
+      "section": "Core wallet"
     },
     {
       "step": "Create test SPL mint and mint 1,000 tokens to the wallet PDA",
-      "signature": "3yogLqjx2RhLHxLbqzJsYvYnp2WmibzCqEJ8sKQETdM5Mda6sfRxmsGPbmppE6LkCFo6NX46xqLu7DZkTJtg5jum",
-      "explorer": "https://explorer.solana.com/tx/3yogLqjx2RhLHxLbqzJsYvYnp2WmibzCqEJ8sKQETdM5Mda6sfRxmsGPbmppE6LkCFo6NX46xqLu7DZkTJtg5jum?cluster=devnet",
-      "ok": true
+      "signature": "5EmstBBrXHrWRAifSfr91Y1YECSV5WPyc9MN8PfGSRp6iMVEQD5FuN4sQWnXn39rL96DzEuCi2qeYm76uT2j3V5X",
+      "explorer": "https://explorer.solana.com/tx/5EmstBBrXHrWRAifSfr91Y1YECSV5WPyc9MN8PfGSRp6iMVEQD5FuN4sQWnXn39rL96DzEuCi2qeYm76uT2j3V5X?cluster=devnet",
+      "ok": true,
+      "section": "Core wallet"
     },
     {
       "step": "PQ SPL transfer: 125 test tokens (TransferChecked CPI)",
-      "signature": "3oauHAPyeG6CjS9xg7xqM1LhzyWzteuPB8Zyvsy9xypfLmutE12VfF72LqehcVv5KEnRaDPadPHyHRGeTVg8pHCf",
-      "explorer": "https://explorer.solana.com/tx/3oauHAPyeG6CjS9xg7xqM1LhzyWzteuPB8Zyvsy9xypfLmutE12VfF72LqehcVv5KEnRaDPadPHyHRGeTVg8pHCf?cluster=devnet",
+      "signature": "uck9qXL9cMZYj5fVvWweuoiZcrrPPcJU4nZ8Yyd2KiuFwHHsFUjRbKnbTZ7napysSwyfBGSqpGnq6GxUoA8Fs4H",
+      "explorer": "https://explorer.solana.com/tx/uck9qXL9cMZYj5fVvWweuoiZcrrPPcJU4nZ8Yyd2KiuFwHHsFUjRbKnbTZ7napysSwyfBGSqpGnq6GxUoA8Fs4H?cluster=devnet",
       "ok": true,
-      "txBytes": 1152,
-      "computeUnits": 49859,
+      "txBytes": 1168,
+      "computeUnits": 57487,
       "leaf": 3,
-      "epoch": 0
+      "epoch": 0,
+      "section": "Core wallet"
     },
     {
       "step": "Arbitrary CPI: SPL Memo signed by the wallet PDA",
-      "signature": "H9apDh3rgG83mzsuH2gDKMcCib7mcGPDp52KcHr1gjk6X6FNzaPixE3G7qo3sh88tr2jiSkx7XCytbqZM4MZnaU",
-      "explorer": "https://explorer.solana.com/tx/H9apDh3rgG83mzsuH2gDKMcCib7mcGPDp52KcHr1gjk6X6FNzaPixE3G7qo3sh88tr2jiSkx7XCytbqZM4MZnaU?cluster=devnet",
+      "signature": "2yzvs6fKnXnY4u5ScD9tN3R2tdwqN1z5caJrnEzM6SvocxbenuGx7tFws8v6b5h85CCb4NcoLcpsQGB8Vh9d2ZEs",
+      "explorer": "https://explorer.solana.com/tx/2yzvs6fKnXnY4u5ScD9tN3R2tdwqN1z5caJrnEzM6SvocxbenuGx7tFws8v6b5h85CCb4NcoLcpsQGB8Vh9d2ZEs?cluster=devnet",
       "ok": true,
-      "txBytes": 1018,
-      "computeUnits": 88256,
+      "txBytes": 1034,
+      "computeUnits": 79951,
       "leaf": 4,
-      "epoch": 0
+      "epoch": 0,
+      "section": "Core wallet"
     },
     {
       "step": "rotate_root: epoch 0 -> 1 (same address)",
-      "signature": "3E8BgBrE9Ch1vS1zxeb4TWjYqsVUCYEomAaNU8eHD1aVBktEcyU58ZC7nGj5agtRREWZtXC5guBfVhMTcJREqg31",
-      "explorer": "https://explorer.solana.com/tx/3E8BgBrE9Ch1vS1zxeb4TWjYqsVUCYEomAaNU8eHD1aVBktEcyU58ZC7nGj5agtRREWZtXC5guBfVhMTcJREqg31?cluster=devnet",
+      "signature": "5QUjpEK8RaQXAva1Voyfvbw4enQXAnTCeEdynYbRyLumLsSYfGqKCk7nTUmb6ihUX5HbhtCxHzoUk2BiVmLeb2Ba",
+      "explorer": "https://explorer.solana.com/tx/5QUjpEK8RaQXAva1Voyfvbw4enQXAnTCeEdynYbRyLumLsSYfGqKCk7nTUmb6ihUX5HbhtCxHzoUk2BiVmLeb2Ba?cluster=devnet",
       "ok": true,
-      "txBytes": 904,
-      "computeUnits": 46856,
+      "txBytes": 920,
+      "computeUnits": 39077,
       "leaf": 63,
-      "epoch": 0
+      "epoch": 0,
+      "section": "Core wallet"
     },
     {
       "step": "PQ transfer from tree #1 after rotation",
-      "signature": "5ErAR7WaHLPtPxbqonwFeusbMybGEApuewKRdPi33tZshHBymHX9Y9DRvmE7F5iearvViEZTDNuBfgekYo3bgHnZ",
-      "explorer": "https://explorer.solana.com/tx/5ErAR7WaHLPtPxbqonwFeusbMybGEApuewKRdPi33tZshHBymHX9Y9DRvmE7F5iearvViEZTDNuBfgekYo3bgHnZ?cluster=devnet",
+      "signature": "5TZG1o77VEGZ12i51LTDpzSToH9hBGoeAGwpEpRnXBnkaHiXF5XT9J4Te56Vg3wxLr5TfFmmxbCVT6U2YBXATMpz",
+      "explorer": "https://explorer.solana.com/tx/5TZG1o77VEGZ12i51LTDpzSToH9hBGoeAGwpEpRnXBnkaHiXF5XT9J4Te56Vg3wxLr5TfFmmxbCVT6U2YBXATMpz?cluster=devnet",
       "ok": true,
-      "txBytes": 979,
-      "computeUnits": 46343,
+      "txBytes": 995,
+      "computeUnits": 36350,
       "leaf": 0,
-      "epoch": 1
+      "epoch": 1,
+      "section": "Core wallet"
+    },
+    {
+      "step": "SetGuardian: hybrid mode ON (separate guardian key, must co-sign)",
+      "signature": "4TV7Lvi61VV5rqBqbHQHpaUyvUrc1yt99ChZfenEvEQGCXjLFSKW4EeqBa8oDMLLWRNfjMPMb6EkdzTEMmEgePCV",
+      "explorer": "https://explorer.solana.com/tx/4TV7Lvi61VV5rqBqbHQHpaUyvUrc1yt99ChZfenEvEQGCXjLFSKW4EeqBa8oDMLLWRNfjMPMb6EkdzTEMmEgePCV?cluster=devnet",
+      "ok": true,
+      "txBytes": 1017,
+      "computeUnits": 37113,
+      "leaf": 1,
+      "epoch": 1,
+      "section": "Hybrid Ed25519 + XMSS"
+    },
+    {
+      "step": "Hybrid PQ transfer: XMSS signature + guardian co-signature",
+      "signature": "4t8rXcxRjU7MENHuSiJaNFZynmV3ybHgP4jjeP6gdUeuiVNipgY7VsdWVmKcDB2m5acNnPQo3VJVExyaucrzEtyn",
+      "explorer": "https://explorer.solana.com/tx/4t8rXcxRjU7MENHuSiJaNFZynmV3ybHgP4jjeP6gdUeuiVNipgY7VsdWVmKcDB2m5acNnPQo3VJVExyaucrzEtyn?cluster=devnet",
+      "ok": true,
+      "txBytes": 1092,
+      "computeUnits": 36416,
+      "leaf": 2,
+      "epoch": 1,
+      "section": "Hybrid Ed25519 + XMSS"
+    },
+    {
+      "step": "Attack: valid PQ signature without the guardian (expected GuardianSignatureMissing)",
+      "signature": "3BS3coa6W2o8eLo8A5w5z5dnTqy4kScnLRkmDj96ktxmbeNXQBfV8GEwDzFB2qkD29WxHABGGqL8VzKDLpyr3w98",
+      "explorer": "https://explorer.solana.com/tx/3BS3coa6W2o8eLo8A5w5z5dnTqy4kScnLRkmDj96ktxmbeNXQBfV8GEwDzFB2qkD29WxHABGGqL8VzKDLpyr3w98?cluster=devnet",
+      "ok": true,
+      "txBytes": 995,
+      "error": "GuardianSignatureMissing (0xe)",
+      "note": "expected failure",
+      "section": "Hybrid Ed25519 + XMSS"
+    },
+    {
+      "step": "SetGuardian: hybrid mode OFF (PQ + current guardian sign)",
+      "signature": "52xN4oRjjHgzjbogNcuM5xASoMH8VSnpTeqBePrBqbh9QykxJb1DwQBRDYdWdgtciCr2UbGpwYhaBJjyrUNkModt",
+      "explorer": "https://explorer.solana.com/tx/52xN4oRjjHgzjbogNcuM5xASoMH8VSnpTeqBePrBqbh9QykxJb1DwQBRDYdWdgtciCr2UbGpwYhaBJjyrUNkModt?cluster=devnet",
+      "ok": true,
+      "txBytes": 1017,
+      "computeUnits": 39127,
+      "leaf": 4,
+      "epoch": 1,
+      "section": "Hybrid Ed25519 + XMSS"
+    },
+    {
+      "step": "PQ-only transfer after disabling hybrid mode",
+      "signature": "2nNn1GSMRXfciUPwnKT3YuEpCpkUAP82qg9t7S3rJQ3Z5dtD1uvoS2s3SzuoNEbfSkwwtWtAbQhFAcGoLWUunU2K",
+      "explorer": "https://explorer.solana.com/tx/2nNn1GSMRXfciUPwnKT3YuEpCpkUAP82qg9t7S3rJQ3Z5dtD1uvoS2s3SzuoNEbfSkwwtWtAbQhFAcGoLWUunU2K?cluster=devnet",
+      "ok": true,
+      "txBytes": 995,
+      "computeUnits": 38352,
+      "leaf": 5,
+      "epoch": 1,
+      "section": "Hybrid Ed25519 + XMSS"
+    },
+    {
+      "step": "Relay-sponsored Initialize (relayer pays rent and fees)",
+      "signature": "2Lc3DMD7hFxQ5nHT9rkVV6MCYDbKAVYDwDu4LTmty3ZxmWeUNPtfR3TR98YN6AowqTjtFqdcEbosczcCeX3N7j3q",
+      "explorer": "https://explorer.solana.com/tx/2Lc3DMD7hFxQ5nHT9rkVV6MCYDbKAVYDwDu4LTmty3ZxmWeUNPtfR3TR98YN6AowqTjtFqdcEbosczcCeX3N7j3q?cluster=devnet",
+      "ok": true,
+      "txBytes": 269,
+      "computeUnits": 7530,
+      "section": "Gas relayer (/api/relay)"
+    },
+    {
+      "step": "Relayer drip: 0.02 SOL to the initialized PQ wallet",
+      "signature": "3CxbnMQEVF7VDpvFMVQDyGuAtKcf4tabnYrVRVKnCp3y2YVpferdAmE6VCvxeo5igk3mbanb8VcX8DpVakCGDRMx",
+      "explorer": "https://explorer.solana.com/tx/3CxbnMQEVF7VDpvFMVQDyGuAtKcf4tabnYrVRVKnCp3y2YVpferdAmE6VCvxeo5igk3mbanb8VcX8DpVakCGDRMx?cluster=devnet",
+      "ok": true,
+      "section": "Gas relayer (/api/relay)"
+    },
+    {
+      "step": "Relay-sponsored PQ transfer (user holds no Ed25519 key)",
+      "signature": "2dtz3xeMhzLpsepiR2KjzrRtyYPmP99QVAd5UWE2mtwyc9kGPXXLZNbXjdCkJp6VixwG7xXBMcDdKUkwBe7gyDAZ",
+      "explorer": "https://explorer.solana.com/tx/2dtz3xeMhzLpsepiR2KjzrRtyYPmP99QVAd5UWE2mtwyc9kGPXXLZNbXjdCkJp6VixwG7xXBMcDdKUkwBe7gyDAZ?cluster=devnet",
+      "ok": true,
+      "txBytes": 995,
+      "computeUnits": 46340,
+      "leaf": 0,
+      "epoch": 0,
+      "section": "Gas relayer (/api/relay)"
+    },
+    {
+      "step": "Relay-sponsored arbitrary CPI (SPL Memo signed by the wallet PDA)",
+      "signature": "2H5NknzFLCbshghg7oFtoXn436sjbxtg4ByWHZbwpJQBPNFoCsEpiFtz2t8BWQrQcquoZUe1KddDNCKAMTQoYbRv",
+      "explorer": "https://explorer.solana.com/tx/2H5NknzFLCbshghg7oFtoXn436sjbxtg4ByWHZbwpJQBPNFoCsEpiFtz2t8BWQrQcquoZUe1KddDNCKAMTQoYbRv?cluster=devnet",
+      "ok": true,
+      "txBytes": 1004,
+      "computeUnits": 77204,
+      "leaf": 1,
+      "epoch": 0,
+      "section": "Gas relayer (/api/relay)"
     }
   ]
 }

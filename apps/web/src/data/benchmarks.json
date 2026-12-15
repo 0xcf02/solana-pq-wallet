@@ -1,13 +1,19 @@
 {
   "runtime": "LiteSVM 0.18.4 (Agave 4.3 SVM)",
+  "protocol": "v2 (domain-separated tweakable hash, randomized wallet-bound intents, hybrid guardian)",
   "packetLimitBytes": 1232,
   "signatureBytes": 560,
   "authPathBytes": 96,
   "results": [
-    {"action": "initialize", "samples": 10, "cuMin": 4523, "cuMean": 6773, "cuMax": 9023, "ixDataBytes": 33, "txBytes": 269},
-    {"action": "transfer_sol", "samples": 62, "cuMin": 32644, "cuMean": 40181, "cuMax": 48149, "ixDataBytes": 677, "txBytes": 979},
-    {"action": "transfer_token", "samples": 30, "cuMin": 32781, "cuMean": 40077, "cuMax": 48281, "ixDataBytes": 678, "txBytes": 1046},
-    {"action": "execute_system_transfer", "samples": 30, "cuMin": 35025, "cuMean": 42398, "cuMax": 52471, "ixDataBytes": 686, "txBytes": 989},
-    {"action": "rotate", "samples": 10, "cuMin": 29300, "cuMean": 39363, "cuMax": 44790, "ixDataBytes": 701, "txBytes": 904}
+    {"action": "initialize", "samples": 10, "cuMin": 4530, "cuMean": 7530, "cuMax": 13530, "ixDataBytes": 33, "txBytes": 269},
+    {"action": "transfer_sol", "samples": 62, "cuMin": 34230, "cuMean": 42728, "cuMax": 52192, "ixDataBytes": 693, "txBytes": 995},
+    {"action": "transfer_token", "samples": 30, "cuMin": 30361, "cuMean": 41813, "cuMax": 48339, "ixDataBytes": 694, "txBytes": 1062},
+    {"action": "execute_system_transfer", "samples": 30, "cuMin": 36664, "cuMean": 43065, "cuMax": 50656, "ixDataBytes": 702, "txBytes": 1005},
+    {"action": "rotate", "samples": 10, "cuMin": 32945, "cuMean": 39935, "cuMax": 44925, "ixDataBytes": 717, "txBytes": 920},
+    {"action": "transfer_sol_hybrid_guardian_is_fee_payer", "samples": 30, "cuMin": 36306, "cuMean": 42223, "cuMax": 50275, "ixDataBytes": 693, "txBytes": 996},
+    {"action": "transfer_sol_hybrid_separate_guardian", "samples": 30, "cuMin": 36289, "cuMean": 41889, "cuMax": 48281, "ixDataBytes": 693, "txBytes": 1092},
+    {"action": "set_guardian", "samples": 2, "cuMin": 38965, "cuMean": 42999, "cuMax": 47033, "ixDataBytes": 717, "txBytes": 1018},
+    {"action": "execute_loader_v3_upgrade", "samples": 10, "cuMin": 39586, "cuMean": 43567, "cuMax": 49557, "ixDataBytes": 699, "txBytes": 1135},
+    {"action": "execute_loader_v3_set_authority", "samples": 1, "cuMin": 43041, "cuMean": 43041, "cuMax": 43041, "ixDataBytes": 695, "txBytes": 1031}
   ]
 }

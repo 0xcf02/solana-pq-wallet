@@ -3,9 +3,9 @@
   "programId": "PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp",
   "programData": "2oHwFUbfnC4GWPMqLgw8vqqtWBkZ2LKms4R2HLmjmHux",
   "upgradeAuthority": "EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB",
-  "elfBytes": 31656,
-  "elfSha256": "8ddfc6f9d5c3eaa4324dcdffbf31be6c372a4301de08ce2d8c72770ae66d4d58",
+  "elfBytes": 34584,
+  "elfSha256": "54c04daa117769a9e4d3a292a91079333ac83661f06e825dc6a6d51f10ca3bf1",
   "sbpfVersion": "v3",
-  "deployTx": "2AHXBViLQKRRjaoSpX6yL41uRWXx9uAhomeNxDCbCQxBGHoMYu8tGQ7Mw1egPmNvC7gExQSEEidn8ssBbB8VAZso",
-  "deployedAt": "2026-12-14T22:20:25.119Z"
+  "deployTx": "5ZDAxJab1NafheH9xofvqBjjTQgJTr346qUvZzZkcU86aeRahVsPv5xVkP2gG2dE9Eu4PXU8ufLY6NkPZujfqmHJ",
+  "deployedAt": "2026-12-15T01:18:09.076Z"
 }
