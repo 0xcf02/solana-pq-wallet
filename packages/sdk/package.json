@@ -1,6 +1,6 @@
 {
   "name": "@0xcf02/solana-pq",
-  "version": "0.3.1",
+  "version": "0.4.0-rc.1",
   "description": "TypeScript SDK for Solana PQ Wallet: domain-separated Merkle-Winternitz (XMSS-style WOTS+) keys, signing, hybrid Ed25519 guardian, relayer client and PQ program governance",
   "license": "(Apache-2.0 AND BUSL-1.1)",
   "repository": {

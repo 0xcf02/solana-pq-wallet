@@ -19,6 +19,7 @@
 
 ## Contents
 
+- [v0.4.0 addendum](#v040-addendum-2026-12-15-releasev040)
 1. [Executive summary](#1-executive-summary)
 2. [Scope](#2-scope)
 3. [Findings: Medium](#3-findings-medium)
@@ -93,6 +94,44 @@ Findings that touch two layers are counted once, under the layer they are filed 
 findings of the review at `921c1ad`; the Medium findings of layers 3, 4 and 5 are mitigated in v0.3.1.
 
 ---
+
+## v0.4.0 addendum (2026-12-15, `release/v0.4.0`)
+
+Protocol v3 changes the program, so the review's statement that the program had no finding above severity 3
+is re-examined below. Ratings use the same 1-10 scale. This addendum is not a new review: it records the
+status of the findings above, re-rates those whose impact was understated, and lists what the v0.4.0 work
+found. Evidence is executable and runs in CI (`.github/workflows/ci.yml`).
+
+| ID | Finding | v0.3.1 | Re-rated | v0.4.0 status | Evidence |
+|---|---|---|---|---|---|
+| SR-10 | `expiry_slot = 0` never expires | 3 | **5**: an unlanded intent could land at any later time | **Fixed on chain**: expiry mandatory except `RotateRoot` / `ConfirmRotation` / `RevokeLeaves`, at most 1,512,000 slots ahead | `protocol_v3.rs::expiry_is_mandatory_and_bounded_off_rotation`; mutant killed |
+| SR-11 | `RotateRoot` without proof of possession | 3 | **6**: a client bug freezes the wallet for good | **Fixed on chain**: two-phase rotation, `ConfirmRotation` signed by the staged tree | `rotation_needs_proof_of_possession_of_the_new_tree`; mutant killed |
+| SR-56 (new) | A failed transaction rolls back its spent bit while its PQ signature stays public; it can land later, and re-signing the leaf enables a forgery (median 2^29 hashes, `docs/assurance/forgery-after-reuse.json`) | - | **6** | **Fixed**: `RevokeLeaves` burns any leaf on chain from any device; bounded expiry | `revoked_leaf_kills_a_leaked_signature`; SDK `exposedLeaves()` / `revokeLeaves()` |
+| SR-14 | Rotation retries: no lock, pending store optional | 3 | **5**: concurrent rotations can sign two digests on leaf 63 | **Fixed**: `rotateRoot` holds a lock and requires a pending store | `protocol-v3.test.ts` (SR-14) |
+| SR-16 | Leaf reservation not atomic across hosts | 3 | **6**: two hosts can sign two digests on one leaf | **Fixed** for stores with `compareAndSet`; single-host stores documented; leaks bounded by `RevokeLeaves` | `protocol-v3.test.ts` (SR-16 shows the lost update without CAS) |
+| SR-09 | Relayer counters per instance, check-then-charge | 4 | 4 | **Fixed**: atomic reserve / release, Redis REST store shared across instances, IPv6 /64 keys | `apps/web/test/rate-store.test.ts`; PoC mutant killed |
+| SR-06 | Program upgrade authority is one Ed25519 key | 4 (ack.) | **6** on Devnet, Critical on mainnet | **Scripted, not executed** (needs approval): 2-of-3 Squads multisig of PQ wallets, 24 h time lock; freeze path | `docs/GOVERNANCE.md`; `squads.rs` |
+| SR-21 | No CI | 3 | 3 | **Fixed** | `.github/workflows/ci.yml` |
+| SR-24 | No fuzz / property tests | 3 | 3 | **Fixed** | `policy_props.rs`, `bitmask_model.rs`, `fuzz/`, `docs/assurance/` |
+| SR-26 | In-place upgrade strands state | 3 (ack.) | 3 | **Fixed for v2 → v3** (same layout, lazy relabel; v1 and unknown versions refused explicitly) | `v2_state_is_read_and_relabeled_v3` |
+| SR-45 | `measure()` caps transaction version at 0 | 1 | 1 | **Fixed** (version 1 for v1) | `client.ts` |
+| SR-47 | No events on key transitions | 2 | 2 | **Fixed**: `sol_log_data` on stage, confirm, revoke, guardian set, escape | `key_management_transitions_emit_events` |
+| SR-50 | No verifiable build | 2 | 2 | **Fixed** (pinned rebuild from `git archive`, on-chain comparison; CI checks the hash on a clean runner) | `scripts/verify-build.sh` |
+| SR-01..05 | Medium findings (fixed in v0.3.1) | 5-6 | unchanged | **Executable PoCs**: each fix reverted makes its exploit test fail | `scripts/poc-check.mjs`, `docs/assurance/pocs.txt` |
+
+Found during the v0.4.0 work:
+
+- **Benchmark nondeterminism (Info).** The v0.3.1 benchmark signed to random destinations, so its published means
+  were one random draw (a rerun of the same ELF moved the SOL-transfer mean from 42,728 to 41,089 CU). Fixed:
+  seeded keys, pinned clock, ELF hash recorded, CI regenerates and compares.
+- **v1 defaults (design note).** SIMD-0385 defaults an unset v1 compute-unit limit to 0 and loaded-data limit to
+  32 KiB; every v1 transaction must set both. The SDK and relayer do.
+- **Program change surface.** New code paths (pending account creation from the wallet PDA, close and refund,
+  hook forwarding, escape timer) have no finding in the mutation, property and fuzz checks, but have not been
+  through an independent review; they are the first items of the audit scope in `docs/WHITEPAPER.md` §17.2.
+
+Unchanged open items include SR-07, SR-08, SR-12, SR-13, SR-15, SR-17 to SR-20, SR-22, SR-23, SR-25 and the
+Informational findings.
 
 ## 2. Scope
 
