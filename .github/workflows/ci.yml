@@ -1,0 +1,145 @@
+# Continuous integration (gap 11, SR-21). Actions are pinned by commit SHA.
+#
+# The rust job is also the reproducibility check: it rebuilds the program on
+# a clean runner, compares the ELF hash with the one recorded in
+# docs/benchmarks.json, regenerates every committed measurement artifact and
+# fails if any byte differs.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1' # weekly dependency audit
+
+permissions:
+  contents: read
+
+env:
+  RUST_TEST_TOOLCHAIN: 1.97.1
+  AGAVE_VERSION: v3.1.12
+  SBF_TOOLS_VERSION: v1.58
+  CARGO_TERM_COLOR: never
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build:sdk
+      - name: SDK and web tests
+        run: npm test
+      - name: Typecheck every workspace
+        run: npm run typecheck
+      - name: Build SDK, extension and web hub
+        run: npm run build
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/solana
+            ~/.local/share/solana
+            target
+          key: rust-${{ runner.os }}-${{ env.AGAVE_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ env.AGAVE_VERSION }}-
+      - name: Toolchains (host rustc for LiteSVM, Agave CLI for cargo build-sbf)
+        run: |
+          rustup toolchain install "$RUST_TEST_TOOLCHAIN" --profile minimal --component clippy
+          sh -c "$(curl -sSfL https://release.anza.xyz/${AGAVE_VERSION}/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Build the programs (SBFv3)
+        run: bash scripts/build-program.sh
+      - name: Reproducible build (the ELF hash recorded with the benchmarks)
+        run: |
+          want=$(jq -r .programSha256 docs/benchmarks.json)
+          got=$(sha256sum target/deploy/pq_wallet.so | cut -d' ' -f1)
+          echo "built $got, recorded $want"
+          test "$got" = "$want"
+          test "$(sha256sum target/deploy/pq_wallet_n24.so | cut -d' ' -f1)" = "$(jq -r .programSha256 docs/benchmarks-n24.json)"
+      - name: Squads v4 fixture (read-only mainnet RPC; never committed, AGPL-3.0)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: squads
+        with:
+          path: target/fixtures/squads
+          key: squads-v4-SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf
+      - if: steps.squads.outputs.cache-hit != 'true'
+        run: node scripts/fetch-squads-fixture.mjs "${{ secrets.SQUADS_RPC_URL || 'https://api.mainnet-beta.solana.com' }}"
+      - name: Clippy (core crates deny warnings, tests deny correctness)
+        run: |
+          cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-xmss -p lms-verify -p pq-wallet --features pq-xmss/signer,lms-verify/signer,pq-wallet/no-entrypoint --all-targets -- -D warnings
+          cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-xmss --features n24,signer --all-targets -- -D warnings
+          cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-wallet-tests --all-targets -- -D clippy::correctness -D clippy::suspicious
+      - name: Crypto unit tests (n = 16 and n = 24), LMS vectors, policy properties
+        run: |
+          cargo +$RUST_TEST_TOOLCHAIN test -p pq-xmss --features signer --release
+          cargo +$RUST_TEST_TOOLCHAIN test -p pq-xmss --features signer,n24 --release
+          cargo +$RUST_TEST_TOOLCHAIN test -p lms-verify --features signer --release
+          cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet --features no-entrypoint --release
+      - name: LiteSVM integration tests and benchmarks
+        env:
+          PROPTEST_CASES: 64
+        run: |
+          cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet-tests --release -- --test-threads=4
+          cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet-tests --release --features n24 --test benchmarks
+      - name: Every committed measurement regenerates byte for byte
+        run: |
+          git diff --stat --exit-code -- docs/benchmarks.json docs/benchmarks-n24.json docs/lms-benchmarks.json \
+            docs/squads-benchmarks.json packages/sdk/test/tx-v1-vectors.json packages/sdk/test/squads-vectors.json
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz --locked
+      - run: bash scripts/fuzz.sh 60
+
+  mutation:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cache/solana
+            ~/.local/share/solana
+            target
+          key: rust-${{ runner.os }}-${{ env.AGAVE_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-${{ env.AGAVE_VERSION }}-
+      - run: |
+          rustup toolchain install "$RUST_TEST_TOOLCHAIN" --profile minimal
+          sh -c "$(curl -sSfL https://release.anza.xyz/${AGAVE_VERSION}/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - run: bash scripts/build-program.sh
+      - name: Every protocol v3 mutant must be killed
+        run: |
+          bash scripts/mutation-check.sh | tee mutants.txt
+          ! grep -qE "SURVIVED|NOT-APPLIED" mutants.txt
+
+  audit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: npm audit --omit=dev --audit-level=critical
+      - run: cargo install cargo-audit --locked && cargo audit
