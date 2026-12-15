@@ -483,7 +483,7 @@ export default function Playground() {
               onClick={() =>
                 run('rotate_root', async () => {
                   const r = await client!.rotateRoot();
-                  recordPq(`rotate_root -> epoch ${r.nextEpoch}`, r);
+                  recordPq(`rotate_root -> epoch ${r.nextEpoch}${r.resumed ? ' (resent stored signed intent)' : ''}`, r);
                 })
               }
             >
@@ -544,12 +544,12 @@ export default function Playground() {
               disabled={!ready || !initialized || !hybrid}
               onClick={() =>
                 run('PQ-only attempt in hybrid mode', async () => {
+                  // nextAuth reserves the leaf (recorded as attempted) before
+                  // anything is signed. Leave the guardian out on purpose and
+                  // only simulate: the signature still reaches the RPC node, so
+                  // this one-time key never signs anything else.
                   const { state: st, leaf, expirySlot } = await client!.nextAuth();
-                  // Leave the guardian out on purpose and only simulate. The
-                  // signature still reaches the RPC node, so the one-time key
-                  // is burned locally first and never signs anything else.
                   const a = wallet!.transferSol({ epoch: st.epoch, leaf, expirySlot, destination: recipient(), lamports: 1n });
-                  await tracker.markAttempted(wallet!.state.toBase58(), st.epoch, leaf);
                   const sim = await client!.simulate([a.instruction]);
                   const msg = sim.ok ? 'UNEXPECTED: accepted without guardian' : `${sim.error?.name ?? 'rejected'}: ${sim.error?.message ?? ''}`;
                   push({ label: 'PQ signature without the guardian (simulated)', ok: !sim.ok, error: msg });

@@ -21,8 +21,23 @@ import {
   getMint,
   TOKEN_PROGRAM_ID,
 } from '@solana/spl-token';
-import { PROGRAM_ERRORS, ROTATION_LEAF, TX_PACKET_LIMIT } from './constants.js';
-import { MemoryLeafTracker, pickNextLeaf, type LeafTracker } from './leaf-tracker.js';
+import {
+  PROGRAM_ERRORS,
+  ROTATION_EXPIRY_SLOTS,
+  ROTATION_FALLBACK_LEAVES,
+  ROTATION_LEAF,
+  Tag,
+  TX_PACKET_LIMIT,
+} from './constants.js';
+import { Buffer } from 'buffer';
+import { fromHex, toHex } from './bytes.js';
+import {
+  MemoryLeafTracker,
+  pickNextLeaf,
+  reserveLeaf,
+  type LeafTracker,
+  type PendingIntent,
+} from './leaf-tracker.js';
 import { decodeState, isLeafSpent, type WalletState } from './state.js';
 import type { PqWallet, SignedAction } from './wallet.js';
 import type { TransactionSubmitter } from './relay.js';
@@ -154,22 +169,39 @@ export class PqWalletClient {
     return this.send([this.wallet.initializeInstruction(this.feePayer.publicKey)]);
   }
 
-  /** Chain state + a fresh leaf + an expiry slot for the next intent. */
+  /**
+   * Chain state + a *reserved* leaf + an expiry slot for the next intent.
+   *
+   * The leaf is chosen and recorded as attempted in one locked step before
+   * this returns, so concurrent callers always get distinct leaves, and a
+   * storage failure throws (`LeafStateError`) before anything is signed.
+   * A reserved leaf is never handed out again, even if it is not used.
+   *
+   * Regular actions leave the top `ROTATION_FALLBACK_LEAVES` regular leaves
+   * free for rotation retries. A rotation uses leaf 63 first, then those.
+   */
   async nextAuth(opts: { rotation?: boolean } = {}): Promise<{ state: WalletState; leaf: number; expirySlot: bigint }> {
     const state = await this.requireState();
-    const attempted = await this.tracker.attempted(this.wallet.state.toBase58(), state.epoch);
-    let leaf: number | null;
-    if (opts.rotation) {
-      leaf =
-        !isLeafSpent(state.spent, ROTATION_LEAF) && !attempted.includes(ROTATION_LEAF)
-          ? ROTATION_LEAF
-          : pickNextLeaf(state.spent, attempted);
-    } else {
-      leaf = pickNextLeaf(state.spent, attempted);
-    }
-    if (leaf === null) throw new PqWalletError('no unused one-time keys left: rotate the root', null);
+    return { state, ...(await this.reserveAuth(state, opts)) };
+  }
+
+  private async reserveAuth(state: WalletState, opts: { rotation?: boolean }): Promise<{ leaf: number; expirySlot: bigint }> {
     const slot = await this.connection.getSlot(this.commitment);
-    return { state, leaf, expirySlot: BigInt(slot + this.expirySlots) };
+    const leaf = await reserveLeaf(this.tracker, this.wallet.state.toBase58(), state.epoch, (attempted) => {
+      if (!opts.rotation) return pickNextLeaf(state.spent, attempted, ROTATION_FALLBACK_LEAVES);
+      return !isLeafSpent(state.spent, ROTATION_LEAF) && !attempted.includes(ROTATION_LEAF)
+        ? ROTATION_LEAF
+        : pickNextLeaf(state.spent, attempted);
+    });
+    if (leaf === null) {
+      throw new PqWalletError(
+        opts.rotation
+          ? 'no unused one-time key can sign a rotation in this tree'
+          : `no unused one-time keys left: rotate the root (${ROTATION_FALLBACK_LEAVES} leaves are kept for rotation retries)`,
+        null,
+      );
+    }
+    return { leaf, expirySlot: BigInt(slot + (opts.rotation ? ROTATION_EXPIRY_SLOTS : this.expirySlots)) };
   }
 
   async transferSol(destination: PublicKey, lamports: bigint): Promise<SendResult> {
@@ -229,12 +261,52 @@ export class PqWalletClient {
     );
   }
 
-  /** Replenish keys: move to the next 64-leaf tree, same wallet address. */
-  async rotateRoot(): Promise<SendResult & { nextEpoch: number }> {
-    const { state, leaf, expirySlot } = await this.nextAuth({ rotation: true });
+  /**
+   * Replenish keys: move to the next 64-leaf tree, same wallet address.
+   *
+   * The signed intent is valid for `ROTATION_EXPIRY_SLOTS` (about 24 h) and
+   * is persisted before broadcast. A retry within that window resends the
+   * exact same PQ-signed instruction (in a fresh outer transaction) instead
+   * of signing the rotation leaf again. Once the stored intent has expired
+   * unlanded, the next attempt signs on a fresh fallback leaf.
+   */
+  async rotateRoot(): Promise<SendResult & { nextEpoch: number; resumed: boolean }> {
+    const state = await this.requireState();
+    const stateKey = this.wallet.state.toBase58();
+    const signers = this.guardianSigners(state.guardian);
+    const nextEpoch = state.epoch + 1;
+
+    const pending = await this.tracker.loadPendingRotation?.(stateKey);
+    if (pending) {
+      if (await this.pendingStillValid(pending, state)) {
+        const res = await this.send([pendingToInstruction(pending)], signers);
+        await this.clearPendingRotation(stateKey);
+        return { ...res, nextEpoch, resumed: true };
+      }
+      await this.clearPendingRotation(stateKey);
+    }
+
+    const { leaf, expirySlot } = await this.reserveAuth(state, { rotation: true });
     const action = this.wallet.rotateRoot({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian });
-    const res = await this.sendAction(action, [], this.guardianSigners(state.guardian));
-    return { ...res, nextEpoch: action.nextEpoch };
+    // Persist before the signature leaves this process; a failed write aborts.
+    await this.tracker.savePendingRotation?.(stateKey, actionToPending(action));
+    const res = await this.sendAction(action, [], signers);
+    await this.clearPendingRotation(stateKey);
+    return { ...res, nextEpoch: action.nextEpoch, resumed: false };
+  }
+
+  /** A stored rotation can be resent if its tree, leaf, expiry and guardian still match the chain. */
+  private async pendingStillValid(p: PendingIntent, state: WalletState): Promise<boolean> {
+    if (p.tag !== Tag.RotateRoot || p.epoch !== state.epoch || isLeafSpent(state.spent, p.leaf)) return false;
+    if (p.programId !== this.wallet.programId.toBase58()) return false;
+    const signer = p.keys.find((k) => k.isSigner)?.pubkey ?? null;
+    if (signer !== (state.guardian?.toBase58() ?? null)) return false;
+    const slot = await this.connection.getSlot(this.commitment);
+    return BigInt(p.expirySlot) >= BigInt(slot);
+  }
+
+  private async clearPendingRotation(stateKey: string): Promise<void> {
+    await this.tracker.savePendingRotation?.(stateKey, null).catch(() => undefined);
   }
 
   /**
@@ -260,7 +332,11 @@ export class PqWalletClient {
     return res;
   }
 
-  /** Burn the leaf locally *before* broadcasting, then send. */
+  /**
+   * Burn the leaf locally *before* broadcasting, then send. Leaves from
+   * `nextAuth` are already recorded; this second, idempotent record covers
+   * actions built by hand. A storage failure aborts before broadcast.
+   */
   async sendAction(action: SignedAction, pre: TransactionInstruction[] = [], signers: Signer[] = []): Promise<SendResult> {
     await this.tracker.markAttempted(this.wallet.state.toBase58(), action.epoch, action.leaf);
     const res = await this.send([...pre, action.instruction], signers);
@@ -375,6 +451,29 @@ export class PqWalletClient {
     }
     return { computeUnits: null, slot: null };
   }
+}
+
+/** Serializable form of a PQ-signed action, stored so a retry resends identical bytes. */
+export function actionToPending(action: SignedAction): PendingIntent {
+  const ix = action.instruction;
+  return {
+    tag: action.tag,
+    epoch: action.epoch,
+    leaf: action.leaf,
+    expirySlot: action.expirySlot.toString(),
+    programId: ix.programId.toBase58(),
+    keys: ix.keys.map((k) => ({ pubkey: k.pubkey.toBase58(), isSigner: k.isSigner, isWritable: k.isWritable })),
+    dataHex: toHex(ix.data),
+  };
+}
+
+/** Rebuild the exact PQ-signed instruction stored by `actionToPending`. */
+export function pendingToInstruction(p: PendingIntent): TransactionInstruction {
+  return new TransactionInstruction({
+    programId: new PublicKey(p.programId),
+    keys: p.keys.map((k) => ({ pubkey: new PublicKey(k.pubkey), isSigner: k.isSigner, isWritable: k.isWritable })),
+    data: Buffer.from(fromHex(p.dataHex)),
+  });
 }
 
 /** Serialized size on the wire, whether or not every signature is present yet. */

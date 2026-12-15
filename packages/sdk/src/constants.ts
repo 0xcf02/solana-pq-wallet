@@ -21,6 +21,14 @@ export const HEIGHT = 6;
 export const LEAVES = 1 << HEIGHT;
 /** Leaf reserved for `RotateRoot` in every tree. */
 export const ROTATION_LEAF = LEAVES - 1;
+/**
+ * Regular leaves kept free below the rotation leaf (61 and 62): regular
+ * actions stop before them, so a rotation whose signed intent expired
+ * without landing can still move to the next tree on a fresh leaf.
+ */
+export const ROTATION_FALLBACK_LEAVES = 2;
+/** Validity of a signed `RotateRoot` intent: about 24 hours of 400 ms slots. */
+export const ROTATION_EXPIRY_SLOTS = 216_000;
 /** WOTS+ signature size in bytes. */
 export const SIG_BYTES = LEN * N;
 /** Merkle authentication path size in bytes. */

@@ -9,8 +9,12 @@ program governance on Solana with persistent, rotatable Merkle-Winternitz (WOTS+
 - Deterministic key derivation: one 32-byte master seed gives unlimited 64-leaf trees behind one address.
 - Instruction builders: `initialize`, `transferSol`, `transferToken`, `execute` (arbitrary CPI), `rotateRoot`,
   `setGuardian`.
-- `PqWalletClient`: picks unused leaves, burns them locally before broadcast, adds the hybrid-mode guardian
-  co-signature, measures transaction bytes and CUs, rebroadcasts until confirmed, and decodes program errors.
+- `PqWalletClient`: reserves each leaf atomically (chosen and recorded under a lock, write verified, before
+  anything is signed), adds the hybrid-mode guardian co-signature, measures transaction bytes and CUs,
+  rebroadcasts until confirmed, and decodes program errors. `rotateRoot` stores its signed intent (valid about
+  24 h) and resends the identical bytes on retry. Leaf state is per device: use one active device per seed.
+- `inspectWalletInstruction`: decodes an instruction the wallet PDA would sign and grades it `block`, `high`,
+  `warn` or `info`, for approval screens.
 - Fee payers: a local Ed25519 gas burner, or `RelayFeePayer` for a sponsoring relayer (no user Ed25519 key).
 - `@0xcf02/solana-pq/governance`: a PQ wallet as `BPFLoaderUpgradeable` upgrade authority (BSL 1.1, see below).
 
