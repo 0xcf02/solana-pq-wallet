@@ -92,6 +92,15 @@ an optional classical co-signer.
 Protocol v2 changes the hash tweaks, the digest and the state layout (128 bytes, version 2). The Devnet program
 was upgraded in place: the program id is unchanged, and v1 state accounts are rejected (`InvalidStateAccount`).
 
+**v0.2.1 (client and relayer hardening, no on-chain change).** It follows an internal security triage:
+
+| Change | Why |
+|---|---|
+| Atomic leaf reservation: `nextAuth` picks **and records** the leaf under a lock (in-process, plus Web Locks across tabs and extension contexts); every leaf-state write is read back, and a failed write aborts before signing | Two concurrent requests (for example two dApp approvals in the extension) could otherwise sign two messages with one leaf. If both then fail on chain, the leaf stays unspent while two signatures are public, and a classical forgery costs about 2^20 to 2^26 hashes |
+| Rotation intents valid for about 24 h, persisted before broadcast and resent byte for byte on retry; 2 regular leaves (61, 62) kept as rotation fallbacks | A failed or dropped `RotateRoot` is retried without ever signing leaf 63 twice, and an expired one can still rotate |
+| Extension approval screen decodes the instruction the wallet PDA would sign: System `Assign` / `Allocate` of the wallet are **blocked**, authority changes, closes, delegations, upgrades and unrecognized programs (**Unverified CPI (High Risk)**) need an explicit acknowledgment | One blind approval of `Assign(wallet)` would let another program debit all of the wallet's SOL |
+| Relayer: priority fee capped at 1,000 micro-lamports per CU, per-wallet budget (charged only after simulation passes), per-IP and global `Initialize` budgets, platform-wide per-IP firewall rule | Bounds what transactions that pass simulation and revert on chain can cost the relayer |
+
 ## 3. Components and architecture
 
 | Component | Path | What it does |
@@ -265,10 +274,11 @@ transaction signatures it verifies.
 | Digest collision by the party composing an action | 16-byte secret randomizer `R` in every digest | Second preimage only: 2^128 classical / 2^64 quantum |
 | Replay (same tx, same intent, other wallet, other program, old tree) | Bitmask, leaf + epoch + state + wallet + program id in the digest | None (tested on chain) |
 | Malicious relayer (swap destination, accounts, privileges, data, spill) | Every byte of the action is signed | Censorship or delay only |
-| Relayer drain via sponsored transactions | Strict policy: relayer key refused in every spendable position, budgets capped, simulation with signature verification | Rent of sponsored `Initialize` / ATA / buffers (rate-limited, Devnet) |
-| One-time key reuse (two messages, one leaf) | Leaves burned locally before any broadcast or simulation; bitmask on chain; expiry slot | Restoring a seed on a new device loses local history: rotate first |
+| Relayer drain via sponsored transactions | Strict policy: relayer key refused in every spendable position; priority fee <= 400 lamports per transaction; per-IP, per-wallet and global budgets; simulation with signature verification | A transaction can pass simulation and revert on chain (base fee lost, no leaf burned), within those budgets; rent of sponsored `Initialize` / ATA / buffers (Devnet) |
+| One-time key reuse (two messages, one leaf) | Leaf reserved and recorded under a lock before signing, write verified (failure aborts); bitmask on chain; expiry slot; rotation intents resent byte for byte | Leaf state is per device: a seed used concurrently on two devices, or restored without its history, can reuse a leaf. Use one device per seed; after a restore, rotate first |
+| Malicious dApp request through the extension | The wallet PDA's instruction is decoded before approval: `Assign` / `Allocate` of the wallet blocked, high-risk and unrecognized programs need an acknowledgment | A user who acknowledges a hostile high-risk instruction still signs it |
 | Front-running `Initialize` | Wallet id = first root: same root, same state | Guardian cannot be set at `Initialize` for this reason |
-| Guardian key loss in hybrid mode | Guardian may be a multisig PDA invoking via CPI; change requires PQ + both guardians | A lost guardian freezes the wallet (by design of dual control) |
+| Guardian key loss in hybrid mode | Guardian may be a multisig PDA invoking via CPI; change requires PQ + both guardians | A lost guardian freezes the wallet (by design of dual control); a timelocked PQ-only escape hatch is on the roadmap |
 | Compromised classical guardian | PQ signature still required | None for theft; the guardian can refuse to co-sign |
 | Upgrade-authority hijack | Authority is the wallet PDA; only `Execute` (PQ, plus guardian) can upgrade or move it; the old Ed25519 deployer is rejected on chain (`IncorrectAuthority`) | Same as the wallet |
 
@@ -374,16 +384,28 @@ POST /api/relay { op: "drip", state, wallet } -> 0.02 Devnet SOL to an initializ
 ```
 
 The client is `RelayFeePayer` in the SDK; `new PqWalletClient(connection, wallet, await RelayFeePayer.connect(url))`
-sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/relay-policy.ts), 6 unit tests):
+sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/relay-policy.ts), 8 unit tests):
 
 - the fee payer must be the relayer; legacy transactions; at most 3 signatures and 6 instructions;
 - PQ wallet instructions only, where the relayer may appear **only** as the rent payer of `Initialize`. A fee
   payer's signature extends to every instruction that lists it, so a PQ-signed `Execute` naming the relayer
   could otherwise spend it (tested, and refused on Devnet);
-- Compute Budget caps; `CreateAccount` only for loader-v3 buffers of 64 bytes or fewer at the rent minimum;
-  `InitializeBuffer` only; ATA creation with the relayer as payer only;
-- simulation of the exact signed bytes with signature verification before broadcast; per-IP rate limits; drips
-  only to verified, initialized PQ wallets below 0.05 SOL, and only while the relayer holds its floor balance.
+- Compute Budget caps: unit limit <= 400,000 and unit price <= 1,000 micro-lamports, so a transaction's priority
+  fee is at most 400 lamports; `CreateAccount` only for loader-v3 buffers of 64 bytes or fewer at the rent
+  minimum; `InitializeBuffer` only; ATA creation with the relayer as payer only;
+- simulation of the exact signed bytes with signature verification before broadcast; drips only to verified,
+  initialized PQ wallets below 0.05 SOL, and only while the relayer holds its floor balance;
+- budgets: 40 requests per IP per 10 minutes; 20 sponsored transactions per PQ wallet (keyed by its state PDA) per
+  10 minutes, charged only after simulation passes, so forged requests naming someone else's wallet cannot use up
+  its budget; 3 sponsored `Initialize` per IP and 60 in total per hour (each costs about 0.0018 SOL of rent);
+  600 sponsored transactions per hour in total. These counters are per server instance. A Vercel Firewall
+  rule (60 `POST /api/relay` per IP per 10 minutes) applies across instances and regions.
+
+Residual cost, by design: simulation cannot prove that a transaction will succeed on chain (an `Execute` can
+target a program that behaves differently in simulation, or two copies of one intent can race). Such a
+transaction costs the relayer its base fee plus at most 400 lamports and burns no leaf, within the budgets above.
+Anyone who sees a signed PQ instruction can also rewrap it with another fee payer: it then executes exactly as
+signed, and only the original wrapper fails.
 
 ## 10. Benchmarks: bytes and compute units
 
@@ -456,6 +478,20 @@ in the memory-backed `chrome.storage.session`. The extension registers through t
 needs the wallet's signature is wrapped into a PQ-signed `Execute`. v0.2 of the extension speaks protocol v2;
 wallets created with v0.1 must be re-created.
 
+**Approval screen (v0.2.1).** Before you approve a dApp transaction, the extension decodes the instruction the
+wallet PDA would sign (System, SPL Token, Token-2022, Associated Token Account, loader-v3, Memo):
+
+- **Blocked**, never signed for a website: System `Assign`, `Allocate`, `AssignWithSeed` or `AllocateWithSeed`
+  of the wallet PDA. The new owner program could debit all of the wallet's SOL.
+- **High risk**: token `SetAuthority`, `CloseAccount` and `Approve`, loader-v3 `Upgrade`, `SetAuthority` and
+  `Close`, and any program the wallet does not recognize, labeled **Unverified CPI (High Risk)**. Approve stays
+  disabled until you tick an acknowledgment.
+- **Moves value** (transfers, burns, mints) and **info** entries show amounts and accounts.
+
+The background worker re-derives the review from the exact bytes it signs, and enforces the block and the
+acknowledgment itself, whatever the approval window reports. A locked wallet is unlocked before the review is
+shown, so nothing is approved unreviewed.
+
 ## 13. Mobile app: run guide
 
 ```bash
@@ -518,12 +554,20 @@ resumes interrupted uploads, skips chunks already on chain, and records `docs/de
 ## 16. Limitations
 
 - **Experimental and unaudited. Devnet only.**
-- **One-time keys must never sign twice.** The SDK burns every leaf locally before broadcasting or simulating
-  (`LeafTracker`). Restoring a seed on a new device loses that history: rotate first (`rotate_root` uses the
-  reserved leaf).
+- **One-time keys must never sign twice.** The SDK reserves every leaf locally, under a lock, before anything is
+  signed (`LeafTracker`); a leaf-state write that cannot be verified aborts the action. This state lives on one
+  device.
+- **Do not use one seed concurrently on several devices** (two extensions, extension plus mobile, two browsers).
+  The devices cannot see each other's attempted leaves, so they can sign two messages with one leaf. Until
+  encrypted leaf-state sync ships, use one active device per seed. After restoring a seed elsewhere, rotate first
+  (`rotate_root` moves to a fresh tree).
+- **Rotation retries.** A `RotateRoot` intent is valid for about 24 hours, stored before broadcast, and resent
+  byte for byte if the first attempt does not land. Regular actions stop two leaves early (leaves 61 and 62 are
+  kept), so an expired rotation can still be signed on a fresh leaf.
 - **One PQ-authorized action per transaction** (684-byte header). Address lookup tables would allow larger CPIs.
 - **Category 1 only.** Higher categories need the larger transactions of SIMD-0296.
-- **The Devnet relayer** is a single server with in-memory, per-instance rate limits.
+- **The Devnet relayer** is a single server. Its budgets are in-memory and per instance (backed by a platform-wide
+  per-IP firewall rule), and transactions that pass simulation can still revert on chain at a bounded fee cost.
 - **The pq-wallet program's own upgrade authority** on Devnet is still the deployer's Ed25519 key, so the program
   can iterate during the hackathon. The governance flow in section 8 is exactly how it should be handed to a PQ
   wallet before any production use.
@@ -543,6 +587,11 @@ governance (live on Devnet), the policy-checked gas relayer, SDK, extension, mob
 - Air-gapped offline signing: PQ intents sign no blockhash, so an offline device produces `(R, signature, path)`
   for an intent with an expiry slot and any online relayer submits it, without durable nonces.
 - Transfer of the Devnet program's own upgrade authority to a PQ wallet; mainnet-beta canary with deposit limits.
+- **Encrypted leaf-state sync** across a seed's devices (attempted leaves and pending rotation intents, encrypted
+  under a key derived from the seed), so a seed can be used safely on more than one device.
+- **Guardian escape hatch:** a two-step, timelocked, PQ-only guardian removal (request, wait, execute; the guardian
+  can cancel during the delay). The request slot fits the 8 reserved bytes of the state account, so the layout
+  does not change.
 
 **Phase 3: Q2 2027. Native migration bridge.**
 - Bridge to Solana's native **PQ Key Registry** (targeted for March 31, 2027): register the wallet's keys there and
