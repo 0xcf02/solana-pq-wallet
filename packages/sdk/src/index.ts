@@ -15,6 +15,8 @@ export * from './leaf-tracker.js';
 export * from './client.js';
 export * from './relay.js';
 export * from './inspect.js';
+export * from './jupiter.js';
+export * from './budget.js';
 export * from './fee-payer.js';
 export * from './connection.js';
 export { default as bs58 } from './bs58.js';
