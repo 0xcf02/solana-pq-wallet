@@ -2,7 +2,7 @@
   "name": "solana-pq-wallet",
   "private": true,
   "description": "Solana PQ Wallet: a persistent, rotatable Merkle-Winternitz post-quantum smart wallet for Solana",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN README.md",
   "workspaces": [
     "packages/sdk",
     "apps/web",
@@ -13,10 +13,11 @@
     "build:sdk": "npm run build -w packages/sdk",
     "build:extension": "npm run build -w apps/extension",
     "build:web": "npm run build -w apps/web",
-    "test": "npm test -w packages/sdk",
+    "test": "npm test -w packages/sdk && npm test -w apps/web",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "deploy:devnet": "npm run deploy:devnet -w packages/sdk",
-    "e2e:devnet": "npm run e2e:devnet -w packages/sdk"
+    "e2e:devnet": "npm run e2e:devnet -w packages/sdk",
+    "governance:devnet": "npm run governance:devnet -w packages/sdk"
   },
   "engines": {
     "node": ">=20"

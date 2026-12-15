@@ -1,193 +1,215 @@
 # Solana PQ Wallet
 
-**A self-custodial post-quantum smart wallet for Solana that works today.** Funds live at a persistent address
-controlled only by hash-based Merkle-Winternitz (WOTS+ / XMSS-style) signatures, verified on chain with the
-native `sol_sha256` syscall. Each signed transaction fits in Solana's 1,232-byte packet, and `rotate_root`
-replenishes keys indefinitely without changing the address.
+**Post-quantum custody and program governance for Solana, working today.** Funds, treasuries and
+`BPFLoaderUpgradeable` upgrade authorities live at a persistent smart-wallet address controlled by hash-based
+Merkle-Winternitz (WOTS+ / XMSS-style) signatures. The program verifies them on chain with the native `sol_sha256`
+syscall, and every signed transaction fits in Solana's 1,232-byte packet. Institutions can additionally require a
+classical Ed25519 co-signature (hybrid mode) during the transition period.
 
 | | |
 |---|---|
-| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (SBPFv3, Pinocchio, 31,656 bytes) |
-| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 13 transactions covering init, multi-spend, replay rejection, SPL, CPI, rotation |
+| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (protocol v2, SBPFv3, Pinocchio, 34,584 bytes) |
+| PQ-governed program | [`BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr`](https://explorer.solana.com/address/BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr?cluster=devnet): its upgrade authority is a PQ wallet PDA, upgraded on Devnet by a PQ signature |
+| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 36 real transactions (core wallet, hybrid mode, gas relayer, governance) including 5 attacks rejected on chain |
+| Web hub + playground + relayer | [`apps/web`](apps/web) (Next.js 16, `/api/relay` Devnet paymaster, deploys on Vercel) |
+| SDK | [`packages/sdk`](packages/sdk) (`@0xcf02/solana-pq`, governance at `@0xcf02/solana-pq/governance`) |
 | Browser extension | [`solana-pq-wallet-extension.zip`](apps/web/public/downloads/solana-pq-wallet-extension.zip) (Chrome / Brave / Edge, Manifest V3, Wallet Standard) |
-| Mobile | [`apps/mobile`](apps/mobile) (Expo, iOS + Android, EAS APK profile) |
-| SDK | [`packages/sdk`](packages/sdk) (`@0xcf02/solana-pq`) |
-| Web hub + playground | [`apps/web`](apps/web) (Next.js 16, deploys on Vercel) |
+| Mobile | [`apps/mobile`](apps/mobile) (Expo, iOS + Android) |
+| License | Open core: Apache-2.0, with five institutional files under BSL 1.1 ([details](#18-licensing-open-core)) |
 
-Built for the Quantum Solana hackathon (`#quantum-`). Experimental, not audited, Devnet only.
+Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, not audited, Devnet only.**
 
 ---
 
 ## Contents
 
-1. [Why: the threat and Solana's roadmap](#1-why-the-threat-and-solanas-roadmap)
-2. [What it is](#2-what-it-is)
-3. [Architecture](#3-architecture)
-4. [Cryptographic specification](#4-cryptographic-specification)
-5. [On-chain program](#5-on-chain-program)
-6. [Benchmarks: bytes and compute units](#6-benchmarks-bytes-and-compute-units)
-7. [Devnet evidence](#7-devnet-evidence)
-8. [Fee-payer abstraction (gas burner)](#8-fee-payer-abstraction-gas-burner)
-9. [Browser extension: install guide](#9-browser-extension-install-guide)
-10. [Mobile app: run guide](#10-mobile-app-run-guide)
-11. [Local setup, tests and Devnet deployment](#11-local-setup-tests-and-devnet-deployment)
-12. [Deploy the web hub on Vercel](#12-deploy-the-web-hub-on-vercel)
-13. [Security notes and limitations](#13-security-notes-and-limitations)
-14. [Product and roadmap](#14-product-and-roadmap)
+1. [Why: the threat, and who faces it first](#1-why-the-threat-and-who-faces-it-first)
+2. [What is new in v0.2 (institutional upgrades)](#2-what-is-new-in-v02-institutional-upgrades)
+3. [Components and architecture](#3-components-and-architecture)
+4. [Cryptographic specification (protocol v2)](#4-cryptographic-specification-protocol-v2)
+5. [Threat model and security model](#5-threat-model-and-security-model)
+6. [On-chain program](#6-on-chain-program)
+7. [Hybrid mode: Ed25519 guardian + XMSS](#7-hybrid-mode-ed25519-guardian--xmss)
+8. [Post-quantum program governance](#8-post-quantum-program-governance)
+9. [Devnet gas relayer (`/api/relay`)](#9-devnet-gas-relayer-apirelay)
+10. [Benchmarks: bytes and compute units](#10-benchmarks-bytes-and-compute-units)
+11. [Devnet evidence](#11-devnet-evidence)
+12. [Browser extension: install guide](#12-browser-extension-install-guide)
+13. [Mobile app: run guide](#13-mobile-app-run-guide)
+14. [Local setup, tests and Devnet deployment](#14-local-setup-tests-and-devnet-deployment)
+15. [Deploy the web hub on Vercel](#15-deploy-the-web-hub-on-vercel)
+16. [Limitations](#16-limitations)
+17. [Institutional production roadmap](#17-institutional-production-roadmap)
+18. [Licensing (open core)](#18-licensing-open-core)
 
 ---
 
-## 1. Why: the threat and Solana's roadmap
+## 1. Why: the threat, and who faces it first
 
 - **Every Solana address is an Ed25519 public key.** Shor's algorithm on a cryptographically relevant quantum
   computer recovers an elliptic-curve private key from its public key, and on Solana the public key *is* the
-  address. Every balance becomes exposed on that day, and addresses are public forever (harvest now, drain later).
+  address. Addresses are public forever (harvest now, drain later).
 - **Solana is migrating, on a schedule.** The Solana Foundation published its post-quantum roadmap
-  ([Solana is going post-quantum](https://solana.com/news/solana-is-going-post-quantum)) on December 3, 2026,
-  with two targets:
-  - **March 31, 2027:** post-quantum protection for user assets on mainnet.
-  - **End of 2027:** post-quantum consensus.
+  ([Solana is going post-quantum](https://solana.com/news/solana-is-going-post-quantum)) on December 3, 2026:
+  post-quantum protection for user assets on mainnet by **March 31, 2027**, and post-quantum consensus by the end
+  of 2027. Press coverage of Anza's plan describes a native **PQ Key Registry** that links an existing Ed25519
+  key to backup post-quantum keys (Falcon-512, ML-DSA-44, SLH-DSA-128s) without moving the address, targeted for
+  March 31, 2027
+  ([crypto.news](https://crypto.news/solana-post-quantum-asset-protection-march-2027/),
+  [Solana Compass](https://solanacompass.com/news/anza-details-solanas-post-quantum-key-registry-and-a-falcon-512-prototype-that-averaged-18400-tps)),
+  and a proposed Falcon verification syscall (SIMD-0416) that, as of this writing, we found no evidence of being
+  activated.
+- **Retail users can wait for the registry. Protocols cannot.** A user can rotate keys once a migration path
+  exists. A DeFi protocol, a DAO or an institutional treasury usually cannot move the things that matter most
+  after the fact:
+  - a program's **`BPFLoaderUpgradeable` upgrade authority**, where whoever recovers one Ed25519 key can replace
+    the code for every user at once;
+  - **treasury, mint and DAO-executor authorities**, which are single Ed25519 keys or multisigs of them.
 
-  A Post-Quantum Working Group of about 60 companies (wallets, exchanges, payments firms, Anza, Firedancer) was
-  announced on December 9, 2026 to coordinate the migration. Coverage of the plan says the first step for holders
-  is to *"register backup post-quantum keys derived from the recovery phrase they already use, and to keep the
-  same address"* ([AltcoinBuzz](https://www.altcoinbuzz.io/solana-quantum-safe-wallets-march-2027),
-  [Crypto Briefing](https://cryptobriefing.com/solana-foundation-forms-post-quantum-group-targets-2027-security-upgrades/)).
-- **Until then, there is a gap.** Standard lattice signatures do not fit today's L1:
-  - ML-DSA-44 signatures are 2,420 bytes, larger than a whole 1,232-byte transaction.
-  - There is no SBF syscall to verify them.
-  - Existing open-source hash-based vaults are single-use: the vault must be closed or split after one spend, and
-    they handle native SOL only.
+  These keys are high-value, long-lived and already public, which makes them the first systemic target.
+- **Until then, lattice signatures do not fit.** ML-DSA-44 signatures are 2,420 bytes, larger than a whole
+  1,232-byte transaction, and there is no SBF verification syscall for them today.
 
-**Solana PQ Wallet closes that gap now,** with exactly the properties the roadmap asks for:
-- keys deterministically derived from one backed-up seed;
-- an address that never changes;
-- security that rests only on SHA-256.
+**Solana PQ Wallet closes that gap now.** The same smart wallet holds SOL, SPL and Token-2022 balances, and acts
+as the upgrade authority, mint authority or DAO executor of any program. Its security rests only on SHA-256, plus
+an optional classical co-signer.
 
-It works with SPL tokens and arbitrary CPIs, so it can also hold a protocol treasury, a mint authority or a
-program upgrade authority.
-
-> Note on sources: the solana.com article rate-limited every automated fetch during development (HTTP 429), so
-> the dates above come from the secondary reports linked here. The design does not depend on any unreleased
+> Note on sources: the solana.com article rate-limited automated fetches during development (HTTP 429). The
+> dates above come from the secondary reports linked here, and the design does not depend on any unreleased
 > protocol feature.
 
-## 2. What it is
+## 2. What is new in v0.2 (institutional upgrades)
+
+| Upgrade | What it does | Cost |
+|---|---|---|
+| **RFC 8391 / FIPS 205-style domain separation** | Every one of the ~600 SHA-256 calls of a verification runs under its own tweak: a per-tree seed binding the program id, the wallet's permanent genesis public seed and the epoch, plus a 16-byte ADRS `[type, chain, step, height, epoch, leaf, index]`. | 0 bytes, about 3% more CU |
+| **Randomized, wallet-bound intent digest** | Signed digest = `H("…-v2" \|\| R \|\| program_id \|\| state_pda \|\| wallet_pda \|\| epoch \|\| leaf \|\| expiry_slot \|\| tag \|\| body)`. `R` is a 16-byte per-signature randomizer (SLH-DSA style) that defeats offline digest-collision attacks by whoever composes the action. | +16 bytes |
+| **Hybrid Ed25519 + XMSS mode** | `SetGuardian` stores an Ed25519 guardian; every PQ action then also needs its signature. Enabling, changing and disabling are PQ-signed and need the current and new guardian. | 0 instruction bytes; +1 byte (guardian = fee payer) or +97 bytes (separate key) |
+| **PQ program upgrade authority** | SDK module, CLI script and playground flow that make the wallet PDA a program's loader-v3 upgrade authority, then upgrade the program or hand the authority over with PQ-signed `Execute`. | 1,135 bytes per upgrade |
+| **Devnet gas relayer `/api/relay`** | Policy-checked paymaster: it signs only as fee payer, so evaluators drive PQ transactions with no Ed25519 key at all. It can refuse a transaction, never alter one. | none for the user |
+
+Protocol v2 changes the hash tweaks, the digest and the state layout (128 bytes, version 2). The Devnet program
+was upgraded in place: the program id is unchanged, and v1 state accounts are rejected (`InvalidStateAccount`).
+
+## 3. Components and architecture
 
 | Component | Path | What it does |
 |---|---|---|
-| On-chain program | [`programs/pq-wallet`](programs/pq-wallet) | Pinocchio (zero-dependency) SBPFv3 program: `Initialize`, `TransferSol`, `TransferToken`, `Execute` (arbitrary CPI), `RotateRoot` |
-| Crypto core | [`crates/pq-xmss`](crates/pq-xmss) | `no_std` WOTS+ / Merkle verification shared by the program, tests and the vector generator |
-| SDK | [`packages/sdk`](packages/sdk) | `@0xcf02/solana-pq`: key derivation, signing, Merkle proofs, instruction builders, leaf tracking, relaying client |
-| Browser extension | [`apps/extension`](apps/extension) | Manifest V3 wallet implementing the Solana Wallet Standard; built into a downloadable `.zip` |
+| On-chain program | [`programs/pq-wallet`](programs/pq-wallet) | Pinocchio SBPFv3 program: `Initialize`, `TransferSol`, `TransferToken`, `Execute` (arbitrary CPI), `RotateRoot`, `SetGuardian` |
+| Crypto core | [`crates/pq-xmss`](crates/pq-xmss) | `no_std` WOTS+ / Merkle verification with v2 tweakable hashing, shared by the program, tests and vector generator |
+| Governance demo program | [`programs/governed-demo`](programs/governed-demo) | Tiny program (v1 / v2 builds) whose upgrade authority is a PQ wallet |
+| SDK | [`packages/sdk`](packages/sdk) | `@0xcf02/solana-pq`: keys, signing, builders, leaf tracking, hybrid guardian, relayer client; `/governance` subpath |
+| Web hub | [`apps/web`](apps/web) | Landing page, playground (relay, hybrid, governance), `/api/relay` paymaster, extension download |
+| Browser extension | [`apps/extension`](apps/extension) | Manifest V3 Wallet Standard wallet, built into a downloadable `.zip` |
 | Mobile app | [`apps/mobile`](apps/mobile) | Expo / React Native wallet (iOS, Android), seed in the OS keychain |
-| Web hub | [`apps/web`](apps/web) | Landing page, extension download, mobile guide, live Devnet playground with byte/CU telemetry |
-| Tests | [`tests/integration`](tests/integration) | LiteSVM integration suite + CU/byte benchmarks |
-
-## 3. Architecture
+| Tests | [`tests/integration`](tests/integration) | LiteSVM integration suite (wallet, hybrid, loader-v3 governance) + CU/byte benchmarks |
 
 ```mermaid
 flowchart LR
-  subgraph Client["Client (SDK: web, extension, mobile)"]
+  subgraph Client["Client (SDK: web, extension, mobile, CLI)"]
     Seed["32-byte master seed"] -->|"PRF per epoch"| Tree["64 WOTS+ keys<br/>Merkle tree h=6"]
-    Tree -->|"sign(leaf, digest)"| Sig["560 B signature<br/>+ 96 B auth path"]
-    Burner["Ed25519 gas burner<br/>(fees only)"]
+    Tree -->|"R + sign(leaf, digest)"| Sig["16 B R + 560 B sig<br/>+ 96 B auth path"]
+    Guardian["Ed25519 guardian<br/>(hybrid mode, optional)"]
   end
+  Relay["Fee payer: /api/relay<br/>or gas burner<br/>(no authority)"]
   subgraph Solana["Solana (Devnet)"]
-    Prog["pq-wallet program<br/>(Pinocchio)"]
-    State["State PDA<br/>root, pub_seed, epoch,<br/>u64 spent bitmask"]
-    Wallet["Wallet PDA<br/>(persistent address)<br/>holds SOL, owns ATAs"]
-    Sys["System / SPL Token /<br/>any program"]
+    Prog["pq-wallet program"]
+    State["State PDA<br/>root, pub_seed, epoch,<br/>u64 bitmask, guardian"]
+    Wallet["Wallet PDA<br/>(persistent address)"]
+    Targets["System / SPL Token /<br/>loader-v3 / any program"]
   end
   Sig --> Tx["Transaction < 1,232 B"]
-  Burner -->|"fee-payer signature"| Tx
+  Guardian -->|"co-signature"| Tx
+  Relay -->|"fee-payer signature"| Tx
   Tx --> Prog
-  Prog -->|"verify via sol_sha256<br/>burn leaf bit"| State
-  Prog -->|"invoke_signed<br/>[pq-wallet, vault_id, bump]"| Sys
-  Wallet -. signer .-> Sys
-```
-
-```
-solana-pq-wallet/
-├── programs/pq-wallet/        Pinocchio on-chain program (SBPFv3)
-├── crates/pq-xmss/            no_std Merkle-Winternitz primitives (+ off-chain signer, test vectors)
-├── tests/integration/         LiteSVM integration tests and benchmarks
-├── packages/sdk/              @0xcf02/solana-pq TypeScript SDK (+ deploy and e2e scripts)
-├── apps/extension/            Chromium MV3 Wallet Standard extension -> .zip
-├── apps/mobile/               Expo / React Native app
-├── apps/web/                  Next.js hub, downloads and Devnet playground
-├── docs/                      benchmarks.json, deployment.json, DEVNET.md, LAUNCH_THREAD.md
-└── scripts/                   build-program.sh, test-program.sh
+  Prog -->|"verify (sol_sha256),<br/>guardian check, burn leaf"| State
+  Prog -->|"invoke_signed"| Targets
+  Wallet -. "signer / upgrade authority" .-> Targets
 ```
 
 **Two PDAs per wallet**, both seeded with `vault_id = root_0 || pub_seed_0` (the first tree):
 
-- `state = PDA(["pq-state", vault_id])` is program-owned (88 bytes). It stores the current root, the public seed,
-  the epoch and the spent-leaf bitmask.
-- `wallet = PDA(["pq-wallet", vault_id])` is system-owned and holds no data. This is the user's address: it holds
-  SOL, owns token accounts and signs every CPI through `invoke_signed`.
+- `state = PDA(["pq-state", vault_id])` is program-owned (128 bytes): current root, public seed, epoch, spent-leaf
+  bitmask, action count and guardian.
+- `wallet = PDA(["pq-wallet", vault_id])` is system-owned and holds no data. It is the address: it holds SOL, owns
+  token accounts, holds authorities and signs every CPI through `invoke_signed`.
 
-Because the address depends only on the *first* tree, `rotate_root` can replace the tree any number of times
-while the address, the token accounts and any authority the wallet holds stay put. Anyone can send funds to the
-address before the wallet is even initialized.
+Because the address depends only on the *first* tree, `rotate_root` can replace the tree any number of times while
+the address, the token accounts and every authority the wallet holds stay put.
 
-## 4. Cryptographic specification
+## 4. Cryptographic specification (protocol v2)
 
-The WOTS+ and Merkle layers follow SLH-DSA (FIPS 205, "simple" SHA-2 instantiation). The parameters are those of
-NIST security category 1, the same `n` and `w` as SLH-DSA-SHA2-128.
+The WOTS+ and Merkle layers follow SLH-DSA (FIPS 205, "simple" SHA-2 instantiation) and the tweakable-hash
+discipline of RFC 8391 (XMSS), with the NIST category 1 parameters of SLH-DSA-SHA2-128.
 
 | Parameter | Value |
 |---|---|
-| Hash | SHA-256 (`sol_sha256` syscall on chain, `sha2` / `@noble/hashes` off chain) |
-| Security parameter `n` | 16 bytes (128-bit), every hash output truncated to `n` |
-| Winternitz `w` | 16 (`log w` = 4 bits per digit) |
+| Hash | SHA-256 (`sol_sha256` on chain, `sha2` / `@noble/hashes` off chain) |
+| Security parameter `n` | 16 bytes; every hash output truncated to `n` |
+| Winternitz `w` | 16 (4 bits per digit) |
 | Chains | `len1` = 32 message digits, `len2` = 3 checksum digits, `len` = 35 |
-| Signature | 35 x 16 = **560 bytes** |
-| Merkle tree | height `h` = 6, **64 one-time keys per root**, leaf 63 reserved for `RotateRoot` |
+| Signature | 35 x 16 = **560 bytes**, plus the 16-byte message randomizer `R` |
+| Merkle tree | height 6, **64 one-time keys per root**, leaf 63 reserved for `RotateRoot` |
 | Authentication path | 6 x 16 = **96 bytes** |
-| Signature + proof | **656 bytes** |
-| Replay protection | on-chain u64 spent-leaf bitmask, plus epoch and optional expiry slot in the signed digest |
+| Replay protection | on-chain u64 spent-leaf bitmask, epoch, optional expiry slot |
 
-**Tweakable hash.** Every hash call is `T(PK.seed, ADRS, M) = Trunc16(SHA-256(PK.seed || ADRS || M))`, with an
-8-byte address `ADRS = [type, a, b, 0, index_be32]`:
-
-| `type` | Use | `a` | `b` | `index` |
-|---|---|---|---|---|
-| 0 `WOTS_HASH` | one chain step | chain `i` | position `j` | leaf |
-| 1 `WOTS_PK` | compress 35 chain ends into a leaf | 0 | 0 | leaf |
-| 2 `TREE` | Merkle node | height (1..6) | 0 | node index |
-| 3 `WOTS_PRF` | derive a secret chain start (off chain) | chain `i` | 0 | leaf |
-
-Each call is domain-separated by the public seed and its position, so an attacker gains nothing by attacking
-many targets at once (multi-target attacks). Security rests on SHA-256 preimage and second-preimage resistance;
-Grover's algorithm only gives a square-root speed-up.
-
-**Signing.**
+### 4.1 Tweakable hash and domain separation
 
 ```
-digest = Trunc16(SHA-256("SOLANA-PQ-WALLET-v1" || program_id || state_pda || epoch_le32
-                        || leaf_le32 || expiry_slot_le64 || tag || action_body))
-d[0..32]  = base-16 digits of digest;  csum = sum(15 - d_i);  d[32..35] = base-16 digits of csum
-sig_i     = F^{d_i}(sk_i)                     for i in 0..35
+seed  = Trunc16(SHA-256("SOLANA-PQ-WALLET/v2/tweak" || program_id || genesis_pub_seed || pub_seed || epoch_le32))
+ADRS  = [type, chain, step, height, epoch_be32, leaf_be32, index_be32]                    (16 bytes)
+T(M)  = Trunc16(SHA-256(seed || ADRS || M))
 ```
 
-**On-chain verification.**
+| `type` | Use | Fields set |
+|---|---|---|
+| 0 `WOTS_HASH` | one chain step | `chain`, `step`, `epoch`, `leaf` |
+| 1 `WOTS_PK` | compress the 35 chain ends into a leaf | `epoch`, `leaf` |
+| 2 `TREE` | Merkle node | `height` (1..6), `epoch`, `index` |
+| 3 `WOTS_PRF` | derive a secret chain start (off chain) | `chain`, `epoch`, `leaf` |
+
+- **Every call is a distinct function.** The `(seed, ADRS)` pair differs for every chain step, leaf compression
+  and node, across leaves, epochs, wallets and program deployments. An attacker facing `T` targets gets no
+  `T`-fold speed-up (multi-target precomputation), which is what makes truncation to 128 bits sound. Unit tests
+  check that each field changes the output.
+- **Zero extra bytes.** `seed || ADRS || chain value` is 48 bytes: still one SHA-256 block per chain step. The
+  seed is computed once per verification.
+- **Why the genesis public seed, not the wallet PDA, inside the tree hashes.** The wallet PDA is derived from the
+  first root (that commitment is what makes `Initialize` front-running harmless), so the first root cannot depend
+  on the PDA: the binding would be circular. The genesis public seed is the half of the PDA seed that is known
+  before the tree exists, so it binds every tree generation of a wallet to that wallet. The full `wallet_pda` and
+  `state_pda` are bound explicitly in every signed digest (4.2).
+
+### 4.2 Randomized, wallet-bound intent digest
 
 ```
-pk_i  = F^{15 - d_i}(sig_i)                    (same ADRS positions)
-leaf  = T(WOTS_PK, pk_0 || ... || pk_34)
-root' = fold the 6 auth-path siblings with T(TREE, ...)
-accept iff root' == state.root  and  bit[leaf] == 0;   then bit[leaf] := 1   (before any CPI)
+R      = Trunc16(SHA-256("SOLANA-PQ-WALLET/v2/msg-rand" || SK.seed || leaf || program_id || state || wallet
+                         || expiry || tag || body))                              (deterministic, secret)
+digest = Trunc16(SHA-256("SOLANA-PQ-WALLET-v2" || R || program_id || state_pda || wallet_pda
+                         || epoch_le32 || leaf_le32 || expiry_slot_le64 || tag || body))
+d[0..32] = base-16 digits of digest; csum = sum(15 - d_i); d[32..35] = digits of csum
+sig_i    = F^{d_i}(sk_i), i = 0..34
 ```
 
-The checksum makes any forgery that advances chains (raising digits) lower a checksum digit, which would require
-inverting the hash. A unit test tries every such single-digit forgery and checks that all of them fail.
+**Why `R`?** WOTS+ signs a 128-bit digest. Without a randomizer, whoever composes an action (for example a dApp
+proposing an `Execute` through the extension) could search offline for two bodies with the same digest, about
+2^64 work, have the benign one signed, and replay the signature on the malicious one. `R` is unpredictable without
+the secret seed and fixed only at signing time, so a forgery needs a second preimage of a fixed digest instead:
+2^128 classically, 2^64 with Grover, as for SLH-DSA-128. `R` travels in the instruction (16 bytes), as it does in
+an SLH-DSA signature.
 
-**What the digest binds.** Each field closes a specific attack:
-- **Program id and state PDA:** one deployment, one wallet.
-- **Epoch:** one tree generation, so signatures die on rotation.
-- **Leaf:** the one-time nonce.
-- **Expiry slot:** a signed but unlanded intent cannot be replayed into the chain later.
-- **Action body:** every byte of the action:
+| Digest field | Attack it closes |
+|---|---|
+| `program_id` | cross-deployment replay |
+| `state_pda`, `wallet_pda` | cross-wallet replay |
+| `epoch` | replay after rotation |
+| `leaf` | one-time nonce (bitmask) |
+| `expiry_slot` | late submission of a signed but unlanded intent |
+| `body` | any change to amounts, accounts, privileges or CPI data |
+
+The Solana blockhash is **not** signed. A PQ intent can be produced on an air-gapped machine and submitted later by
+any relayer, bounded by its expiry slot, which matters if durable nonces are removed (SIMD-0723, as reported by
+[Unchained](https://unchainedcrypto.com/anzas-plan-to-kill-solanas-durable-nonces-puts-custodians-on-a-six-month-clock/)).
 
 | Action | Signed body |
 |---|---|
@@ -195,259 +217,363 @@ inverting the hash. A unit test tries every such single-digit forgery and checks
 | `TransferToken` | `token_program || source || mint || destination || amount || decimals` |
 | `Execute` | `target_program || n || (pubkey_i || flags_i)* || data_len || data` (every account, privilege bit and data byte) |
 | `RotateRoot` | `new_root || new_pub_seed` |
+| `SetGuardian` | `new_guardian` (32 zero bytes = disable) |
 
-**Key derivation** (deterministic, one backup for every future tree):
+### 4.3 Verification and key derivation
 
 ```
-SK.seed(e) = SHA-256("SOLANA-PQ-WALLET/sk-seed"  || master || e_le32)
-PK.seed(e) = Trunc16(SHA-256("SOLANA-PQ-WALLET/pub-seed" || master || e_le32))
-sk[leaf][i] = Trunc16(SHA-256(PK.seed || ADRS(WOTS_PRF, i, 0, leaf) || SK.seed))   (FIPS 205 PRF shape)
+on chain:  pk_i = F^{15 - d_i}(sig_i);  leaf = T(WOTS_PK, pk_0..pk_34);  root' = fold 6 siblings with T(TREE, ...)
+           accept iff root' == state.root and bit[leaf] == 0 (and the guardian signed, in hybrid mode)
+           then bit[leaf] := 1, before any CPI
+
+SK.seed(e)  = SHA-256("SOLANA-PQ-WALLET/v2/sk-seed" || master || e_le32)
+PK.seed(e)  = Trunc16(SHA-256("SOLANA-PQ-WALLET/v2/pub-seed" || master || e_le32))
+sk[leaf][i] = Trunc16(SHA-256(seed(e) || ADRS(WOTS_PRF, chain = i, epoch = e, leaf) || SK.seed(e)))
 ```
 
-Rust and TypeScript are verified bit for bit by cross-language test vectors
-([`packages/sdk/test/vectors.json`](packages/sdk/test/vectors.json), generated by
+The checksum makes any forgery that advances chains lower a checksum digit, which would require inverting the
+hash; a unit test tries every single-digit forgery. Rust and TypeScript agree bit for bit on tweak seeds, ADRS,
+randomizers, roots, digests, signatures and authentication paths, enforced by cross-language vectors
+([`packages/sdk/test/vectors.json`](packages/sdk/test/vectors.json), from
 `cargo run -p pq-xmss --features signer --example vectors`).
 
-**Why n = 16 and not 20 or 24 bytes?** With `w` = 16:
-- `n` = 20 needs 43 chains, an 860-byte signature;
-- `n` = 24 needs 51 chains, a 1,224-byte signature.
+**Why n = 16?** With `w` = 16, `n` = 20 needs an 860-byte signature and `n` = 24 a 1,224-byte one. With the
+authentication path, an SPL transfer's accounts and the fee-payer signature, both exceed 1,232 bytes. `n` = 16 is
+the SLH-DSA-128 security parameter; v2's domain separation and randomized digest are what make that truncation
+sound. SIMD-0296 (4,096-byte transactions, per
+[solana.com/upgrades](https://solana.com/pt/upgrades/larger-transaction-sizes)) would allow `n` = 24 or 32
+(category 3 / 5) as a later parameter set.
 
-Add the Merkle path, an SPL transfer's six program accounts and the fee-payer signature, and both exceed the
-1,232-byte packet. `n` = 16 is exactly the SLH-DSA-128 security parameter.
+**Why h = 6?** 64 leaves fill exactly one u64 bitmask word and cost 6 hashes per proof. `rotate_root` chains
+unlimited trees behind the same address.
 
-**Why h = 6?** It gives 64 leaves, exactly one u64 bitmask word, and only 6 hashes per proof. Capacity is not
-limited, because `rotate_root` chains unlimited trees behind the same address.
+## 5. Threat model and security model
 
-## 5. On-chain program
+**Assets.** Wallet balances (SOL, SPL, Token-2022), and every authority held by the wallet PDA: program upgrade
+authorities, mint authorities, DAO executors.
 
-Written with [Pinocchio](https://github.com/anza-xyz/pinocchio) 0.12: no allocator, zero-copy state, ~31 KB
+**Assumptions.** SHA-256 truncated to 128 bits behaves as a random function for preimage and second-preimage
+search (the SLH-DSA-128 assumption). Solana's runtime correctly enforces PDA signing, account ownership and the
+transaction signatures it verifies.
+
+| Adversary / threat | Mitigation | Residual risk |
+|---|---|---|
+| Quantum attacker breaking Ed25519 (Shor) | No Ed25519 key controls funds or authorities in PQ-only mode; fee payers have zero authority | In hybrid mode the guardian alone is not enough (the PQ signature is still required) |
+| Generic preimage search on 128-bit hashes (Grover) | n = 16 = SLH-DSA category 1: about 2^64 quantum queries, sequential | Category 1 by design; category 3/5 needs larger transactions (roadmap) |
+| Multi-target / precomputation attacks on truncated hashes | Per-tree seed (program, wallet, epoch) + 16-byte ADRS per call | None known beyond generic bounds |
+| Digest collision by the party composing an action | 16-byte secret randomizer `R` in every digest | Second preimage only: 2^128 classical / 2^64 quantum |
+| Replay (same tx, same intent, other wallet, other program, old tree) | Bitmask, leaf + epoch + state + wallet + program id in the digest | None (tested on chain) |
+| Malicious relayer (swap destination, accounts, privileges, data, spill) | Every byte of the action is signed | Censorship or delay only |
+| Relayer drain via sponsored transactions | Strict policy: relayer key refused in every spendable position, budgets capped, simulation with signature verification | Rent of sponsored `Initialize` / ATA / buffers (rate-limited, Devnet) |
+| One-time key reuse (two messages, one leaf) | Leaves burned locally before any broadcast or simulation; bitmask on chain; expiry slot | Restoring a seed on a new device loses local history: rotate first |
+| Front-running `Initialize` | Wallet id = first root: same root, same state | Guardian cannot be set at `Initialize` for this reason |
+| Guardian key loss in hybrid mode | Guardian may be a multisig PDA invoking via CPI; change requires PQ + both guardians | A lost guardian freezes the wallet (by design of dual control) |
+| Compromised classical guardian | PQ signature still required | None for theft; the guardian can refuse to co-sign |
+| Upgrade-authority hijack | Authority is the wallet PDA; only `Execute` (PQ, plus guardian) can upgrade or move it; the old Ed25519 deployer is rejected on chain (`IncorrectAuthority`) | Same as the wallet |
+
+**Not covered:** side channels in client devices, seed backup hygiene, the Devnet relayer's availability, and the
+unaudited status of the code.
+
+## 6. On-chain program
+
+Written with [Pinocchio](https://github.com/anza-xyz/pinocchio) 0.12: no allocator, zero-copy state, 34,584-byte
 SBPFv3 ELF.
 
 | Tag | Instruction | Accounts | Notes |
 |---|---|---|---|
-| 0 | `Initialize { root, pub_seed }` | payer (s,w), state (w), system | No PQ signature needed: the vault id *is* the first root, so front-running yields an identical state. A pre-funded state PDA (griefing) is topped up, allocated and assigned instead of failing. |
-| 1 | `TransferSol { auth, lamports }` | state (w), wallet (w), destination (w), system | System transfer signed by the wallet PDA |
-| 2 | `TransferToken { auth, amount, decimals }` | state (w), wallet, source (w), mint, destination (w), token program | `TransferChecked` CPI; SPL Token and Token-2022 |
-| 3 | `Execute { auth, n, flags[n], data }` | state (w), wallet, target program, `n` accounts | Arbitrary CPI with the wallet PDA as signer (max 16 inner accounts; self-CPI forbidden) |
-| 4 | `RotateRoot { auth, new_root, new_pub_seed }` | state (w) | Installs the next tree: epoch + 1, bitmask reset, same address |
+| 0 | `Initialize { root, pub_seed }` | payer (s,w), state (w), system | No PQ signature: the wallet id *is* the first root. Pre-funded (griefed) state PDAs are handled. |
+| 1 | `TransferSol { auth, lamports }` | state (w), wallet (w), destination (w), system, [guardian (s)] | System transfer signed by the wallet PDA |
+| 2 | `TransferToken { auth, amount, decimals }` | state (w), wallet, source (w), mint, destination (w), token program, [guardian (s)] | `TransferChecked`; SPL Token and Token-2022 |
+| 3 | `Execute { auth, n, flags[n], data }` | state (w), wallet, target, `n` accounts, [guardian (s)] | Arbitrary CPI with the wallet PDA as signer (max 16 inner accounts; self-CPI forbidden) |
+| 4 | `RotateRoot { auth, new_root, new_pub_seed }` | state (w), [guardian (s)] | Next tree: epoch + 1, bitmask reset, same address |
+| 5 | `SetGuardian { auth, new_guardian }` | state (w), current guardian (s), new guardian (s) | Enable, change or disable hybrid mode |
 
-`auth` is the shared 668-byte header `leaf u32 || expiry_slot u64 || signature[560] || auth_path[96]`.
+`auth` is the 684-byte header `leaf u32 || expiry_slot u64 || R[16] || signature[560] || auth_path[96]`.
 
-**Checks, in order.**
-1. State owner, size and discriminator.
-2. Leaf range.
-3. Leaf 63 is reserved for `RotateRoot`, so a tree can never be exhausted without a successor.
-4. Expiry (Clock sysvar).
-5. Spent bit, which rejects replays.
-6. WOTS+ and Merkle verification.
-7. Set the spent bit, then the wallet PDA check (one SHA-256 with the stored canonical bump), then the CPI.
+**Checks, in order.** State owner, size, discriminator and version; leaf range; reserved leaf 63; expiry (Clock);
+spent bit; guardian co-signature (hybrid mode); WOTS+ and Merkle verification under the v2 tweak seed; set the
+spent bit; wallet PDA check; CPI.
 
 **Errors** (`custom program error: 0x..`):
 
 | Code | Name | Code | Name |
 |---|---|---|---|
-| 0 | InvalidInstruction | 7 | InvalidWalletAccount |
-| 1 | InvalidLeafIndex | 8 | InvalidProgram |
-| 2 | LeafAlreadySpent | 9 | TooManyAccounts |
-| 3 | InvalidSignature | 10 | SelfCpiForbidden |
-| 4 | SignatureExpired | 11 | AlreadyInitialized |
-| 5 | ReservedLeaf | 12 | InvalidPda |
-| 6 | InvalidStateAccount | 13 | InvalidAccountFlags |
+| 0 | InvalidInstruction | 8 | InvalidProgram |
+| 1 | InvalidLeafIndex | 9 | TooManyAccounts |
+| 2 | LeafAlreadySpent | 10 | SelfCpiForbidden |
+| 3 | InvalidSignature | 11 | AlreadyInitialized |
+| 4 | SignatureExpired | 12 | InvalidPda |
+| 5 | ReservedLeaf | 13 | InvalidAccountFlags |
+| 6 | InvalidStateAccount | 14 | GuardianSignatureMissing |
+| 7 | InvalidWalletAccount | 15 | InvalidGuardian |
 
-**State layout** (88 bytes):
+**State layout** (128 bytes, version 2): `[0]` discriminator `0x50`, `[1]` version, `[2..4]` bumps, `[4..8]` epoch,
+`[8..16]` spent bitmask, `[16..24]` action count, `[24..56]` vault_id, `[56..72]` root, `[72..88]` pub_seed,
+`[88..120]` guardian (zero = PQ only), `[120..128]` reserved.
 
-| Bytes | Field | Bytes | Field |
-|---|---|---|---|
-| `[0]` | discriminator `0x50` | `[8..16]` | spent bitmask |
-| `[1]` | version | `[16..24]` | action count |
-| `[2..4]` | bumps | `[24..56]` | vault_id |
-| `[4..8]` | epoch | `[56..72]` | root |
-| | | `[72..88]` | pub_seed |
+## 7. Hybrid mode: Ed25519 guardian + XMSS
 
-## 6. Benchmarks: bytes and compute units
+Hash-based signatures are new to most custody stacks. Hybrid mode lets an institution keep a classical control in
+place while they earn trust: an attacker then needs **both** a post-quantum and a classical break.
+
+- `SetGuardian` stores a 32-byte guardian key. From then on every PQ-authorized instruction (including
+  `RotateRoot` and `SetGuardian` itself) must list the guardian as a signer, in any position. The guardian adds
+  **no instruction data**.
+- Enabling or changing needs the PQ signature, the current guardian and the **new** guardian (proof of
+  possession, so a typo cannot freeze the wallet). The guardian cannot be the wallet PDA, the state PDA or the
+  program (`InvalidGuardian`).
+- It cannot be set during `Initialize`: an unauthenticated initializer could otherwise front-run with its own
+  guardian and freeze the wallet.
+- **Cost.** If the guardian is also the fee payer, its signature is already in the transaction and the only cost
+  is one account index: **+1 byte** (995 to 996 B for a SOL transfer). A separate guardian costs one key and one
+  signature: **+97 bytes**. CU is unchanged within sampling noise.
+- **Who can be a guardian.** Any account that can sign: an HSM-backed Ed25519 key, or a multisig PDA that invokes
+  the wallet program through CPI with `invoke_signed`.
+
+```ts
+const client = new PqWalletClient(connection, wallet, institutionKey);   // fee payer
+await client.setGuardian(institutionKey);                                // guardian = fee payer: +1 byte
+await client.transferSol(destination, 1_000_000n);                       // XMSS + Ed25519
+```
+
+## 8. Post-quantum program governance
+
+The wallet PDA can hold a program's `BPFLoaderUpgradeable` upgrade authority. From then on, upgrades and authority
+hand-offs are loader-v3 instructions wrapped in `Execute`, so the PQ signature covers the program, the buffer, the
+spill account and the new authority byte for byte.
+
+```ts
+import { PqUpgradeAuthority } from '@0xcf02/solana-pq/governance';
+
+const gov = new PqUpgradeAuthority(client);               // client of the governance wallet
+await gov.status(program);                                // { authority, governedByThisWallet, ... }
+await gov.upgrade(program, bufferOwnedByWallet, spill);   // PQ-signed loader-v3 Upgrade (1,135 B)
+await gov.setAuthority(program, successorWalletPda);      // PQ -> PQ hand-off, or null to freeze
+```
+
+- [`packages/sdk/scripts/governance-devnet.ts`](packages/sdk/scripts/governance-devnet.ts) (`npm run
+  governance:devnet`) reproduces the full lifecycle on Devnet: deploy with an Ed25519 key, hand the authority to a
+  PQ wallet, enable hybrid mode, stage v2 in a PQ-owned buffer, two attacks rejected on chain, PQ upgrade, the
+  program logs v2, PQ hand-off to a successor PQ wallet.
+- The playground (`/playground`, card 6) shows the live governed program's authority read from its ProgramData
+  account, and lets anyone create a loader-v3 buffer owned by their own PQ wallet, then hand its authority over
+  or close it, all PQ-signed and relay-sponsored.
+- The LiteSVM suite covers the same flow, including tampered spill accounts and the powerless former authority.
+
+## 9. Devnet gas relayer (`/api/relay`)
+
+Solana still needs one Ed25519 fee-payer signature per transaction. The hub's
+[`/api/relay`](apps/web/src/app/api/relay/route.ts) route plays that role on Devnet, standing in for
+protocol-level fee sponsorship:
+
+```
+GET  /api/relay                          -> { relayer, programId, dripLamports, policy }
+POST /api/relay { transaction: base64 }  -> { signature, transaction }   (relayer signs as fee payer)
+POST /api/relay { op: "drip", state, wallet } -> 0.02 Devnet SOL to an initialized PQ wallet
+```
+
+The client is `RelayFeePayer` in the SDK; `new PqWalletClient(connection, wallet, await RelayFeePayer.connect(url))`
+sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/relay-policy.ts), 6 unit tests):
+
+- the fee payer must be the relayer; legacy transactions; at most 3 signatures and 6 instructions;
+- PQ wallet instructions only, where the relayer may appear **only** as the rent payer of `Initialize`. A fee
+  payer's signature extends to every instruction that lists it, so a PQ-signed `Execute` naming the relayer
+  could otherwise spend it (tested, and refused on Devnet);
+- Compute Budget caps; `CreateAccount` only for loader-v3 buffers of 64 bytes or fewer at the rent minimum;
+  `InitializeBuffer` only; ATA creation with the relayer as payer only;
+- simulation of the exact signed bytes with signature verification before broadcast; per-IP rate limits; drips
+  only to verified, initialized PQ wallets below 0.05 SOL, and only while the relayer holds its floor balance.
+
+## 10. Benchmarks: bytes and compute units
 
 Measured by [`tests/integration/tests/benchmarks.rs`](tests/integration/tests/benchmarks.rs) on LiteSVM 0.18.4
-(Agave 4.3 SVM) with the SBPFv3 build. Results are written to [`docs/benchmarks.json`](docs/benchmarks.json).
-WOTS+ verification cost depends on the digest (each chain advances `15 - d_i` steps), so every action is sampled
-over many leaves.
+(Agave 4.3 SVM), SBPFv3 build, protocol v2 ([`docs/benchmarks.json`](docs/benchmarks.json)). WOTS+ verification
+cost depends on the digest, so each action is sampled over many leaves.
 
-| Action | Samples | CU min | CU mean | CU max | Ix data (B) | Tx size (B) / 1,232 |
+| Action | Samples | CU min | CU mean | CU max | Ix data (B) | Tx (B) / 1,232 |
 |---|---:|---:|---:|---:|---:|---:|
-| Initialize (no PQ signature) | 10 | 4,523 | 6,773 | 9,023 | 33 | 269 |
-| PQ SOL transfer | 62 | 32,644 | 40,181 | 48,149 | 677 | **979** |
-| PQ SPL transfer (`TransferChecked`) | 30 | 32,781 | 40,077 | 48,281 | 678 | **1,046** |
-| PQ arbitrary CPI (`Execute`, system transfer) | 30 | 35,025 | 42,398 | 52,471 | 686 | **989** |
-| `rotate_root` | 10 | 29,300 | 39,363 | 44,790 | 701 | **904** |
+| Initialize (no PQ signature) | 10 | 4,530 | 7,530 | 13,530 | 33 | 269 |
+| PQ SOL transfer | 62 | 34,230 | 42,728 | 52,192 | 693 | **995** |
+| PQ SPL transfer (`TransferChecked`) | 30 | 30,361 | 41,813 | 48,339 | 694 | **1,062** |
+| PQ arbitrary CPI (`Execute`, system transfer) | 30 | 36,664 | 43,065 | 50,656 | 702 | **1,005** |
+| `rotate_root` | 10 | 32,945 | 39,935 | 44,925 | 717 | **920** |
+| Hybrid SOL transfer, guardian = fee payer | 30 | 36,306 | 42,223 | 50,275 | 693 | **996** |
+| Hybrid SOL transfer, separate guardian | 30 | 36,289 | 41,889 | 48,281 | 693 | **1,092** |
+| `SetGuardian` | 2 | 38,965 | 42,999 | 47,033 | 717 | **1,018** |
+| PQ program upgrade (`Execute` + loader-v3 `Upgrade`) | 10 | 39,586 | 43,567 | 49,557 | 699 | **1,135** |
+| PQ upgrade-authority hand-off (`SetAuthority`) | 1 | 43,041 | 43,041 | 43,041 | 695 | **1,031** |
 
-- Every PQ action stays under 53k CU: about 4% of the 1.4M transaction budget and below the default 200k
-  per-instruction limit, so no compute-budget instruction is needed.
-- The largest transaction is an SPL transfer that bundles the recipient's ATA creation: 1,152 bytes on Devnet.
-- Key generation for a 64-leaf tree takes about 62 ms in Node.js.
+- **v1 to v2 delta:** +16 bytes per PQ transaction (`R`); mean CU +6% for a SOL transfer (40,181 to 42,728), from
+  the 16-byte ADRS and the per-verification tweak seed.
+- Every benchmarked PQ action stays under 53k CU (below the default 200k per instruction, so no compute-budget
+  instruction is needed). On Devnet, transactions with heavier CPI targets (SPL Memo) reach about 80k CU in total.
+- Largest Devnet transactions: hybrid PQ upgrade 1,136 B; SPL transfer that also creates the recipient's ATA
+  1,168 B. Both under 1,232 B.
+- Key generation for a 64-leaf tree: about 60-70 ms in Node.js.
 
-## 7. Devnet evidence
+## 11. Devnet evidence
 
-Produced by `npm run e2e:devnet` against the deployed program. The full table with explorer links is in
-[docs/DEVNET.md](docs/DEVNET.md); raw data is in [docs/devnet-evidence.json](docs/devnet-evidence.json).
+All transactions below are real and linked in [docs/DEVNET.md](docs/DEVNET.md) (raw data:
+[devnet-evidence.json](docs/devnet-evidence.json), [governance-evidence.json](docs/governance-evidence.json)).
+Program upgrade to v2:
+[`5ZDAxJab...`](https://explorer.solana.com/tx/5ZDAxJab1NafheH9xofvqBjjTQgJTr346qUvZzZkcU86aeRahVsPv5xVkP2gG2dE9Eu4PXU8ufLY6NkPZujfqmHJ?cluster=devnet);
+the on-chain ProgramData bytes hash to `54c04daa...3bf1`, the same as `target/deploy/pq_wallet.so`.
 
 | Step | Result | Bytes | CU | Tx |
 |---|---|---:|---:|---|
-| Deploy program (loader-v3, SBPFv3) | success | | | [2AHXBViL...](https://explorer.solana.com/tx/2AHXBViLQKRRjaoSpX6yL41uRWXx9uAhomeNxDCbCQxBGHoMYu8tGQ7Mw1egPmNvC7gExQSEEidn8ssBbB8VAZso?cluster=devnet) |
-| Initialize wallet | success | 269 | 9,023 | [3dS9nwnD...](https://explorer.solana.com/tx/3dS9nwnDSqvvgQ1pSMaC2orq4q1Pu87LakgW54sJYgqBL7qWoxZp3NXFx6PSHkxcz2rAhJUWApUeLkT9BQNVmQL5?cluster=devnet) |
-| PQ SOL transfer #1 | success | 979 | 44,398 | [5UNGyXZu...](https://explorer.solana.com/tx/5UNGyXZuCRkSUVUqVXaipFkWVhKtYUZD5RSRyZVttzGphbDee5mK3RNR9RN6qsPJnvRj6RL4Eu4tZ9JDJQQaJJ2F?cluster=devnet) |
-| PQ SOL transfer #2 | success | 979 | 40,534 | [2G4ANxda...](https://explorer.solana.com/tx/2G4ANxdaBuL2Lx6nXBwKR4x9thfReedjzx9Zys7sFRsm8mzLZo4ipakcrWVN1cz7Djm8KF3m4nnvcY3t3XmZ4FCP?cluster=devnet) |
-| PQ SOL transfer #3 | success | 979 | 36,654 | [KnswYT4c...](https://explorer.solana.com/tx/KnswYT4cA7RM6hyGrgb1XM9scVoj8GNsMMrN9j1E8t8ATv46iRasNqn2jQqvZRps75JWFCiuv4t5nMey8MpQU2z?cluster=devnet) |
-| **Replay** of transfer #1 | rejected: `LeafAlreadySpent (0x2)` | 979 | | [3ZRZvR2r...](https://explorer.solana.com/tx/3ZRZvR2rPNUtELKMprZBhesPLxA8oD5e2z7HemkM5bCrNukp9TJrjKo9CDNjLwjF2ALhxSx2NBVfYqSGae1zJGJN?cluster=devnet) |
-| **Tampered** leaf + amount | rejected: `InvalidSignature (0x3)` | 979 | | [5uPJHAjK...](https://explorer.solana.com/tx/5uPJHAjKdZej6Wn9eMcmPvsZ8XotSnT49BckZNzyo6LEjGHjJkFejSwpCxcMPdoTAdUKH3wj58UbP8PAuj2AHQou?cluster=devnet) |
-| PQ SPL transfer (+ recipient ATA) | success | 1,152 | 49,859 | [3oauHAPy...](https://explorer.solana.com/tx/3oauHAPyeG6CjS9xg7xqM1LhzyWzteuPB8Zyvsy9xypfLmutE12VfF72LqehcVv5KEnRaDPadPHyHRGeTVg8pHCf?cluster=devnet) |
-| Arbitrary CPI: SPL Memo signed by the wallet PDA | success | 1,018 | 88,256 | [H9apDh3r...](https://explorer.solana.com/tx/H9apDh3rgG83mzsuH2gDKMcCib7mcGPDp52KcHr1gjk6X6FNzaPixE3G7qo3sh88tr2jiSkx7XCytbqZM4MZnaU?cluster=devnet) |
-| `rotate_root` epoch 0 -> 1 | success | 904 | 46,856 | [3E8BgBrE...](https://explorer.solana.com/tx/3E8BgBrE9Ch1vS1zxeb4TWjYqsVUCYEomAaNU8eHD1aVBktEcyU58ZC7nGj5agtRREWZtXC5guBfVhMTcJREqg31?cluster=devnet) |
-| PQ transfer from the new tree (same address) | success | 979 | 46,343 | [5ErAR7Wa...](https://explorer.solana.com/tx/5ErAR7WaHLPtPxbqonwFeusbMybGEApuewKRdPi33tZshHBymHX9Y9DRvmE7F5iearvViEZTDNuBfgekYo3bgHnZ?cluster=devnet) |
+| PQ SOL transfer | success | 995 | 38,355 | [53FEuLCS...](https://explorer.solana.com/tx/53FEuLCSgSRsQ44hQfjeefhCWq894sk6YbP9TX8cBPuY9oKcCyNJmPEo63KtBUVYk7XRp2C447qn3j8Re8UbXMnP?cluster=devnet) |
+| **Replay** of that transfer | rejected `LeafAlreadySpent` | 995 | | [5kmTfPr5...](https://explorer.solana.com/tx/5kmTfPr5x98BWgb9CY6982feWm7kV4eeBX9apqXsuuKXq7scni36b7vDWcBErXFZAzXrWSui9tZco4MHWTpNaDee?cluster=devnet) |
+| **Tampered** leaf + amount | rejected `InvalidSignature` | 995 | | [4TE127GR...](https://explorer.solana.com/tx/4TE127GRVYtnmp4P8dYKG3kZHq18Y2cPi5fpEbxrG3kVyVg4wndcV8GfUKeNYdhv1R6p76KGPMRGEeYBNhCTKGcf?cluster=devnet) |
+| PQ SPL transfer (+ recipient ATA) | success | 1,168 | 57,487 | [uck9qXL9...](https://explorer.solana.com/tx/uck9qXL9cMZYj5fVvWweuoiZcrrPPcJU4nZ8Yyd2KiuFwHHsFUjRbKnbTZ7napysSwyfBGSqpGnq6GxUoA8Fs4H?cluster=devnet) |
+| `rotate_root` epoch 0 -> 1 | success | 920 | 39,077 | [5QUjpEK8...](https://explorer.solana.com/tx/5QUjpEK8RaQXAva1Voyfvbw4enQXAnTCeEdynYbRyLumLsSYfGqKCk7nTUmb6ihUX5HbhtCxHzoUk2BiVmLeb2Ba?cluster=devnet) |
+| `SetGuardian`: hybrid mode on | success | 1,017 | 37,113 | [4TV7Lvi6...](https://explorer.solana.com/tx/4TV7Lvi61VV5rqBqbHQHpaUyvUrc1yt99ChZfenEvEQGCXjLFSKW4EeqBa8oDMLLWRNfjMPMb6EkdzTEMmEgePCV?cluster=devnet) |
+| Hybrid transfer (XMSS + guardian) | success | 1,092 | 36,416 | [4t8rXcxR...](https://explorer.solana.com/tx/4t8rXcxRjU7MENHuSiJaNFZynmV3ybHgP4jjeP6gdUeuiVNipgY7VsdWVmKcDB2m5acNnPQo3VJVExyaucrzEtyn?cluster=devnet) |
+| **PQ signature without the guardian** | rejected `GuardianSignatureMissing` | 995 | | [3BS3coa6...](https://explorer.solana.com/tx/3BS3coa6W2o8eLo8A5w5z5dnTqy4kScnLRkmDj96ktxmbeNXQBfV8GEwDzFB2qkD29WxHABGGqL8VzKDLpyr3w98?cluster=devnet) |
+| Relay-sponsored `Initialize` (no user Ed25519 key) | success | 269 | 7,530 | [2Lc3DMD7...](https://explorer.solana.com/tx/2Lc3DMD7hFxQ5nHT9rkVV6MCYDbKAVYDwDu4LTmty3ZxmWeUNPtfR3TR98YN6AowqTjtFqdcEbosczcCeX3N7j3q?cluster=devnet) |
+| Relay-sponsored PQ transfer | success | 995 | 46,340 | [2dtz3xeM...](https://explorer.solana.com/tx/2dtz3xeMhzLpsepiR2KjzrRtyYPmP99QVAd5UWE2mtwyc9kGPXXLZNbXjdCkJp6VixwG7xXBMcDdKUkwBe7gyDAZ?cluster=devnet) |
+| Upgrade authority -> PQ wallet PDA (last Ed25519 act) | success | 240 | 2,370 | [2YNipY6U...](https://explorer.solana.com/tx/2YNipY6UK5EJ68aHCToW3h2ABvXSU2aGgJqYyzB1TYsJ9UHE5krNScXbQX7d3BnG1wKcuFA5FbcZSbWkW72mq4b9?cluster=devnet) |
+| **Former Ed25519 authority tries to upgrade** | rejected `IncorrectAuthority` | 340 | 2,370 | [5vNK2rYo...](https://explorer.solana.com/tx/5vNK2rYo2MezHSocz3mkQ981G7TVvV1SUFQundr2AaHBhBhkTKs8RNaML79AnWthmjZcxXmSXpMDnnsfA247Z1Jn?cluster=devnet) |
+| **PQ upgrade without the guardian** | rejected `GuardianSignatureMissing` | 1,135 | 778 | [3h4a6QKa...](https://explorer.solana.com/tx/3h4a6QKaNR1fgrEgdiv3xG3d2cTqKqUBLqFUHLVHGFndcmeyZRJX9zyH1TrebCUqkB7Pu7tiufq8esgefCDze8VM?cluster=devnet) |
+| **PQ-signed program upgrade v1 -> v2** (hybrid) | success | 1,136 | 43,815 | [5Wmxp7vB...](https://explorer.solana.com/tx/5Wmxp7vBWewERnQA4GgDMytR6pJvU7FsTdriEtuCg1fvD9ky9KJnjpE9xyWUXwaDaZXKJpeqEvD7YTKhbV73BrHF?cluster=devnet) |
+| Program now logs v2 | success | 169 | 107 | [3kLYqrzG...](https://explorer.solana.com/tx/3kLYqrzGJcJBaRxNrq6p2JZG48DDVtzwgR7h6fQMjTPoXjzo4U9EsKfkbnzfMUY3zKKcmHahoPaYmLienRsmSXLY?cluster=devnet) |
+| PQ-signed authority hand-off to a successor PQ wallet | success | 1,032 | 45,249 | [5EqZz6ka...](https://explorer.solana.com/tx/5EqZz6ka6zYVHSibz1oCXePGnzEfk7iyuTmsrpnmhH3uN7qpSPyEvR5UdJhjn77mE35Xabmwq4UhmQZab2Kckpgf?cluster=devnet) |
 
-The deployed bytes match the local build: the first 31,656 bytes of the on-chain program data hash to
-`8ddfc6f9...4d58`, the same as `target/deploy/pq_wallet.so`.
-
-## 8. Fee-payer abstraction (gas burner)
-
-Solana L1 still requires one Ed25519 signature per transaction to pay fees. Every client in this repo (playground,
-extension, mobile, scripts) uses an **ephemeral gas burner**:
-- It is a throwaway Ed25519 key that holds a few cents of SOL for fees.
-- It has **zero authority** over the wallet: it is never a signer of the wallet PDA, which only signs through
-  `invoke_signed` after a valid Merkle-Winternitz signature.
-- A quantum attacker who breaks it can steal the gas money and nothing else.
-
-Because the PQ signature authorizes the action rather than the fee payer, any relayer can submit it.
-`PqWalletClient` accepts any `Signer` as fee payer, so a sponsored relayer endpoint is a drop-in replacement.
-
-## 9. Browser extension: install guide
+## 12. Browser extension: install guide
 
 1. Download [`solana-pq-wallet-extension.zip`](apps/web/public/downloads/solana-pq-wallet-extension.zip) from the
    hub, the GitHub release, or this repository. Its checksum is in
    [`SHA256SUMS.txt`](apps/web/public/downloads/SHA256SUMS.txt).
-2. Unzip it.
-3. Open `chrome://extensions` (or `brave://extensions`, `edge://extensions`) and enable **Developer mode**.
-4. Click **Load unpacked** and select the unzipped folder.
-5. Pin **Solana PQ Wallet**, create a wallet with a password, and back up the 64-hex master seed it shows once.
-6. Fund the gas burner (**Airdrop** or [faucet.solana.com](https://faucet.solana.com)), click **Initialize**,
-   and send SOL to your PQ address.
+2. Unzip it, open `chrome://extensions` (or `brave://extensions`, `edge://extensions`), enable **Developer mode**,
+   click **Load unpacked** and select the folder.
+3. Pin **Solana PQ Wallet**, create a wallet with a password, and back up the 64-hex master seed shown once.
+4. Fund the gas burner (**Airdrop** or [faucet.solana.com](https://faucet.solana.com)), click **Initialize**, and
+   send SOL to your PQ address.
 
-**Security model.**
-- The master seed is encrypted at rest with PBKDF2-SHA256 (600,000 iterations) and AES-256-GCM.
-- While unlocked, the decrypted seed lives only in `chrome.storage.session`, which is memory-backed and cleared
-  when the browser closes.
+The master seed is encrypted at rest (PBKDF2-SHA256, 600,000 iterations, AES-256-GCM); while unlocked it lives only
+in the memory-backed `chrome.storage.session`. The extension registers through the **Solana Wallet Standard**
+(`standard:connect`, `standard:events`, `solana:signAndSendTransaction` on `solana:devnet`); the instruction that
+needs the wallet's signature is wrapped into a PQ-signed `Execute`. v0.2 of the extension speaks protocol v2;
+wallets created with v0.1 must be re-created.
 
-**dApp integration.** The extension registers itself through the **Solana Wallet Standard**
-(`standard:connect`, `standard:disconnect`, `standard:events`, `solana:signAndSendTransaction` on
-`solana:devnet`). Any Wallet Standard dApp discovers it automatically. When a dApp requests a transaction:
-1. A popup asks for approval.
-2. The instruction that needs the wallet's signature is wrapped into a PQ-signed `Execute`.
-3. Setup instructions that need no wallet signature are kept, and the burner pays the fee.
-
-Build from source with `npm run build:extension`. It writes `apps/extension/dist/` and the zip.
-
-## 10. Mobile app: run guide
+## 13. Mobile app: run guide
 
 ```bash
 npm install && npm run build:sdk          # from the repository root
 cd apps/mobile && npm install
 npx expo start                            # scan the QR code with Expo Go (iOS / Android)
-npx expo export --platform android --platform ios   # offline bundle check (Hermes bytecode)
 npx eas-cli build -p android --profile preview      # installable APK (needs a free Expo account)
 ```
 
-- The app uses the same `@0xcf02/solana-pq` SDK as the web hub and the extension.
-- The master seed and gas burner are stored with `expo-secure-store` (Keychain / Keystore,
-  `WHEN_UNLOCKED_THIS_DEVICE_ONLY`).
-- Screens: create or import, persistent address, balance, live 64-leaf bitmask, PQ SOL transfer, `rotate_root`,
-  and the last transaction's bytes and CU.
+The app uses the same SDK; the master seed and gas burner are stored with `expo-secure-store` (Keychain / Keystore,
+`WHEN_UNLOCKED_THIS_DEVICE_ONLY`).
 
-## 11. Local setup, tests and Devnet deployment
+## 14. Local setup, tests and Devnet deployment
 
-**Prerequisites:**
-- Rust and the Solana CLI (Agave). On Windows, use WSL2 for the Rust side.
-- Rust 1.97.1 for LiteSVM 0.18.
-- platform-tools v1.58 for SBPFv3 (downloaded automatically by `cargo build-sbf`).
-- Node.js 20 or newer.
+**Prerequisites:** Rust and the Solana CLI (on Windows, WSL2 for the Rust side), Rust 1.97.1 for LiteSVM 0.18,
+platform-tools v1.58 for SBPFv3 (downloaded by `cargo build-sbf`), Node.js 20 or newer.
 
 ```bash
-# Program: build (SBPFv3) + 8 crypto unit tests + 15 LiteSVM integration tests + benchmarks
+# Rust: SBPFv3 build of both programs + 12 crypto unit tests + 21 LiteSVM integration tests + benchmarks
 bash scripts/test-program.sh
 
-# TypeScript: SDK (7 tests incl. Rust<->TS vectors), extension zip, web hub
+# TypeScript: SDK (10 tests incl. Rust<->TS vectors) + relay policy (6 tests), builds, typecheck
 npm install
 npm test
 npm run build            # sdk -> extension (.zip) -> web
 npm run typecheck
 ```
 
-**Devnet deployment:**
+**Devnet:**
 
 ```bash
-PAYER_KEYPAIR=~/.config/solana/id.json PROGRAM_KEYPAIR=path/to/program-keypair.json npm run deploy:devnet
-PAYER_KEYPAIR=~/.config/solana/id.json npm run e2e:devnet   # regenerates docs/DEVNET.md
+PAYER_KEYPAIR=~/.config/solana/id.json PROGRAM_ID=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp npm run deploy:devnet
+PAYER_KEYPAIR=~/.config/solana/id.json npm run governance:devnet       # writes docs/governance-evidence.json
+PAYER_KEYPAIR=~/.config/solana/id.json RELAY_URL=http://localhost:3000/api/relay npm run e2e:devnet
+                                                                       # writes docs/devnet-evidence.json + DEVNET.md
 ```
 
-Devnet (Agave 4.5, December 2026) only accepts **SBPFv3** deployments. The Solana CLI 3.x cannot parse SBPFv3
-ELF headers. [`packages/sdk/scripts/deploy-program.ts`](packages/sdk/scripts/deploy-program.ts) therefore
-deploys through the upgradeable loader directly with web3.js:
-- It writes the buffer in chunks with resumable retries.
-- It runs `DeployWithMaxDataLen` for a first deploy and `Upgrade` after that.
-- It records `docs/deployment.json`.
+Devnet (Agave 4.5) only accepts **SBPFv3** deployments, and the Solana CLI 3.x cannot parse SBPFv3 ELF headers, so
+[`deploy-program.ts`](packages/sdk/scripts/deploy-program.ts) deploys through loader-v3 directly with web3.js. It
+resumes interrupted uploads, skips chunks already on chain, and records `docs/deployment.json`.
 
-## 12. Deploy the web hub on Vercel
+## 15. Deploy the web hub on Vercel
 
 1. Import `0xcf02/solana-pq-wallet` in Vercel and set **Root Directory** to `apps/web`.
-   [`apps/web/vercel.json`](apps/web/vercel.json) already sets:
-   - install: `cd ../.. && npm install`
-   - build: `cd ../.. && npm run build:sdk && npm run build:extension && npm run build -w apps/web`
+   [`apps/web/vercel.json`](apps/web/vercel.json) installs and builds from the monorepo root and rebuilds the
+   extension zip on every deploy.
+2. Environment variables:
 
-   The extension zip is therefore rebuilt and served from `/downloads/` on every deploy.
-2. Optional: set the environment variable `NEXT_PUBLIC_RPC_URL` to a dedicated Devnet RPC. The default is
-   `https://api.devnet.solana.com`, which is rate-limited.
-3. Deploy. From the CLI instead:
+   | Variable | Required | Purpose |
+   |---|---|---|
+   | `RELAYER_SECRET_KEY` | for `/api/relay` | Devnet-only keypair (JSON byte array or base58), funded with Devnet SOL. **Never a mainnet key.** |
+   | `RELAY_RPC_URL` | no | Devnet RPC for the relayer (default `https://api.devnet.solana.com`) |
+   | `RELAY_DRIP_LAMPORTS` | no | Drip size (default 20,000,000 = 0.02 SOL; `0` disables) |
+   | `RELAY_FLOOR_LAMPORTS` | no | Drips stop below this relayer balance (default 0.5 SOL) |
+   | `NEXT_PUBLIC_RPC_URL` | no | Browser RPC (default public Devnet, rate-limited) |
 
-   ```bash
-   npm i -g vercel
-   cd apps/web
-   vercel link
-   vercel --prod
-   ```
+   Without `RELAYER_SECRET_KEY` the relay answers 503 and the playground falls back to the gas burner.
+3. Deploy: `cd apps/web && vercel link && vercel --prod`.
 
-## 13. Security notes and limitations
+## 16. Limitations
 
 - **Experimental and unaudited. Devnet only.**
-- **One-time keys must never sign twice.** The bitmask stops replays of landed signatures. However, a signature
-  that was broadcast and then failed is public while its leaf still looks unused. The SDK therefore burns every
-  leaf locally *before* broadcasting (`LeafTracker`), and signed intents carry an expiry slot.
+- **One-time keys must never sign twice.** The SDK burns every leaf locally before broadcasting or simulating
+  (`LeafTracker`). Restoring a seed on a new device loses that history: rotate first (`rotate_root` uses the
+  reserved leaf).
+- **One PQ-authorized action per transaction** (684-byte header). Address lookup tables would allow larger CPIs.
+- **Category 1 only.** Higher categories need the larger transactions of SIMD-0296.
+- **The Devnet relayer** is a single server with in-memory, per-instance rate limits.
+- **The pq-wallet program's own upgrade authority** on Devnet is still the deployer's Ed25519 key, so the program
+  can iterate during the hackathon. The governance flow in section 8 is exactly how it should be handed to a PQ
+  wallet before any production use.
 
-  Restoring a seed on a new device loses that local history. In that case, rotate first (`rotate_root` uses the
-  reserved leaf), or pick leaves above anything you might have broadcast.
-- **One PQ-authorized action per transaction.** A 656-byte signature plus proof leaves room for one action.
-  Address lookup tables would allow larger CPIs; they are on the roadmap.
-- **The fee payer is still Ed25519,** with no authority over funds (see section 8).
-- **The upgrade authority** of the Devnet program is a regular key. For production it should itself be a PQ
-  wallet, and `Execute` already supports this.
-- **The extension's dApp support** is limited to `signAndSendTransaction` for transactions whose signer is the
-  wallet. Off-chain `signMessage` would burn a leaf per message and is deliberately not exposed.
+## 17. Institutional production roadmap
 
-## 14. Product and roadmap
+**Phase 1: Devnet, now (December 2026).** Persistent XMSS wallet with protocol v2: RFC 8391 / FIPS 205-style
+domain-separated hashing, randomized wallet-bound intents, hybrid Ed25519 + XMSS mode, PQ upgrade-authority
+governance (live on Devnet), the policy-checked gas relayer, SDK, extension, mobile app and public benchmarks.
 
-- **Now (hackathon MVP):** persistent rotatable PQ wallet program, SDK, Wallet Standard extension, Expo app,
-  public benchmarks and Devnet evidence.
-- **Q1 2027:**
-  - independent audit;
-  - sponsored relayer network (gasless UX);
-  - address lookup tables for large CPIs;
-  - M-of-N PQ multisig (several roots);
-  - treasury and upgrade-authority templates for protocols that want PQ custody before the March 31, 2027
-    mainnet target.
-- **After the protocol migration:** replace the Ed25519 gas burner with native PQ transaction signatures as Solana
-  ships them. Wallet addresses and funds do not move.
+**Phase 2: Q1 2027. Assurance.**
+- External cryptographic review (parameter choice, tweakable hash, randomizer, key derivation) and an independent
+  program audit.
+- Formal verification of the u64 bitmask transitions: a leaf bit only ever goes 0 to 1 within an epoch, the bit is
+  set before any CPI, rotation is the only reset, and leaf 63 is reachable only by `RotateRoot`. Proven at the
+  instruction level, for example with a model checker over the state machine.
+- Air-gapped offline signing: PQ intents sign no blockhash, so an offline device produces `(R, signature, path)`
+  for an intent with an expiry slot and any online relayer submits it, without durable nonces.
+- Transfer of the Devnet program's own upgrade authority to a PQ wallet; mainnet-beta canary with deposit limits.
 
-**Who it is for:**
-- long-term holders and treasuries that do not want to depend on a single migration date;
-- protocols that need a quantum-safe upgrade or mint authority today;
-- wallets that want to ship PQ accounts with the same seed-backup UX users already know.
+**Phase 3: Q2 2027. Native migration bridge.**
+- Bridge to Solana's native **PQ Key Registry** (targeted for March 31, 2027): register the wallet's keys there and
+  keep the same addresses, so assets and authorities move to the protocol-native path without a migration
+  transaction.
+- Falcon-512 / ML-DSA-44 verification as soon as the runtime exposes it (SIMD-0416 proposes a Falcon syscall): a
+  second PQ signature family beside XMSS, either as an alternative or in a PQ-PQ hybrid.
+- Larger parameter sets (`n` = 24 / 32) once 4,096-byte transactions (SIMD-0296) are live.
 
-## License
+**Phase 4: H2 2027. Institutional custody.**
+- On-chain **timelocks** for upgrades and authority changes (queue, delay, cancel), with public visibility.
+- **M-of-N post-quantum thresholds:** several independent XMSS roots, or Falcon / ML-DSA keys, per wallet, with
+  per-action policies.
+- **HSM integration:** seeds and signing inside HSMs or secure enclaves, with key ceremonies and leaf accounting
+  persisted outside the client.
+- Policy engines (allow-lists, spend limits, role separation) and audit exports for compliance.
 
-Apache-2.0. See [LICENSE](LICENSE).
+## 18. Licensing (open core)
+
+| Scope | License |
+|---|---|
+| Everything not listed below, including the verifiable core `crates/pq-xmss` and `programs/pq-wallet`, the SDK core, the extension, the mobile app and the hub UI | [Apache-2.0](LICENSE) |
+| Institutional modules: `apps/web/src/app/api/relay/route.ts`, `apps/web/src/lib/relay-policy.ts`, `apps/web/test/relay-policy.test.ts`, `packages/sdk/src/governance.ts`, `packages/sdk/scripts/governance-devnet.ts` | [Business Source License 1.1](LICENSE-BSL) |
+
+- **Why the split.** The cryptography and the on-chain program stay under Apache-2.0 so anyone can verify, audit,
+  build and deploy them. The paymaster and the governance tooling are the commercial layer.
+- **BSL 1.1 parameters.**
+  - Licensor: 0xcf02.
+  - Additional Use Grant: production use on Solana Devnet and Testnet, plus evaluation, research, security review
+    and hackathon judging on any network.
+  - Mainnet production use, and running a fee-sponsorship, relaying or governance service for third parties,
+    need a commercial license.
+  - Change Date: 2030-12-16, when these files become Apache-2.0.
+- Each BSL file carries an `SPDX-License-Identifier: BUSL-1.1` header. The SDK package is
+  `(Apache-2.0 AND BUSL-1.1)`, and its BSL part lives only at the `@0xcf02/solana-pq/governance` subpath.
