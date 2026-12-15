@@ -1,7 +1,7 @@
 # X (Twitter) launch thread
 
-Replace `<HUB_URL>` with the Vercel URL before posting. Every post is under 280 characters as X counts them
-(a URL counts as 23, an emoji as 2); the longest is 269.
+Ready to post. Every post is under 280 characters as X counts them (a URL counts as 23, an emoji as 2); the
+longest is 269.
 
 ---
 
@@ -62,7 +62,7 @@ H2 2027: timelocks, M-of-N PQ thresholds, HSMs
 **9/**
 Try it: generate a tree in your browser, send SOL with a PQ signature, turn on hybrid mode, govern a loader-v3 buffer. No wallet setup.
 
-🌐 <HUB_URL>
+🌐 solana-pq-wallet.vercel.app
 💻 github.com/0xcf02/solana-pq-wallet
 
 Built for #quantum- by @0xcf02. Open core (Apache-2.0 + BSL 1.1).

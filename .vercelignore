@@ -8,7 +8,9 @@ keys/
 .env.*
 **/.env
 **/.env.*
-.claude/
+.claude
+/.claude
+**/.claude
 .vercel/
 apps/mobile/
 apps/extension/dist/
