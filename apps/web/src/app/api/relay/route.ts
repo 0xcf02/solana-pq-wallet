@@ -25,8 +25,22 @@
  * policy, the budgets or what the relayer signs. Devnet traffic is recorded
  * with `settlement: devnet-free` and never charged.
  */
-import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, VersionedTransaction } from '@solana/web3.js';
-import { bs58, createConnection, decodeState, findWalletPda, PROGRAM_ID, STATE_LEN } from '@0xcf02/solana-pq';
+import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, type AddressLookupTableAccount } from '@solana/web3.js';
+import {
+  bs58,
+  createConnection,
+  decodeState,
+  decodeTransaction,
+  detectFormat,
+  findWalletPda,
+  PROGRAM_ID,
+  serializeTransaction,
+  signTransaction,
+  STATE_LEN,
+  TX_LIMITS,
+  verifySignatures,
+  type DecodedTransaction,
+} from '@0xcf02/solana-pq';
 import { effectiveTier } from '@0xcf02/solana-pq/paymaster';
 import { Buffer } from 'buffer';
 import { randomUUID } from 'node:crypto';
@@ -35,8 +49,8 @@ import {
   CAPS,
   checkPolicy,
   checkRelayerOutflow,
+  checkV1Config,
   initializeCount,
-  isVersioned,
   PolicyError,
   POLICY_SUMMARY,
   sponsoredRentLamports,
@@ -50,6 +64,7 @@ import {
   settlementMode,
   TOKEN_ACCOUNT_BYTES,
 } from '@/lib/relay-metering';
+import { clientKey, createRateStore, reserveAll } from '@/lib/rate-store';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -79,37 +94,13 @@ function loadRelayer(): Keypair | null {
 const relayer = loadRelayer();
 
 /**
- * Best-effort fixed-window counters (per server instance, in memory). The
- * Vercel Firewall adds a platform-wide per-IP limit on top.
+ * Rate budgets (SR-09): atomic reservations, shared across instances when a
+ * Redis REST store is configured (see `rate-store.ts`). The Vercel Firewall
+ * adds a platform-wide per-IP limit on top.
  */
-const buckets = new Map<string, { n: number; reset: number }>();
+const rates = createRateStore(process.env);
 type Cap = { max: number; windowMs: number };
-
-function live(key: string, now: number) {
-  const b = buckets.get(key);
-  return b && b.reset >= now ? b : undefined;
-}
-/** True when `key` has already used its budget (does not count). */
-function over(key: string, cap: Cap): boolean {
-  return (live(key, Date.now())?.n ?? 0) >= cap.max;
-}
-/** True when `uses` more would exceed `key`'s budget (does not count). */
-function wouldExceed(key: string, cap: Cap, uses: number): boolean {
-  return (live(key, Date.now())?.n ?? 0) + uses > cap.max;
-}
-/** Count one use of `key`. */
-function hit(key: string, cap: Cap, uses = 1): void {
-  const now = Date.now();
-  if (buckets.size > 50_000) for (const [k, b] of buckets) if (b.reset < now) buckets.delete(k);
-  const b = live(key, now);
-  if (b) b.n += uses;
-  else buckets.set(key, { n: uses, reset: now + cap.windowMs });
-}
-/** Count one use and report whether the budget is now exceeded. */
-function limited(key: string, max: number, windowMs: number): boolean {
-  hit(key, { max, windowMs });
-  return (live(key, Date.now())?.n ?? 0) > max;
-}
+const reserveOne = (key: string, cap: Cap, uses = 1) => rates.reserve(key, cap.max, cap.windowMs, uses);
 
 const rentCache = new Map<number, number>();
 async function rentFor(space: number): Promise<number> {
@@ -124,8 +115,9 @@ async function rentFor(space: number): Promise<number> {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   Response.json(body, { status, headers: { 'cache-control': 'no-store', ...headers } });
 
+/** Per-IP budget key; IPv6 is grouped by /64 (SR-09). On Vercel the platform sets x-forwarded-for. */
 function clientIp(req: Request): string {
-  return req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || req.headers.get('x-real-ip') || 'local';
+  return clientKey(req.headers.get('x-forwarded-for') ?? req.headers.get('x-real-ip') ?? 'local');
 }
 
 export async function GET(req: Request) {
@@ -140,11 +132,14 @@ export async function GET(req: Request) {
       programId: PROGRAM_ID.toBase58(),
       dripLamports: DRIP,
       policy: POLICY_SUMMARY,
+      formats: ['legacy', 'v0', 'v1'],
+      // false: budgets are counted per serverless instance (no Redis store configured).
+      sharedRateLimits: rates.shared,
       tier: tier.id,
       metering: {
         actionFeeUsd: tier.actionFeeUsd,
         gasAdminBps: tier.gasAdminBps,
-        freeActions: ['RotateRoot'],
+        freeActions: ['RotateRoot', 'ConfirmRotation'],
         settlement: SETTLEMENT,
       },
     },
@@ -158,7 +153,7 @@ export async function POST(req: Request) {
   const ip = clientIp(req);
   const auth = apiKeys.resolve(req.headers.get('authorization'));
   if (!auth.ok) {
-    if (limited(`auth:${ip}`, 20, 10 * 60_000)) return json({ error: 'rate limited: too many invalid API keys' }, 429);
+    if (!(await reserveOne(`auth:${ip}`, { max: 20, windowMs: 10 * 60_000 }))) return json({ error: 'rate limited: too many invalid API keys' }, 429);
     return json({ error: auth.error }, auth.status);
   }
   let body: { transaction?: string; op?: string; wallet?: string; state?: string };
@@ -169,21 +164,29 @@ export async function POST(req: Request) {
   }
 
   if (body.op === 'drip') return drip(ip, body.state, body.wallet);
-  if (typeof body.transaction !== 'string' || body.transaction.length > 2_000) {
+  if (typeof body.transaction !== 'string' || body.transaction.length > 5_600) {
     return json({ error: 'expected { transaction: base64 }' }, 400);
   }
-  if (limited(`tx:${ip}`, CAPS.txPerIp.max, CAPS.txPerIp.windowMs)) {
+  if (!(await reserveOne(`tx:${ip}`, CAPS.txPerIp))) {
     return json({ error: 'rate limited: 40 transactions per 10 minutes' }, 429);
   }
 
   const wire = Uint8Array.from(Buffer.from(body.transaction, 'base64'));
-  if (wire.length === 0 || wire.length > 1232) return json({ error: 'transaction must be 1 to 1,232 bytes' }, 400);
-  if (isVersioned(wire)) return json({ error: 'only legacy transactions are sponsored' }, 400);
-
-  let tx: Transaction;
+  // Legacy, v0 (lookup tables resolved on chain) or v1 (SIMD-0385, 4,096 B).
+  let tx: DecodedTransaction;
   try {
-    tx = Transaction.from(wire);
-  } catch {
+    const format = detectFormat(wire);
+    if (wire.length > TX_LIMITS[format]) return json({ error: `${format} transaction above ${TX_LIMITS[format]} bytes` }, 400);
+    tx = decodeTransaction(wire);
+    if (tx.lookupTableAddresses.length > 2) return json({ error: 'at most 2 address lookup tables' }, 400);
+    if (tx.lookupTableAddresses.length) {
+      const tables = await Promise.all(tx.lookupTableAddresses.map((a) => connection.getAddressLookupTable(a, { commitment: 'confirmed' })));
+      if (tables.some((t) => !t.value)) return json({ error: 'unknown address lookup table' }, 400);
+      tx = decodeTransaction(wire, tables.map((t) => t.value as AddressLookupTableAccount));
+    }
+    if (tx.format === 'v1') checkV1Config(tx.v1Config);
+  } catch (e) {
+    if (e instanceof PolicyError) return json({ error: `policy: ${e.message}` }, 403);
     return json({ error: 'malformed transaction' }, 400);
   }
 
@@ -221,55 +224,75 @@ export async function POST(req: Request) {
   // transactions with bogus signatures cannot exhaust another wallet's budget.
   const wallets = walletStates(tx, PROGRAM_ID);
   const inits = initializeCount(tx, PROGRAM_ID);
-  if (wallets.some((w) => over(`wallet:${w}`, CAPS.txPerWallet))) {
+  // Every budget is reserved atomically before simulation and given back if
+  // the transaction fails it (SR-09): concurrent requests cannot overshoot,
+  // and transactions with bogus signatures cannot exhaust another wallet's budget.
+  const releases: (() => Promise<void>)[] = [];
+  const releaseAll = async () => {
+    await Promise.all(releases.map((r) => r()));
+  };
+  const take = async (budgets: { key: string; max: number; windowMs: number; uses?: number }[]) => {
+    const r = await reserveAll(rates, budgets);
+    if (r) releases.push(r);
+    return r !== null;
+  };
+  if (!(await take(wallets.map((w) => ({ key: `wallet:${w}`, ...CAPS.txPerWallet }))))) {
     return json({ error: 'rate limited: 20 sponsored transactions per wallet per 10 minutes' }, 429);
   }
-  if (inits > 0 && (over(`init:${ip}`, CAPS.initializePerIp) || over('init:global', CAPS.initializeGlobal))) {
+  if (
+    inits > 0 &&
+    !(await take([
+      { key: `init:${ip}`, ...CAPS.initializePerIp, uses: inits },
+      { key: 'init:global', ...CAPS.initializeGlobal, uses: inits },
+    ]))
+  ) {
+    await releaseAll();
     return json({ error: 'rate limited: sponsored wallet creation budget used, pay the rent with your own key or retry later' }, 429);
   }
-  if (over('tx:global', CAPS.txGlobal)) return json({ error: 'relayer budget exhausted, retry later' }, 429);
+  if (!(await take([{ key: 'tx:global', ...CAPS.txGlobal }]))) {
+    await releaseAll();
+    return json({ error: 'relayer budget exhausted, retry later' }, 429);
+  }
 
   // Rent figures for the budgets and the metering record, fetched (and cached) before anything is signed.
   const [stateRent, tokenAccountRent] = await Promise.all([rentFor(STATE_LEN), rentFor(TOKEN_ACCOUNT_BYTES)]);
   const rent = sponsoredRentLamports(tx, { pqProgram: PROGRAM_ID, stateRent, tokenAccountRent });
-  if (rent > 0 && (wouldExceed(`rent:${ip}`, CAPS.rentLamportsPerIp, rent) || wouldExceed('rent:global', CAPS.rentLamportsGlobal, rent))) {
+  if (
+    rent > 0 &&
+    !(await take([
+      { key: `rent:${ip}`, ...CAPS.rentLamportsPerIp, uses: rent },
+      { key: 'rent:global', ...CAPS.rentLamportsGlobal, uses: rent },
+    ]))
+  ) {
+    await releaseAll();
     return json({ error: 'rate limited: sponsored rent budget used, pay the rent with your own key or retry later' }, 429);
   }
   const networkLamports = relayNetworkLamports(tx, { pqProgram: PROGRAM_ID, stateRent, tokenAccountRent });
 
-  tx.partialSign(relayer);
-  if (!tx.verifySignatures(true)) return json({ error: 'missing or invalid signatures' }, 400);
-  const signed = tx.serialize();
+  const signedTx = signTransaction(tx, [relayer]);
+  if (!verifySignatures(signedTx, true)) {
+    await releaseAll();
+    return json({ error: 'missing or invalid signatures' }, 400);
+  }
+  const signed = serializeTransaction(signedTx);
 
   // Simulate the exact signed bytes, signatures verified, original blockhash,
   // and read the relayer's balance in the simulated post-state (SR-03).
   const preLamports = await connection.getBalance(relayer.publicKey, 'confirmed');
-  const sim = await connection
-    .simulateTransaction(VersionedTransaction.deserialize(signed), {
-      sigVerify: true,
-      commitment: 'confirmed',
-      accounts: { encoding: 'base64', addresses: [relayer.publicKey.toBase58()] },
-    })
-    .catch((e: Error) => ({ value: { err: e.message as unknown, logs: [] as string[] | null, accounts: null } }));
+  const sim = await simulateRaw(signed).catch((e: Error) => ({
+    value: { err: e.message as unknown, logs: [] as string[] | null, accounts: null as { lamports: number }[] | null },
+  }));
   if (sim.value.err) {
+    await releaseAll();
     return json({ error: `simulation failed: ${JSON.stringify(sim.value.err)}`, logs: sim.value.logs ?? [] }, 422);
   }
   try {
     checkRelayerOutflow({ preLamports, postLamports: sim.value.accounts?.[0]?.lamports, allowedLamports: networkLamports });
   } catch (e) {
+    await releaseAll();
     if (e instanceof PolicyError) return json({ error: `policy: ${e.message}` }, 403);
     throw e;
   }
-  for (const w of wallets) hit(`wallet:${w}`, CAPS.txPerWallet);
-  if (inits > 0) {
-    hit(`init:${ip}`, CAPS.initializePerIp, inits);
-    hit('init:global', CAPS.initializeGlobal, inits);
-  }
-  if (rent > 0) {
-    hit(`rent:${ip}`, CAPS.rentLamportsPerIp, rent);
-    hit('rent:global', CAPS.rentLamportsGlobal, rent);
-  }
-  hit('tx:global', CAPS.txGlobal);
   const signature = await connection.sendRawTransaction(signed, { skipPreflight: true, maxRetries: 5 });
 
   // Off-chain metering: a record and headers, nothing on chain.
@@ -308,6 +331,36 @@ export async function POST(req: Request) {
   );
 }
 
+/**
+ * `simulateTransaction` on the raw signed bytes (any format: web3.js 1.x
+ * cannot build a v1 transaction object), signatures verified.
+ */
+async function simulateRaw(signed: Uint8Array): Promise<{
+  value: { err: unknown; logs: string[] | null; accounts: { lamports: number }[] | null };
+}> {
+  const res = await fetch(connection.rpcEndpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'simulateTransaction',
+      params: [
+        Buffer.from(signed).toString('base64'),
+        {
+          encoding: 'base64',
+          sigVerify: true,
+          commitment: 'confirmed',
+          accounts: { encoding: 'base64', addresses: [relayer!.publicKey.toBase58()] },
+        },
+      ],
+    }),
+  });
+  const body = (await res.json()) as { result?: { value: { err: unknown; logs: string[] | null; accounts: { lamports: number }[] | null } }; error?: { message: string } };
+  if (!body.result) throw new Error(body.error?.message ?? `simulateTransaction HTTP ${res.status}`);
+  return body.result;
+}
+
 async function drip(ip: string, state?: string, wallet?: string) {
   if (!relayer) return json({ error: 'relayer is not configured' }, 503);
   if (DRIP <= 0) return json({ error: 'drip is disabled' }, 403);
@@ -319,7 +372,7 @@ async function drip(ip: string, state?: string, wallet?: string) {
   } catch {
     return json({ error: 'expected { op: "drip", state, wallet }' }, 400);
   }
-  if (limited(`drip:${ip}`, 3, 60 * 60_000)) return json({ error: 'rate limited: 3 drips per hour' }, 429);
+  if (!(await reserveOne(`drip:${ip}`, { max: 3, windowMs: 60 * 60_000 }))) return json({ error: 'rate limited: 3 drips per hour' }, 429);
 
   // Only initialized PQ wallets, verified on chain.
   const acc = await connection.getAccountInfo(statePk);

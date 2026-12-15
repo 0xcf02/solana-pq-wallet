@@ -1,0 +1,23 @@
+[package]
+name = "lms-verify"
+description = "no_std HSS/LMS (RFC 8554, RFC 9858 SHA-256/192) verifier for Solana programs: feasibility prototype for HSM-held keys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+# Reference signer (host only): tests and benchmarks.
+signer = ["pq-xmss/std"]
+
+[dependencies]
+pq-xmss = { path = "../pq-xmss" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(target_os, values("solana"))']

@@ -22,6 +22,7 @@ import {
   scanLeafExposures,
   sha256v,
   StorageLeafTracker,
+  Tag,
   toHex,
   verifyRelayReply,
   type TransactionSubmitter,
@@ -66,7 +67,7 @@ test('SR-01: look-alike instructions from other keys cannot burn the wallet\'s l
   // Anyone can submit a failing instruction that names the victim's state
   // and claims leaf 5. It is not signed by the victim's key, so it is ignored.
   const attacker = PqWallet.fromMasterSeed(new Uint8Array(32).fill(99));
-  const fake = attacker.transferSol({ epoch: 0, leaf: 5, destination: dest, lamports: 1n }).instruction;
+  const fake = attacker.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 5, destination: dest, lamports: 1n }).instruction;
   fake.keys[0] = { pubkey: wallet.state, isSigner: false, isWritable: true };
   const tx = new Transaction({ feePayer: payer.publicKey, blockhash: new PublicKey(new Uint8Array(32).fill(7)).toBase58(), lastValidBlockHeight: 1 }).add(fake);
   chain.publish(tx, { failed: true });
@@ -101,14 +102,18 @@ test('SR-01: a published rotation that did not land is found on chain and resent
   const chain = fakeChain(wallet);
   const a = new PqWalletClient(chain.conn, wallet, payer, { tracker: new MemoryLeafTracker(), ...fast });
   chain.landRotations = false;
-  await assert.rejects(a.rotateRoot(), /epoch is still 0/);
+  await assert.rejects(a.rotateRoot(), /staged tree is not on chain/);
   chain.publish(chain.sent[0]!, { failed: true });
 
   chain.landRotations = true;
   const b = restoredDevice(chain, wallet);
   const res = await b.rotateRoot();
   assert.equal(res.resumed, true, 'the intent found on chain is resumed, not re-signed');
-  assert.equal(toHex(pqIx(chain.sent.at(-1)!).data), toHex(pqIx(chain.sent[0]!).data));
+  const stages = chain.sent.filter((t) => pqIx(t).data[0] === Tag.RotateRoot);
+  assert.equal(toHex(pqIx(stages.at(-1)!).data), toHex(pqIx(stages[0]!).data));
+  // Protocol v3: the resumed stage is followed by ConfirmRotation on leaf 0 of the new tree.
+  assert.equal(pqIx(chain.sent.at(-1)!).data[0], Tag.ConfirmRotation);
+  assert.equal(chain.epoch, 1);
 });
 
 test('SR-01: an expired v0.3.0 leaf-63 rotation found on chain is never re-signed; a fallback leaf rotates', async () => {
@@ -152,7 +157,7 @@ test('SR-01: the scan runs once per tree and its completion is stored with the l
 
 const relayKey = Keypair.generate();
 function relayTx(wallet: PqWallet, leaf = 0): Transaction {
-  const ix = wallet.transferSol({ epoch: 0, leaf, destination: dest, lamports: 1n }).instruction;
+  const ix = wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf, destination: dest, lamports: 1n }).instruction;
   return new Transaction({ feePayer: relayKey.publicKey, blockhash: new PublicKey(new Uint8Array(32).fill(7)).toBase58(), lastValidBlockHeight: 1 }).add(ix);
 }
 function honestReply(tx: Transaction) {
@@ -212,7 +217,7 @@ test('SR-02: fake confirmations can neither clear a pending rotation nor exhaust
   const tracker = new MemoryLeafTracker();
   const client = new PqWalletClient(chain.conn, wallet, withholding, { tracker, ...fast });
   for (let attempt = 0; attempt < 4; attempt++) {
-    await assert.rejects(client.rotateRoot(), /epoch is still 0/);
+    await assert.rejects(client.rotateRoot(), /staged tree is not on chain/);
   }
   const leaves = chain.sent.map((t) => leafOf(pqIx(t)));
   assert.deepEqual(leaves, [63, 63, 63, 63], 'every retry resends the same leaf-63 intent');

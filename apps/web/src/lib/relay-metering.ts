@@ -16,7 +16,8 @@
  *   PQ_METERING_SETTLEMENT         `devnet-free` (default) or `ledger`
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { ComputeBudgetProgram, SystemProgram, type PublicKey, type Transaction } from '@solana/web3.js';
+import { ComputeBudgetProgram, SystemProgram, type PublicKey } from '@solana/web3.js';
+import type { PolicyTx } from './relay-policy';
 import {
   estimateNetworkLamports,
   meteringHeaders,
@@ -88,7 +89,7 @@ export function enterpriseOverrides(env: Record<string, string | undefined>): Ti
 }
 
 /** PQ wallet instruction tags of a transaction, in order. */
-export function pqTags(tx: Transaction, pqProgram: PublicKey): number[] {
+export function pqTags(tx: PolicyTx, pqProgram: PublicKey): number[] {
   return tx.instructions.filter((ix) => ix.programId.equals(pqProgram) && ix.data.length > 0).map((ix) => ix.data[0]!);
 }
 
@@ -101,7 +102,7 @@ export const TOKEN_ACCOUNT_BYTES = 165;
  * the state account of `Initialize`, associated token accounts).
  */
 export function relayNetworkLamports(
-  tx: Transaction,
+  tx: PolicyTx,
   ctx: { pqProgram: PublicKey; stateRent: number; tokenAccountRent: number },
 ): number {
   let computeUnitLimit: number | undefined;
@@ -121,7 +122,7 @@ export function relayNetworkLamports(
     else if (ix.programId.equals(ATA_PROGRAM)) rent += ctx.tokenAccountRent;
   }
   return estimateNetworkLamports({
-    signatures: tx.compileMessage().header.numRequiredSignatures,
+    signatures: requiredSignatures(tx),
     computeUnitLimit,
     instructions,
     computeUnitPriceMicroLamports: price,
@@ -137,7 +138,7 @@ export interface MeteringResult {
 
 /** Price one sponsored transaction and build its headers and append-only event. */
 export function meterSponsoredTransaction(p: {
-  tx: Transaction;
+  tx: PolicyTx;
   tier: PaymasterTierId;
   keyId: string | null;
   signature: string;
@@ -180,4 +181,12 @@ export function meterSponsoredTransaction(p: {
 /** Settlement mode: Devnet traffic is recorded but never charged unless explicitly configured. */
 export function settlementMode(env: Record<string, string | undefined>, cluster: string): 'devnet-free' | 'ledger' {
   return cluster !== 'devnet' || env.PQ_METERING_SETTLEMENT === 'ledger' ? 'ledger' : 'devnet-free';
+}
+
+/** Distinct required signers (the fee payer and every signer account), for any format. */
+export function requiredSignatures(tx: PolicyTx): number {
+  const keys = new Set<string>();
+  if (tx.feePayer) keys.add(tx.feePayer.toBase58());
+  for (const ix of tx.instructions) for (const k of ix.keys) if (k.isSigner) keys.add(k.pubkey.toBase58());
+  return Math.max(keys.size, 1);
 }

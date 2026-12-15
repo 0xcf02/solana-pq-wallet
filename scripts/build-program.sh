@@ -30,5 +30,28 @@ for release in v1 v2; do
   cp "target/deploy/governed-${release}/governed_demo.so" "target/deploy/governed_demo_${release}.so"
 done
 
+# Test-only Token-2022 transfer hook (LiteSVM tests of TransferToken hooks).
+cargo build-sbf \
+  --manifest-path programs/test-transfer-hook/Cargo.toml \
+  --tools-version "${TOOLS_VERSION}" \
+  --arch "${ARCH}" \
+  --sbf-out-dir target/deploy
+
+# Benchmark-only HSS/LMS verifier (HSM feasibility study).
+cargo build-sbf \
+  --manifest-path programs/lms-bench/Cargo.toml \
+  --tools-version "${TOOLS_VERSION}" \
+  --arch "${ARCH}" \
+  --sbf-out-dir target/deploy
+
+# NIST category 3 build (n = 24): a separate program with its own id.
+cargo build-sbf \
+  --manifest-path programs/pq-wallet/Cargo.toml \
+  --tools-version "${TOOLS_VERSION}" \
+  --arch "${ARCH}" \
+  --sbf-out-dir target/deploy/n24 \
+  --features n24
+cp target/deploy/n24/pq_wallet.so target/deploy/pq_wallet_n24.so
+
 ls -l target/deploy/*.so
 sha256sum target/deploy/*.so

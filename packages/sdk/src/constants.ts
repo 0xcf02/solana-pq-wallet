@@ -42,14 +42,28 @@ export const AUTH_PATH_BYTES = HEIGHT * N;
 export const RANDOMIZER_BYTES = N;
 /** `tag || leaf || expiry || R || signature || auth_path`. */
 export const AUTH_HEADER_BYTES = 1 + 4 + 8 + RANDOMIZER_BYTES + SIG_BYTES + AUTH_PATH_BYTES;
-/** Solana transaction packet limit (IPv6 MTU minus headers). */
+/** Legacy / v0 transaction packet limit (IPv6 MTU minus headers). */
 export const TX_PACKET_LIMIT = 1232;
+/** v1 transaction size limit (SIMD-0385). */
+export const TX_V1_LIMIT = 4096;
 /** Maximum accounts of an inner instruction wrapped by `Execute`. */
 export const MAX_EXEC_ACCOUNTS = 16;
-/** Size of the on-chain state account (v2). */
+/** Size of the on-chain state account (same 128-byte layout in v2 and v3). */
 export const STATE_LEN = 128;
-/** On-chain state layout version. */
-export const STATE_VERSION = 2;
+/** State version written by the protocol v3 program. */
+export const STATE_VERSION = 3;
+/** State versions the v3 program reads (a v2 state is relabeled on its first action). */
+export const SUPPORTED_STATE_VERSIONS: readonly number[] = [2, 3];
+/** Size of the pending-rotation account (`RotateRoot` stage). */
+export const PENDING_LEN = 8 + 2 * 16;
+/** Leaf of the new tree the SDK uses for `ConfirmRotation` (burned in the new tree). */
+export const CONFIRM_LEAF = 0;
+/** Longest validity window the program accepts, in slots (7 days at 400 ms). */
+export const MAX_EXPIRY_HORIZON_SLOTS = 1_512_000;
+/** Guardian-escape delay, in slots (7 days at 400 ms). */
+export const ESCAPE_DELAY_SLOTS = 1_512_000;
+/** Most Token-2022 transfer-hook accounts `TransferToken` forwards. */
+export const MAX_HOOK_ACCOUNTS = 8;
 /** Size of the hash address (tweak). */
 export const ADRS_BYTES = 16;
 
@@ -61,6 +75,7 @@ export const PUB_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/pub-seed');
 export const RANDOMIZER_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/msg-rand');
 export const STATE_SEED = enc.encode('pq-state');
 export const WALLET_SEED = enc.encode('pq-wallet');
+export const PENDING_SEED = enc.encode('pq-pending');
 
 export const Tag = {
   Initialize: 0,
@@ -69,8 +84,14 @@ export const Tag = {
   Execute: 3,
   RotateRoot: 4,
   SetGuardian: 5,
+  RevokeLeaves: 6,
+  ConfirmRotation: 7,
+  GuardianEscape: 8,
 } as const;
 export type Tag = (typeof Tag)[keyof typeof Tag];
+
+/** Actions the program accepts without an expiry slot (protocol v3, SR-10). */
+export const NO_EXPIRY_TAGS: readonly number[] = [Tag.RotateRoot, Tag.ConfirmRotation, Tag.RevokeLeaves];
 
 /** Hash address types (first byte of ADRS). */
 export const AdrsType = {
@@ -98,4 +119,13 @@ export const PROGRAM_ERRORS: Record<number, { name: string; message: string }> =
   13: { name: 'InvalidAccountFlags', message: 'Unknown account flag bits' },
   14: { name: 'GuardianSignatureMissing', message: 'Hybrid mode: the Ed25519 guardian must co-sign' },
   15: { name: 'InvalidGuardian', message: 'The guardian cannot be the wallet PDA, the state PDA or the program' },
+  16: { name: 'ExpiryRequired', message: 'Only rotation and revocation may be signed without an expiry slot' },
+  17: { name: 'ExpiryTooFar', message: 'The expiry slot is more than 1,512,000 slots ahead' },
+  18: { name: 'InvalidRevocation', message: 'Revocation mask is empty or includes the rotation leaf' },
+  19: { name: 'InvalidPendingRotation', message: 'No valid staged rotation for this wallet' },
+  20: { name: 'InvalidRotation', message: 'Rotation would install the current tree or an all-zero root' },
+  21: { name: 'NoGuardian', message: 'The wallet has no guardian to escape from' },
+  22: { name: 'EscapeNotReady', message: 'The guardian-escape delay has not passed' },
+  23: { name: 'UnsupportedStateVersion', message: 'The state account version is not readable by this program' },
+  24: { name: 'TooManyHookAccounts', message: 'TransferToken supports at most 8 transfer-hook accounts' },
 };

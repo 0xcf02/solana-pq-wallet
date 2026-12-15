@@ -366,6 +366,10 @@ export default function Playground() {
   const addSol = async () => {
     if (feeMode === 'relay') {
       const r = await relay!.drip(wallet!.state, wallet!.address);
+      // The relayer returns as soon as the drip is sent: wait for it to land,
+      // or the balance refresh after this action reads the old balance.
+      const bh = await connection.getLatestBlockhash('confirmed');
+      await connection.confirmTransaction({ signature: r.signature, ...bh }, 'confirmed');
       push({ label: `Relayer drip: ${sol(r.lamports)} SOL`, ok: true, signature: r.signature });
     } else {
       await ensureBurnerSol(0.15);
@@ -460,6 +464,8 @@ export default function Playground() {
   const hybrid = !!state?.guardian;
   const spent = state?.spent ?? 0n;
   const keysLeft = Array.from({ length: REGULAR_LEAVES }, (_, i) => i).filter((i) => !isLeafSpent(spent, i) && !attempted.includes(i)).length;
+  /** Leaves this browser signed with that never landed: their signatures may be public (protocol v3 RevokeLeaves burns them). */
+  const exposed = attempted.filter((i) => i < REGULAR_LEAVES && !isLeafSpent(spent, i));
   const health = keysLeft / REGULAR_LEAVES;
   const latest = log[0];
 
@@ -692,6 +698,27 @@ export default function Playground() {
                   }
                 >
                   Rotate
+                </button>
+              </Row>
+              <Row
+                title="Revoke leaves"
+                hint={
+                  exposed.length
+                    ? `Burn ${exposed.length} signed-but-unlanded leaf${exposed.length > 1 ? 's' : ''} (${exposed.slice(0, 6).join(', ')}${exposed.length > 6 ? '…' : ''}) on chain.`
+                    : 'Burns leaves whose signatures were broadcast but never landed. None now.'
+                }
+              >
+                <button
+                  className="btn-ghost !py-1.5"
+                  disabled={!ready || !initialized || exposed.length === 0}
+                  onClick={() =>
+                    run('Revoke leaves', async () => {
+                      const r = await client!.revokeLeaves(exposed);
+                      recordPq(`RevokeLeaves: burned ${exposed.join(', ')}`, r);
+                    })
+                  }
+                >
+                  Revoke
                 </button>
               </Row>
               <Row title="Master seed" hint="Devnet demo only: stored in this browser's localStorage.">

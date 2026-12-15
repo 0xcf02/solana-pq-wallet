@@ -1,0 +1,168 @@
+{
+  "cluster": "devnet",
+  "rehearsal": {
+    "program": "7mTN9RSybbQ7rWAnrbuj6iYPuoxpj8ugAkrF7WrT8RaZ",
+    "governanceWallet": "6aWutntxjMmKWATK1LPAtGxxDJTaad9pih1dukk7dHSk",
+    "elfSha256": "c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5",
+    "ranAt": "2026-12-15T22:23:25.350Z",
+    "evidence": [
+      {
+        "step": "Rehearsal: deploy a copy of the live ELF (max data len = ELF length, like the live program)",
+        "signature": "616UMiy4YvFgnvNEp88SNcDRpV9Bs7rUCRXAYcetxG3WkL97rFdhzBoNisTjsbQvaQm1cPh4VB7wx38irwXEHjEV",
+        "explorer": "https://explorer.solana.com/tx/616UMiy4YvFgnvNEp88SNcDRpV9Bs7rUCRXAYcetxG3WkL97rFdhzBoNisTjsbQvaQm1cPh4VB7wx38irwXEHjEV?cluster=devnet",
+        "ok": true,
+        "txBytes": 542,
+        "computeUnits": null
+      },
+      {
+        "step": "Rehearsal: Initialize the PQ governance wallet",
+        "signature": "fHhJdpCa7AdT4D3hxFfr6RpGxxsKSWAp5QEAbFGiLiEBrwgEmAFVWHvzBwoujNa7tvTCLuoeMGDkAWMyqF1iM1L",
+        "explorer": "https://explorer.solana.com/tx/fHhJdpCa7AdT4D3hxFfr6RpGxxsKSWAp5QEAbFGiLiEBrwgEmAFVWHvzBwoujNa7tvTCLuoeMGDkAWMyqF1iM1L?cluster=devnet",
+        "ok": true,
+        "txBytes": 269,
+        "computeUnits": 4539
+      },
+      {
+        "step": "Rehearsal: SetGuardian: hybrid mode ON, guardian = EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB (deployer key, fee payer)",
+        "signature": "2TASdgWg2VL4Aab69wJnGf1opLNiHKbJQG8kACMn4rwP3t2dCRH9K8qE3PpCbvi47TUhYQiNpjP2u8X51MZaiEyH",
+        "explorer": "https://explorer.solana.com/tx/2TASdgWg2VL4Aab69wJnGf1opLNiHKbJQG8kACMn4rwP3t2dCRH9K8qE3PpCbvi47TUhYQiNpjP2u8X51MZaiEyH?cluster=devnet",
+        "ok": true,
+        "txBytes": 921,
+        "computeUnits": 33553
+      },
+      {
+        "step": "Rehearsal: SetAuthority: upgrade authority EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB -> PQ wallet PDA 6aWutntxjMmKWATK1LPAtGxxDJTaad9pih1dukk7dHSk (last Ed25519-only act)",
+        "signature": "bMH8HsTct9iVsWFc9VddyReGxTdoa2U5jJRFPjKANFwumDCQMuR9A1Qb93757pzYw5XakpCPc1vCmwu4rMQozhE",
+        "explorer": "https://explorer.solana.com/tx/bMH8HsTct9iVsWFc9VddyReGxTdoa2U5jJRFPjKANFwumDCQMuR9A1Qb93757pzYw5XakpCPc1vCmwu4rMQozhE?cluster=devnet",
+        "ok": true,
+        "txBytes": 240,
+        "computeUnits": null
+      },
+      {
+        "step": "Rehearsal: Attack: the former Ed25519 authority tries to upgrade (expected: incorrect authority)",
+        "signature": "2QVZUjrcgRqBiVNKjhBqGp6H6B5zWFgjGPVLmC2LsQCnssBXd3SVybRDsy8mrt4j3GFxc2NvqqDitt77QafoYNkX",
+        "explorer": "https://explorer.solana.com/tx/2QVZUjrcgRqBiVNKjhBqGp6H6B5zWFgjGPVLmC2LsQCnssBXd3SVybRDsy8mrt4j3GFxc2NvqqDitt77QafoYNkX?cluster=devnet",
+        "ok": true,
+        "txBytes": 340,
+        "computeUnits": 2370,
+        "error": "IncorrectAuthority",
+        "note": "expected failure"
+      },
+      {
+        "step": "Rehearsal: Attack: valid PQ signature without the guardian (expected GuardianSignatureMissing)",
+        "signature": "4Jy3xebS8YfzmGfdNsTHXjweZqzvVP2CVoCDAJzGJPuvWu9CwxbtYzvBWjnvfYE2s582YBM8XJ39LqDcGTKBhBx7",
+        "explorer": "https://explorer.solana.com/tx/4Jy3xebS8YfzmGfdNsTHXjweZqzvVP2CVoCDAJzGJPuvWu9CwxbtYzvBWjnvfYE2s582YBM8XJ39LqDcGTKBhBx7?cluster=devnet",
+        "ok": true,
+        "txBytes": 1103,
+        "computeUnits": 821,
+        "error": "GuardianSignatureMissing (0xe)",
+        "note": "expected failure"
+      },
+      {
+        "step": "Rehearsal: ExtendProgram +10,240 B while a PQ PDA holds the authority (room for a larger build)",
+        "signature": "2NtMVomTEczQnLkBin1hkptZN2pYv5NusbP4U8ELF3vJpGBxf3kkf2nAFv9PjpADxsaYi7AsDuT9UdVbdwyQyw8j",
+        "explorer": "https://explorer.solana.com/tx/2NtMVomTEczQnLkBin1hkptZN2pYv5NusbP4U8ELF3vJpGBxf3kkf2nAFv9PjpADxsaYi7AsDuT9UdVbdwyQyw8j?cluster=devnet",
+        "ok": true,
+        "txBytes": 277,
+        "computeUnits": null
+      },
+      {
+        "step": "Rehearsal: Hybrid PQ-signed self-upgrade (Execute -> loader-v3 Upgrade of this program, XMSS + guardian), ELF c6f4c2d5…",
+        "signature": "3iMYirsw1xagp79pEFWcDCrMUTC8vBeQx7Zk8cVNVuPVHBe4Zy6pekewuMkNRsEvXRY44bnK95ujDyyRrFoviNMF",
+        "explorer": "https://explorer.solana.com/tx/3iMYirsw1xagp79pEFWcDCrMUTC8vBeQx7Zk8cVNVuPVHBe4Zy6pekewuMkNRsEvXRY44bnK95ujDyyRrFoviNMF?cluster=devnet",
+        "ok": true,
+        "txBytes": 1104,
+        "computeUnits": 46220
+      },
+      {
+        "step": "Rehearsal: the self-upgraded copy still executes (Initialize a new wallet)",
+        "signature": "5fBVW9JB496pHPzQ2ZUeDDr1bCcCyMg8dkTgbq5AuC4RRysWAHwcnneyfEqKXmD9HNppB2ygrwZVnjQcHXqrK9sv",
+        "explorer": "https://explorer.solana.com/tx/5fBVW9JB496pHPzQ2ZUeDDr1bCcCyMg8dkTgbq5AuC4RRysWAHwcnneyfEqKXmD9HNppB2ygrwZVnjQcHXqrK9sv?cluster=devnet",
+        "ok": true,
+        "txBytes": 269,
+        "computeUnits": 7539
+      },
+      {
+        "step": "Rehearsal: hybrid PQ-signed SetAuthority back to the Ed25519 key (emergency path)",
+        "signature": "2xGgRoSJoYNZeGLp3wwNRt39fhKwgZkAJiTmKtKsfJeLFKvoR5p2YsVZVtN3RPrE5mZ4Kxf98jmZnWoBQ1C39GYa",
+        "explorer": "https://explorer.solana.com/tx/2xGgRoSJoYNZeGLp3wwNRt39fhKwgZkAJiTmKtKsfJeLFKvoR5p2YsVZVtN3RPrE5mZ4Kxf98jmZnWoBQ1C39GYa?cluster=devnet",
+        "ok": true,
+        "txBytes": 1000,
+        "computeUnits": 51477
+      },
+      {
+        "step": "Rehearsal: close the copy, rent back to the payer",
+        "signature": "nr2KCiWmTuGEFeBET2jgQmamERTBWVarw9GkDHhuEkgFTXaN1QnBinxnYkyJJgnY5ykAWG2XXXnavS1ZqcYSUM3",
+        "explorer": "https://explorer.solana.com/tx/nr2KCiWmTuGEFeBET2jgQmamERTBWVarw9GkDHhuEkgFTXaN1QnBinxnYkyJJgnY5ykAWG2XXXnavS1ZqcYSUM3?cluster=devnet",
+        "ok": true,
+        "txBytes": 241,
+        "computeUnits": null
+      }
+    ]
+  },
+  "program": "PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp",
+  "programData": "2oHwFUbfnC4GWPMqLgw8vqqtWBkZ2LKms4R2HLmjmHux",
+  "programExplorer": "https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet",
+  "governanceWallet": "E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj",
+  "governanceState": "Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS",
+  "guardian": "EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB",
+  "setAuthorityTx": "3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y",
+  "elfSha256": "c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5",
+  "upgradeAuthority": "E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj",
+  "lastDeploySlot": "533491615",
+  "ranAt": "2026-12-15T22:25:49.907Z",
+  "evidence": [
+    {
+      "step": "PqV5: Initialize the PQ governance wallet",
+      "signature": "4cymUJWK5nBA6ka9RKmHKzEcGgkBoLn5wgPhaAX9VjvhtE7zUozVRgnENDr43AKLk7GMWuQLvxgy1eAXCTTGbndJ",
+      "explorer": "https://explorer.solana.com/tx/4cymUJWK5nBA6ka9RKmHKzEcGgkBoLn5wgPhaAX9VjvhtE7zUozVRgnENDr43AKLk7GMWuQLvxgy1eAXCTTGbndJ?cluster=devnet",
+      "ok": true,
+      "txBytes": 269,
+      "computeUnits": 4539
+    },
+    {
+      "step": "PqV5: SetGuardian: hybrid mode ON, guardian = EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB (deployer key, fee payer)",
+      "signature": "5x2299MiqZgvMsUUpsFEHN6qo9aT8EqZTssdg3KbQBQsKSgVt41icDLCZjJbFLttu8LreH23mEyFTMPWLGRHiF7D",
+      "explorer": "https://explorer.solana.com/tx/5x2299MiqZgvMsUUpsFEHN6qo9aT8EqZTssdg3KbQBQsKSgVt41icDLCZjJbFLttu8LreH23mEyFTMPWLGRHiF7D?cluster=devnet",
+      "ok": true,
+      "txBytes": 921,
+      "computeUnits": 37543
+    },
+    {
+      "step": "PqV5: SetAuthority: upgrade authority EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB -> PQ wallet PDA E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj (last Ed25519-only act)",
+      "signature": "3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y",
+      "explorer": "https://explorer.solana.com/tx/3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y?cluster=devnet",
+      "ok": true,
+      "txBytes": 240,
+      "computeUnits": null
+    },
+    {
+      "step": "PqV5: Attack: the former Ed25519 authority tries to upgrade (expected: incorrect authority)",
+      "signature": "2BTgeuJkLKfs91aeduwhwXc43pPkVsMftvukqRWbz6xy57rqG6rzXfsZxb5HhkBwLauevznzrHzRr95x3kerRA5n",
+      "explorer": "https://explorer.solana.com/tx/2BTgeuJkLKfs91aeduwhwXc43pPkVsMftvukqRWbz6xy57rqG6rzXfsZxb5HhkBwLauevznzrHzRr95x3kerRA5n?cluster=devnet",
+      "ok": true,
+      "txBytes": 340,
+      "computeUnits": 2370,
+      "error": "IncorrectAuthority",
+      "note": "expected failure"
+    },
+    {
+      "step": "PqV5: Attack: valid PQ signature without the guardian (expected GuardianSignatureMissing)",
+      "signature": "5MGU94UeFntPETkoTgEUULq4XK5qzDFshEBJZrLmKjriT3xac9JNKDLscumZT9vMxZF77aoqSZgwzf3qNCvyfZjy",
+      "explorer": "https://explorer.solana.com/tx/5MGU94UeFntPETkoTgEUULq4XK5qzDFshEBJZrLmKjriT3xac9JNKDLscumZT9vMxZF77aoqSZgwzf3qNCvyfZjy?cluster=devnet",
+      "ok": true,
+      "txBytes": 1103,
+      "computeUnits": 821,
+      "error": "GuardianSignatureMissing (0xe)",
+      "note": "expected failure"
+    },
+    {
+      "step": "PqV5: Hybrid PQ-signed self-upgrade (Execute -> loader-v3 Upgrade of this program, XMSS + guardian), ELF c6f4c2d5…",
+      "signature": "3mCpiXEYaPQZCyCJnroDMkzzZUkyNdh3tTLGG1So3L4m3BLXMcKfXbcmdQXiSApuVTkmjU9cj18TY2q1xwuqEzo9",
+      "explorer": "https://explorer.solana.com/tx/3mCpiXEYaPQZCyCJnroDMkzzZUkyNdh3tTLGG1So3L4m3BLXMcKfXbcmdQXiSApuVTkmjU9cj18TY2q1xwuqEzo9?cluster=devnet",
+      "ok": true,
+      "txBytes": 1104,
+      "computeUnits": 40194
+    }
+  ]
+}

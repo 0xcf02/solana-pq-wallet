@@ -3,6 +3,8 @@
  * safety and security-remediation tests. Not a test file itself (the test
  * glob is `test/*.test.ts`).
  */
+import { decodeTransaction } from '../src/tx-format.js';
+import bs58 from '../src/bs58.js';
 import { PublicKey, Transaction, type Connection } from '@solana/web3.js';
 import { Buffer } from 'buffer';
 import { Tag, type KeyValueStore, type PqWallet } from '../src/index.js';
@@ -52,8 +54,15 @@ export interface FakeChain {
   slot: number;
   spent: bigint;
   epoch: number;
-  /** A sent `RotateRoot` advances the epoch (true by default). */
+  /**
+   * A sent `RotateRoot` stages the next tree and a sent `ConfirmRotation`
+   * installs it, as protocol v3 does (true by default).
+   */
   landRotations: boolean;
+  /** Staged rotation (the pending PDA), if any. */
+  pending: { nextEpoch: number; root: Uint8Array; pubSeed: Uint8Array } | null;
+  /** Lamports in the wallet PDA (pays the pending account's rent). */
+  walletBalance: number;
   /** Transactions touching the state PDA, newest first. */
   history: HistoryEntry[];
   /** `getSignaturesForAddress` throws. */
@@ -73,6 +82,8 @@ export function fakeChain(wallet: PqWallet, spent = 0n): FakeChain {
     spent,
     epoch: 0,
     landRotations: true,
+    pending: null,
+    walletBalance: 10_000_000_000,
     history: [],
     historyUnavailable: false,
     accounts: new Map(),
@@ -89,24 +100,47 @@ export function fakeChain(wallet: PqWallet, spent = 0n): FakeChain {
       await tick();
       const extra = chain.accounts.get(key.toBase58());
       if (extra) return extra;
+      if (key.equals(wallet.pending)) {
+        if (!chain.pending) return null;
+        const d = Buffer.alloc(40);
+        d[0] = 0x52;
+        d[1] = 1;
+        d.writeUInt32LE(chain.pending.nextEpoch, 4);
+        Buffer.from(chain.pending.root).copy(d, 8);
+        Buffer.from(chain.pending.pubSeed).copy(d, 24);
+        return { owner: wallet.programId, data: d, lamports: 1_000_000, executable: false };
+      }
       if (!key.equals(wallet.state)) return null;
       return { owner: wallet.programId, data: stateAccount(wallet, chain.epoch, chain.spent), lamports: 1, executable: false };
     },
+    getMinimumBalanceForRentExemption: async () => 1_169_280,
+    getBalance: async (key: PublicKey) => (key.equals(wallet.address) ? chain.walletBalance : 0),
     getSlot: async () => chain.slot,
     getLatestBlockhash: async () => ({ blockhash: new PublicKey(new Uint8Array(32).fill(7)).toBase58(), lastValidBlockHeight: 10 }),
     sendRawTransaction: async (raw: Uint8Array) => {
-      const tx = Transaction.from(raw);
+      const decoded = decodeTransaction(raw);
+      const tx = new Transaction().add(...decoded.instructions);
+      tx.feePayer = decoded.feePayer;
+      tx.recentBlockhash = decoded.recentBlockhash;
       chain.sent.push(tx);
       if (chain.failSends > 0) {
         chain.failSends -= 1;
         throw new Error('fetch failed: network timeout');
       }
-      const rotates = tx.instructions.some((ix) => ix.programId.equals(wallet.programId) && ix.data[0] === Tag.RotateRoot);
-      if (rotates && chain.landRotations) {
-        chain.epoch += 1;
-        chain.spent = 0n;
+      for (const ix of decoded.instructions) {
+        if (!ix.programId.equals(wallet.programId) || !chain.landRotations) continue;
+        const leaf = ix.data.readUInt32LE(1);
+        if (ix.data[0] === Tag.RotateRoot) {
+          const args = ix.data.subarray(ix.data.length - 32);
+          chain.spent |= 1n << BigInt(leaf);
+          chain.pending = { nextEpoch: chain.epoch + 1, root: Uint8Array.from(args.subarray(0, 16)), pubSeed: Uint8Array.from(args.subarray(16)) };
+        } else if (ix.data[0] === Tag.ConfirmRotation && chain.pending) {
+          chain.epoch = chain.pending.nextEpoch;
+          chain.spent = 1n << BigInt(leaf);
+          chain.pending = null;
+        }
       }
-      return 'sig' + chain.sent.length;
+      return decoded.signatures[0] ? bs58.encode(decoded.signatures[0]) : 'sig' + chain.sent.length;
     },
     getSignatureStatuses: async () => ({ value: [{ confirmationStatus: 'confirmed', err: null }] }),
     getBlockHeight: async () => 1,

@@ -29,6 +29,34 @@ ours, not the source's. Sources change: verify a figure against its source befor
 - Live rent (`getMinimumBalanceForRentExemption`, mainnet and Devnet): 128 B = **659,200** lamports, 165 B (token
   account) = **754,475** lamports.
 
+**Second pass, 2026-12-15 (v0.4.0; primary sources only).**
+- **Foundation posts** were read from their sources in `solana-foundation/solana-com`
+  (`apps/media/content/posts/solana-is-going-post-quantum.mdx`, published 2026-12-03, and
+  `post-quantum-update-december-14.mdx`, 2026-12-14), because solana.com returns HTTP 429 to automated reads.
+  Milestones table: "Recovery-key native program | Q1 2027", "SIMD-0579 Keccak-p1600 syscall | Q1 2027",
+  "Quantumglow mainnet activation | End of 2027"; "SIMD-0579 reduces the cost of post-quantum signatures by
+  half"; "For keys imported without a seed, a separate migration path will be detailed soon". December 14: Squads
+  "has a working Falcon-512 signing implementation on Solana mainnet", ML-DSA "currently in devnet"; SIMD-0759
+  (typed transaction signers, PQ fee payment), SIMD-0742 (8,192-byte v1), SIMD-0714.
+- **SIMD-0579** file still says `status: Idea`, no feature key (last commit 2026-11-27).
+- **SIMD-0742** merged 2026-11-30 as `status: Draft`; **SIMD-0759** and **SIMD-0714** are open pull requests.
+- **PQ Key Registry** (`solana-program/pq-key-registry`, README and `docs/PROTOCOL.md` at `0bf08a2`): status demo,
+  no program id, not audited; default key set ML-DSA-44 + FN-DSA-R3-512 + SLH-DSA-SHA2-128s; Q-day = halt,
+  snapshot restore, patched validators (not in the repository); a tree is 1-of-n; "PDAs may not register";
+  post-Q-day spend 1.8 KB (FN-DSA) to 8.1 KB (SLH-DSA); no PoKoS in protocol v1. **PR #28** (merged
+  2026-12-11T23:58:05Z): imported keys (HSM) and passphrase locks for wallets without a readable seed.
+- **Altitude / Squads** (`altitude.xyz/blog/asset-defense-framework`, updated 2026-12-07): Falcon-512 working on
+  mainnet, ML-DSA being added, "target design combines lattice-based and hash-based cryptography across member
+  authentication and recovery", "broader production rollout in early Q1 2027".
+- **Squads v4** (GitHub README, `proposal_vote.rs`, `vault_transaction_execute.rs`, IDL): members are checked as
+  `Signer`s (no PDA restriction); time lock in seconds enforced at execution; mainnet program
+  `SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf` has **no upgrade authority** (read on chain); AGPL-3.0.
+- **RFC 8554** (Appendix F vectors), **RFC 9858** (SHA-256/192 sets; errata 8749 verified, 8896 reported),
+  **NIST SP 800-208** §8.1 (HSM-only key generation and signing at FIPS 140 Level 3, no key export, persist the
+  leaf index before releasing a signature), **Thales TCT white paper** (January 2024; Luna T-Series 7.13.0 LMS and
+  HSS, June 2023).
+- Not read and not relied on: IACR ePrint 2026/1539 (HTTP 403), the x.com post, news-site articles.
+
 ---
 
 ## 1. SIMD-0385: Transaction V1 format

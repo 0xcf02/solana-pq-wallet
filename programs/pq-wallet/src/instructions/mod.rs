@@ -1,19 +1,23 @@
 //! Instruction handlers plus the shared post-quantum authorization step.
 //!
-//! Every PQ-authorized instruction starts with the same 684-byte header:
+//! Every PQ-authorized instruction starts with the same header (684 bytes
+//! at n = 16, 1,020 bytes at n = 24):
 //!
-//! | Offset | Size | Field        |
-//! |--------|------|--------------|
-//! | 0      | 4    | leaf (u32)   |
-//! | 4      | 8    | expiry_slot (u64, 0 = never expires) |
-//! | 12     | 16   | message randomizer R                 |
-//! | 28     | 560  | WOTS+ signature (35 x 16 bytes)      |
-//! | 588    | 96   | Merkle authentication path (6 x 16)  |
+//! | Offset | Size   | Field                                     |
+//! |--------|--------|-------------------------------------------|
+//! | 0      | 4      | leaf (u32)                                |
+//! | 4      | 8      | expiry_slot (u64; 0 only for rotation and revocation) |
+//! | 12     | n      | message randomizer R                      |
+//! | 12+n   | 35n/51n| WOTS+ signature                           |
+//! | ...    | 6n     | Merkle authentication path                |
 //!
 //! followed by action-specific arguments.
 
+pub mod confirm_rotation;
 pub mod execute;
+pub mod guardian_escape;
 pub mod initialize;
+pub mod revoke_leaves;
 pub mod rotate_root;
 pub mod set_guardian;
 pub mod transfer_sol;
@@ -21,7 +25,8 @@ pub mod transfer_token;
 
 use crate::{
     error::VaultError,
-    state::{VaultState, DISCRIMINATOR, NO_GUARDIAN, OFF_DISC, OFF_VERSION, STATE_LEN, VERSION},
+    pda_seeds, policy,
+    state::{VaultState, DISCRIMINATOR, MIN_VERSION, NO_GUARDIAN, OFF_DISC, OFF_VERSION, STATE_LEN, VERSION},
     tag, WALLET_SEED,
 };
 use pinocchio::{
@@ -30,7 +35,8 @@ use pinocchio::{
     AccountView, Address,
 };
 use pq_xmss::{
-    genesis_pub_seed, message_digest, verify, Hash, TreeCtx, AUTH_PATH_BYTES, LEAVES, RANDOMIZER_BYTES, SIG_BYTES,
+    genesis_pub_seed, message_digest, verify, Hash, TreeCtx, AUTH_PATH_BYTES, RANDOMIZER_BYTES, SIG_BYTES,
+    VAULT_ID_BYTES,
 };
 
 pub const AUTH_HEADER_LEN: usize = 4 + 8 + RANDOMIZER_BYTES + SIG_BYTES + AUTH_PATH_BYTES;
@@ -46,9 +52,9 @@ pub struct AuthHeader<'a> {
 /// Split instruction data into the PQ authorization header and the
 /// remaining action arguments.
 #[inline(always)]
-pub fn split_auth(data: &[u8]) -> Result<(AuthHeader<'_>, &[u8]), ProgramError> {
+pub fn split_auth(data: &[u8]) -> Result<(AuthHeader<'_>, &[u8]), VaultError> {
     if data.len() < AUTH_HEADER_LEN {
-        return Err(VaultError::InvalidInstruction.into());
+        return Err(VaultError::InvalidInstruction);
     }
     let (head, args) = data.split_at(AUTH_HEADER_LEN);
     let leaf = u32::from_le_bytes(head[0..4].try_into().unwrap());
@@ -60,9 +66,18 @@ pub fn split_auth(data: &[u8]) -> Result<(AuthHeader<'_>, &[u8]), ProgramError> 
     Ok((AuthHeader { leaf, expiry_slot, randomizer, sig, auth_path }, args))
 }
 
+/// Which tree a signature is checked against.
+pub enum Tree {
+    /// The installed tree: the bitmask is checked and the leaf is burned.
+    Current,
+    /// A staged tree (`ConfirmRotation`): fresh, so no bitmask applies; the
+    /// caller installs it and burns the leaf in the new bitmask.
+    Pending { root: Hash, pub_seed: Hash, epoch: u32 },
+}
+
 /// Result of a successful authorization: what is needed to sign as the wallet.
 pub struct Authorized {
-    pub vault_id: [u8; 32],
+    pub vault_id: [u8; VAULT_ID_BYTES],
     pub wallet_bump: u8,
     /// The wallet PDA, derived from the state (and bound into the digest).
     pub wallet: Address,
@@ -77,14 +92,42 @@ pub fn has_signer(accounts: &[AccountView], key: &[u8; 32]) -> bool {
     accounts.iter().any(|a| a.is_signer() && a.address().as_array() == key)
 }
 
+/// Check the state account and return its version. Rejects foreign owners,
+/// read-only accounts, wrong sizes and discriminators, and versions this
+/// program cannot read (`UnsupportedStateVersion`, e.g. protocol v1 state,
+/// whose tree hashes are incompatible).
+#[inline(always)]
+pub fn check_state(program_id: &Address, state: &AccountView, data: &[u8]) -> Result<(), VaultError> {
+    if !state.owned_by(program_id) || !state.is_writable() {
+        return Err(VaultError::InvalidStateAccount);
+    }
+    if data.len() != STATE_LEN || data[OFF_DISC] != DISCRIMINATOR {
+        return Err(VaultError::InvalidStateAccount);
+    }
+    if data[OFF_VERSION] < MIN_VERSION || data[OFF_VERSION] > VERSION {
+        return Err(VaultError::UnsupportedStateVersion);
+    }
+    Ok(())
+}
+
+/// Derive the wallet PDA from a vault id and its stored canonical bump.
+#[inline(always)]
+pub fn wallet_address(program_id: &Address, vault_id: &[u8; VAULT_ID_BYTES], bump: u8) -> Address {
+    Address::derive_address(&pda_seeds(WALLET_SEED, vault_id), Some(bump), program_id)
+}
+
 /// Verify a Merkle-Winternitz signature over the action, enforce the
 /// optional Ed25519 guardian, and burn the leaf.
 ///
-/// Checks, in order: state account ownership and layout, leaf range, the
-/// rotation-reserved leaf, expiry, the spent-leaf bitmask (replay
-/// protection), the guardian co-signature (hybrid mode), and finally the
-/// signature itself. The leaf is marked spent before any CPI runs
-/// (checks-effects-interactions).
+/// Checks, in order: leaf range and the rotation-reserved leaf, expiry,
+/// state account ownership, layout and version, the spent-leaf bitmask
+/// (replay protection, current tree only), the guardian co-signature
+/// (hybrid mode; `GuardianEscape` is exempt), and finally the signature
+/// itself. For the current tree the leaf is marked spent before any CPI runs
+/// (checks-effects-interactions). A v2 state is relabeled v3 on its first
+/// authorized action (lazy migration, same layout). A guardian co-signature
+/// cancels a pending guardian escape.
+#[allow(clippy::too_many_arguments)]
 pub fn authorize(
     program_id: &Address,
     accounts: &[AccountView],
@@ -92,44 +135,41 @@ pub fn authorize(
     action_tag: u8,
     auth: &AuthHeader,
     body: &[&[u8]],
+    tree: Tree,
 ) -> Result<Authorized, ProgramError> {
-    if !state.owned_by(program_id) || !state.is_writable() {
-        return Err(VaultError::InvalidStateAccount.into());
-    }
     let leaf = auth.leaf;
-    if leaf as usize >= LEAVES {
-        return Err(VaultError::InvalidLeafIndex.into());
-    }
-    if leaf as usize == LEAVES - 1 && action_tag != tag::ROTATE_ROOT {
-        return Err(VaultError::ReservedLeaf.into());
-    }
-    if auth.expiry_slot != 0 && Clock::get()?.slot > auth.expiry_slot {
-        return Err(VaultError::SignatureExpired.into());
-    }
+    policy::check_leaf(action_tag, leaf)?;
+    let now = if auth.expiry_slot != 0 { Clock::get()?.slot } else { 0 };
+    policy::check_expiry(action_tag, auth.expiry_slot, || now)?;
 
     let state_key = *state.address();
     let mut state_view = *state;
     let mut data = state_view.try_borrow_mut()?;
-    if data.len() != STATE_LEN || data[OFF_DISC] != DISCRIMINATOR || data[OFF_VERSION] != VERSION {
-        return Err(VaultError::InvalidStateAccount.into());
-    }
+    check_state(program_id, state, &data)?;
     let mut st = VaultState(&mut data);
 
-    let bit = 1u64 << leaf;
     let spent = st.spent();
-    if spent & bit != 0 {
-        return Err(VaultError::LeafAlreadySpent.into());
+    if let Tree::Current = tree {
+        policy::check_unspent(spent, leaf)?;
     }
 
     let guardian = st.guardian();
-    if guardian != NO_GUARDIAN && !has_signer(accounts, &guardian) {
-        return Err(VaultError::GuardianSignatureMissing.into());
+    if guardian != NO_GUARDIAN && action_tag != tag::GUARDIAN_ESCAPE {
+        if !has_signer(accounts, &guardian) {
+            return Err(VaultError::GuardianSignatureMissing.into());
+        }
+        if st.escape_after() != 0 {
+            st.set_escape_after(0);
+        }
     }
 
     let vault_id = st.vault_id();
     let wallet_bump = st.wallet_bump();
-    let wallet = Address::derive_address(&[WALLET_SEED, &vault_id], Some(wallet_bump), program_id);
-    let epoch = st.epoch();
+    let wallet = wallet_address(program_id, &vault_id, wallet_bump);
+    let (root, pub_seed, epoch) = match tree {
+        Tree::Current => (st.root(), st.pub_seed(), st.epoch()),
+        Tree::Pending { root, pub_seed, epoch } => (root, pub_seed, epoch),
+    };
 
     let digest = message_digest(
         auth.randomizer,
@@ -144,14 +184,18 @@ pub fn authorize(
     )
     .ok_or(VaultError::InvalidInstruction)?;
 
-    let pub_seed = st.pub_seed();
     let ctx = TreeCtx::new(program_id.as_array(), &genesis_pub_seed(&vault_id), &pub_seed, epoch);
-    if !verify(&st.root(), &ctx, leaf, &digest, auth.sig, auth.auth_path) {
+    if !verify(&root, &ctx, leaf, &digest, auth.sig, auth.auth_path) {
         return Err(VaultError::InvalidSignature.into());
     }
 
-    st.set_spent(spent | bit);
+    if let Tree::Current = tree {
+        st.set_spent(policy::spend(spent, leaf));
+    }
     st.set_actions(st.actions().saturating_add(1));
+    if st.version() < VERSION {
+        st.set_version(VERSION);
+    }
     Ok(Authorized { vault_id, wallet_bump, wallet })
 }
 

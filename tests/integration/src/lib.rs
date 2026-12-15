@@ -2,7 +2,7 @@
 //! TypeScript SDK instruction builders, running against LiteSVM.
 
 use litesvm::{types::FailedTransactionMetadata, LiteSVM};
-use pq_xmss::{message_digest, signer::XmssKeypair, vault_id};
+use pq_xmss::{message_digest, signer::XmssKeypair, vault_id, N, VAULT_ID_BYTES};
 use litesvm::types::TransactionMetadata;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -24,9 +24,23 @@ pub const TAG_TRANSFER_TOKEN: u8 = 2;
 pub const TAG_EXECUTE: u8 = 3;
 pub const TAG_ROTATE_ROOT: u8 = 4;
 pub const TAG_SET_GUARDIAN: u8 = 5;
+pub const TAG_REVOKE_LEAVES: u8 = 6;
+pub const TAG_CONFIRM_ROTATION: u8 = 7;
+pub const TAG_GUARDIAN_ESCAPE: u8 = 8;
 
-/// Size of the v2 state account.
-pub const STATE_LEN: usize = 128;
+/// Size of the state account (128 B at n = 16, the v2 layout; 160 B at n = 24).
+pub const STATE_LEN: usize = 24 + 4 * N + 40;
+/// Size of the pending-rotation account.
+pub const PENDING_LEN: usize = 8 + 2 * N;
+/// Slot every test starts at (LiteSVM 0.18.4 starts at 479,520,000; pinning
+/// it keeps expiry arithmetic and benchmarks deterministic).
+pub const BASE_SLOT: u64 = 500_000_000;
+/// Expiry slot used by tests that do not exercise expiry: nonzero (protocol
+/// v3 requires one off rotation) and within the 7-day horizon of `BASE_SLOT`.
+pub const EXP: u64 = BASE_SLOT + 1_000_000;
+/// Protocol v3 limits (mirror of `programs/pq-wallet/src/policy.rs`).
+pub const MAX_EXPIRY_HORIZON_SLOTS: u64 = 1_512_000;
+pub const ESCAPE_DELAY_SLOTS: u64 = 1_512_000;
 
 /// Custom error codes (mirror of `programs/pq-wallet/src/error.rs`).
 pub mod err {
@@ -44,12 +58,34 @@ pub mod err {
     pub const ALREADY_INITIALIZED: u32 = 11;
     pub const GUARDIAN_SIGNATURE_MISSING: u32 = 14;
     pub const INVALID_GUARDIAN: u32 = 15;
+    pub const EXPIRY_REQUIRED: u32 = 16;
+    pub const EXPIRY_TOO_FAR: u32 = 17;
+    pub const INVALID_REVOCATION: u32 = 18;
+    pub const INVALID_PENDING_ROTATION: u32 = 19;
+    pub const INVALID_ROTATION: u32 = 20;
+    pub const NO_GUARDIAN: u32 = 21;
+    pub const ESCAPE_NOT_READY: u32 = 22;
+    pub const UNSUPPORTED_STATE_VERSION: u32 = 23;
+    pub const TOO_MANY_HOOK_ACCOUNTS: u32 = 24;
 }
+
+/// File name of the program build under test (`--features n24` selects the
+/// category 3 build).
+#[cfg(not(feature = "n24"))]
+pub const PROGRAM_SO: &str = "pq_wallet.so";
+#[cfg(feature = "n24")]
+pub const PROGRAM_SO: &str = "pq_wallet_n24.so";
 
 pub fn program_so_path() -> PathBuf {
     std::env::var("PQ_WALLET_SO").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy/pq_wallet.so")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy").join(PROGRAM_SO)
     })
+}
+
+/// SHA-256 of the program ELF under test (recorded in benchmark output).
+pub fn program_sha256() -> String {
+    let elf = std::fs::read(program_so_path()).expect("program ELF");
+    pq_xmss::sha256v(&[&elf]).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Fresh LiteSVM with the vault program loaded and a funded fee payer.
@@ -57,33 +93,65 @@ pub fn setup() -> (LiteSVM, Keypair) {
     let mut svm = LiteSVM::new();
     svm.add_program_from_file(PROGRAM_ID, program_so_path())
         .expect("build the program first: cargo build-sbf --sbf-out-dir target/deploy");
-    let payer = Keypair::new();
+    svm.warp_to_slot(BASE_SLOT);
+    let payer = det_keypair(0xfe);
     svm.airdrop(&payer.pubkey(), 100_000_000_000).unwrap();
     (svm, payer)
 }
 
-pub fn state_pda(id: &[u8; 32]) -> Address {
-    Address::find_program_address(&[b"pq-state", id], &PROGRAM_ID).0
+/// A fresh deterministic keypair per call (a process-wide counter), for
+/// helpers that need many distinct accounts, such as loader-v3 buffers.
+pub fn next_det_keypair() -> Keypair {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut secret = [0xd7u8; 32];
+    secret[..8].copy_from_slice(&n.to_le_bytes());
+    Keypair::new_from_array(secret)
 }
 
-pub fn wallet_pda(id: &[u8; 32]) -> Address {
-    Address::find_program_address(&[b"pq-wallet", id], &PROGRAM_ID).0
+/// Deterministic keypair, so every signed digest (and therefore every CU
+/// figure) is reproducible run to run.
+pub fn det_keypair(tag: u8) -> Keypair {
+    Keypair::new_from_array([tag; 32])
+}
+
+/// PDA of `prefix` and a vault id (two 24-byte seeds at n = 24).
+pub fn vault_pda(prefix: &[u8], id: &[u8; VAULT_ID_BYTES]) -> Address {
+    if VAULT_ID_BYTES <= 32 {
+        Address::find_program_address(&[prefix, id], &PROGRAM_ID).0
+    } else {
+        Address::find_program_address(&[prefix, &id[..N], &id[N..]], &PROGRAM_ID).0
+    }
+}
+
+pub fn state_pda(id: &[u8; VAULT_ID_BYTES]) -> Address {
+    vault_pda(b"pq-state", id)
+}
+
+pub fn wallet_pda(id: &[u8; VAULT_ID_BYTES]) -> Address {
+    vault_pda(b"pq-wallet", id)
+}
+
+pub fn pending_pda(id: &[u8; VAULT_ID_BYTES]) -> Address {
+    vault_pda(b"pq-pending", id)
 }
 
 /// Client-side view of one vault: its master seed, current tree and PDAs.
 pub struct Vault {
     pub master: [u8; 32],
     pub keys: XmssKeypair,
-    pub vault_id: [u8; 32],
+    pub vault_id: [u8; VAULT_ID_BYTES],
     pub state: Address,
     pub wallet: Address,
+    pub pending: Address,
 }
 
 impl Vault {
     pub fn new(master: [u8; 32]) -> Self {
         let keys = XmssKeypair::from_master_seed(&master, 0, PROGRAM_ID.as_array());
         let id = vault_id(&keys.root(), &keys.pub_seed);
-        Self { master, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id), keys }
+        Self { master, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id), pending: pending_pda(&id), keys }
     }
 
     pub fn initialize_ix(&self, payer: &Address) -> Instruction {
@@ -103,8 +171,14 @@ impl Vault {
 
     /// `tag || leaf || expiry || R || signature || auth_path`, signed over `body`.
     pub fn auth_header(&self, tag: u8, leaf: u32, expiry_slot: u64, body: &[&[u8]]) -> Vec<u8> {
+        self.auth_header_with(&self.keys, tag, leaf, expiry_slot, body)
+    }
+
+    /// [`Self::auth_header`] signed by an arbitrary tree of this wallet (the
+    /// staged tree for `ConfirmRotation`).
+    pub fn auth_header_with(&self, keys: &XmssKeypair, tag: u8, leaf: u32, expiry_slot: u64, body: &[&[u8]]) -> Vec<u8> {
         let flat: Vec<u8> = body.concat();
-        let randomizer = self.keys.randomizer(
+        let randomizer = keys.randomizer(
             leaf,
             &[PROGRAM_ID.as_array(), self.state.as_array(), self.wallet.as_array(), &expiry_slot.to_le_bytes(), &[tag], &flat],
         );
@@ -113,7 +187,7 @@ impl Vault {
             PROGRAM_ID.as_array(),
             self.state.as_array(),
             self.wallet.as_array(),
-            self.keys.epoch,
+            keys.epoch,
             leaf,
             expiry_slot,
             tag,
@@ -124,8 +198,8 @@ impl Vault {
         data.extend_from_slice(&leaf.to_le_bytes());
         data.extend_from_slice(&expiry_slot.to_le_bytes());
         data.extend_from_slice(&randomizer);
-        data.extend_from_slice(&self.keys.sign(leaf, &digest));
-        data.extend_from_slice(&self.keys.auth_path(leaf));
+        data.extend_from_slice(&keys.sign(leaf, &digest));
+        data.extend_from_slice(&keys.auth_path(leaf));
         data
     }
 
@@ -157,29 +231,46 @@ impl Vault {
         decimals: u8,
         token_program: &Address,
     ) -> Instruction {
+        self.transfer_token_hooked_ix(leaf, expiry, source, mint, destination, amount, decimals, token_program, &[])
+    }
+
+    /// `TransferToken` with Token-2022 transfer-hook accounts (in the order
+    /// `TransferChecked` expects them); each account and its writability is
+    /// signed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transfer_token_hooked_ix(
+        &self,
+        leaf: u32,
+        expiry: u64,
+        source: &Address,
+        mint: &Address,
+        destination: &Address,
+        amount: u64,
+        decimals: u8,
+        token_program: &Address,
+        hooks: &[AccountMeta],
+    ) -> Instruction {
         let mut args = amount.to_le_bytes().to_vec();
         args.push(decimals);
-        let body: [&[u8]; 5] = [
-            token_program.as_array(),
-            source.as_array(),
-            mint.as_array(),
-            destination.as_array(),
-            &args,
-        ];
+        if !hooks.is_empty() {
+            args.push(hooks.len() as u8);
+            args.extend(hooks.iter().map(|m| m.is_writable as u8));
+        }
+        let mut body: Vec<&[u8]> =
+            vec![token_program.as_array(), source.as_array(), mint.as_array(), destination.as_array(), &args];
+        body.extend(hooks.iter().map(|m| m.pubkey.as_array().as_slice()));
         let mut data = self.auth_header(TAG_TRANSFER_TOKEN, leaf, expiry, &body);
         data.extend_from_slice(&args);
-        Instruction {
-            program_id: PROGRAM_ID,
-            accounts: vec![
-                AccountMeta::new(self.state, false),
-                AccountMeta::new_readonly(self.wallet, false),
-                AccountMeta::new(*source, false),
-                AccountMeta::new_readonly(*mint, false),
-                AccountMeta::new(*destination, false),
-                AccountMeta::new_readonly(*token_program, false),
-            ],
-            data,
-        }
+        let mut accounts = vec![
+            AccountMeta::new(self.state, false),
+            AccountMeta::new_readonly(self.wallet, false),
+            AccountMeta::new(*source, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new(*destination, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ];
+        accounts.extend(hooks.iter().map(|m| AccountMeta { is_signer: false, ..m.clone() }));
+        Instruction { program_id: PROGRAM_ID, accounts, data }
     }
 
     /// Wrap an arbitrary instruction so it executes with the wallet PDA as signer.
@@ -219,19 +310,81 @@ impl Vault {
         Instruction { program_id: PROGRAM_ID, accounts, data }
     }
 
-    /// Build a rotation to the next tree generation and return it with the new keys.
+    /// Stage a rotation to the next tree generation (`RotateRoot`, step 1)
+    /// and return it with the new keys.
     pub fn rotate_root_ix(&self, leaf: u32, expiry: u64) -> (Instruction, XmssKeypair) {
         let next = XmssKeypair::from_master_seed(&self.master, self.keys.epoch + 1, PROGRAM_ID.as_array());
-        let mut args = next.root().to_vec();
-        args.extend_from_slice(&next.pub_seed);
+        (self.stage_tree_ix(leaf, expiry, &next.root(), &next.pub_seed), next)
+    }
+
+    /// `RotateRoot` staging an arbitrary tree (used to test bad roots).
+    pub fn stage_tree_ix(&self, leaf: u32, expiry: u64, root: &[u8; N], pub_seed: &[u8; N]) -> Instruction {
+        let mut args = root.to_vec();
+        args.extend_from_slice(pub_seed);
         let mut data = self.auth_header(TAG_ROTATE_ROOT, leaf, expiry, &[&args]);
         data.extend_from_slice(&args);
-        let ix = Instruction {
+        Instruction {
             program_id: PROGRAM_ID,
-            accounts: vec![AccountMeta::new(self.state, false)],
+            accounts: vec![
+                AccountMeta::new(self.state, false),
+                AccountMeta::new(self.pending, false),
+                AccountMeta::new(self.wallet, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+            ],
             data,
+        }
+    }
+
+    /// `ConfirmRotation` (step 2): signed by `leaf` of the staged tree `next`,
+    /// over the current tree's `root || pub_seed`.
+    pub fn confirm_rotation_ix(&self, next: &XmssKeypair, leaf: u32, expiry: u64) -> Instruction {
+        let root = self.keys.root();
+        let data = self.auth_header_with(next, TAG_CONFIRM_ROTATION, leaf, expiry, &[&root, &self.keys.pub_seed]);
+        Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![
+                AccountMeta::new(self.state, false),
+                AccountMeta::new(self.pending, false),
+                AccountMeta::new(self.wallet, false),
+            ],
+            data,
+        }
+    }
+
+    /// Both rotation steps, sent as two transactions; installs the new keys.
+    /// `guardian` co-signs both when hybrid mode is on.
+    pub fn rotate(
+        &mut self,
+        svm: &mut LiteSVM,
+        payer: &Keypair,
+        leaf: u32,
+        guardian: Option<&Keypair>,
+    ) -> Result<(Landed, Landed), FailedTransactionMetadata> {
+        let (stage, next) = self.rotate_root_ix(leaf, 0);
+        let confirm = self.confirm_rotation_ix(&next, 0, 0);
+        let (stage, confirm, extra): (Instruction, Instruction, Vec<&Keypair>) = match guardian {
+            Some(g) => (with_signer(stage, &g.pubkey()), with_signer(confirm, &g.pubkey()), vec![g]),
+            None => (stage, confirm, vec![]),
         };
-        (ix, next)
+        let extra: Vec<&Keypair> = extra.into_iter().filter(|k| k.pubkey() != payer.pubkey()).collect();
+        let a = send_with_signers(svm, payer, &[stage], &extra)?;
+        let b = send_with_signers(svm, payer, &[confirm], &extra)?;
+        self.keys = next;
+        Ok((a, b))
+    }
+
+    /// `RevokeLeaves`: burn every leaf in `mask`, signed by `leaf`.
+    pub fn revoke_leaves_ix(&self, leaf: u32, expiry: u64, mask: u64) -> Instruction {
+        let args = mask.to_le_bytes();
+        let mut data = self.auth_header(TAG_REVOKE_LEAVES, leaf, expiry, &[&args]);
+        data.extend_from_slice(&args);
+        Instruction { program_id: PROGRAM_ID, accounts: vec![AccountMeta::new(self.state, false)], data }
+    }
+
+    /// `GuardianEscape`: PQ-only, signed over the current guardian.
+    pub fn guardian_escape_ix(&self, leaf: u32, expiry: u64, guardian: &Address) -> Instruction {
+        let data = self.auth_header(TAG_GUARDIAN_ESCAPE, leaf, expiry, &[guardian.as_array()]);
+        Instruction { program_id: PROGRAM_ID, accounts: vec![AccountMeta::new(self.state, false)], data }
     }
 
     /// Enable, change or (with `[0; 32]`) disable hybrid mode. Signer
@@ -253,13 +406,15 @@ pub fn with_signer(mut ix: Instruction, signer: &Address) -> Instruction {
 /// Decoded vault state account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateView {
+    pub version: u8,
     pub epoch: u32,
     pub spent: u64,
     pub actions: u64,
-    pub vault_id: [u8; 32],
-    pub root: [u8; 16],
-    pub pub_seed: [u8; 16],
+    pub vault_id: [u8; VAULT_ID_BYTES],
+    pub root: [u8; N],
+    pub pub_seed: [u8; N],
     pub guardian: [u8; 32],
+    pub escape_after: u64,
 }
 
 pub fn read_state(svm: &LiteSVM, state: &Address) -> StateView {
@@ -268,16 +423,24 @@ pub fn read_state(svm: &LiteSVM, state: &Address) -> StateView {
     let d = &acc.data;
     assert_eq!(d.len(), STATE_LEN);
     assert_eq!(d[0], 0x50);
-    assert_eq!(d[1], 2, "state version");
+    let root_at = 24 + VAULT_ID_BYTES;
+    let guardian_at = root_at + 2 * N;
     StateView {
+        version: d[1],
         epoch: u32::from_le_bytes(d[4..8].try_into().unwrap()),
         spent: u64::from_le_bytes(d[8..16].try_into().unwrap()),
         actions: u64::from_le_bytes(d[16..24].try_into().unwrap()),
-        vault_id: d[24..56].try_into().unwrap(),
-        root: d[56..72].try_into().unwrap(),
-        pub_seed: d[72..88].try_into().unwrap(),
-        guardian: d[88..120].try_into().unwrap(),
+        vault_id: d[24..root_at].try_into().unwrap(),
+        root: d[root_at..root_at + N].try_into().unwrap(),
+        pub_seed: d[root_at + N..guardian_at].try_into().unwrap(),
+        guardian: d[guardian_at..guardian_at + 32].try_into().unwrap(),
+        escape_after: u64::from_le_bytes(d[guardian_at + 32..guardian_at + 40].try_into().unwrap()),
     }
+}
+
+/// Current slot of the LiteSVM clock.
+pub fn slot(svm: &LiteSVM) -> u64 {
+    svm.get_sysvar::<solana_clock::Clock>().slot
 }
 
 /// Serialized size of a legacy transaction on the wire.
@@ -332,12 +495,89 @@ pub fn send_meta(
     let tx = Transaction::new_signed_with_payer(ixs, Some(&payer.pubkey()), &signers, svm.latest_blockhash());
     let tx_bytes = tx_size(&tx);
     assert!(tx_bytes <= 1232, "transaction is {tx_bytes} bytes, above the 1232-byte packet limit");
-    let meta = svm.send_transaction(tx)?;
-    // Each test transaction gets a fresh blockhash so identical retries are
-    // not deduplicated by the runtime: replay protection must come from the
-    // program's bitmask, not from the signature cache.
+    let res = svm.send_transaction(tx);
+    // Each test transaction gets a fresh blockhash, failed or not, so identical
+    // retries are not deduplicated by the runtime: replay protection must come
+    // from the program's bitmask, not from the signature cache.
     svm.expire_blockhash();
+    let meta = res?;
     Ok((Landed { compute_units: meta.compute_units_consumed, tx_bytes }, meta))
+}
+
+/// Size limit of a v1 transaction (SIMD-0385).
+pub const V1_PACKET_LIMIT: usize = 4096;
+/// Loaded-accounts-data-size limit requested by v1 transactions. Without
+/// config bit 3, SIMD-0385 caps loaded account data at 32 KiB, which the
+/// 46.8 KB program alone exceeds (`MaxLoadedAccountsDataSizeExceeded`).
+/// 4 MiB also covers Token-2022, the largest program the tests load.
+pub const V1_LOADED_ACCOUNTS_LIMIT: u32 = 4 * 1024 * 1024;
+/// Compute-unit limit requested by v1 transactions. SIMD-0385: "If bit 2 is
+/// not set, the requested compute-unit-limit is 0", and Compute Budget
+/// instructions are ignored in v1, so it must be set in the config mask.
+pub const V1_COMPUTE_UNIT_LIMIT: u32 = 400_000;
+
+/// Send `ixs` as one v1 transaction (SIMD-0385: up to 4,096 bytes, no
+/// lookup tables). Returns the wire size: the serialized v1 message (with its
+/// version byte) plus 64 bytes per signature.
+pub fn send_v1(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    ixs: &[Instruction],
+    extra: &[&Keypair],
+) -> Result<(Landed, TransactionMetadata), FailedTransactionMetadata> {
+    send_v1_cu(svm, payer, ixs, extra, V1_COMPUTE_UNIT_LIMIT)
+}
+
+/// [`send_v1`] with an explicit compute-unit limit (at most 1,400,000).
+pub fn send_v1_cu(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    ixs: &[Instruction],
+    extra: &[&Keypair],
+    cu_limit: u32,
+) -> Result<(Landed, TransactionMetadata), FailedTransactionMetadata> {
+    use solana_message::{v1, VersionedMessage};
+    use solana_transaction::versioned::VersionedTransaction;
+    let mut signers: Vec<&Keypair> = vec![payer];
+    signers.extend_from_slice(extra);
+    let msg = v1::Message::try_compile_with_config(
+        &payer.pubkey(),
+        ixs,
+        svm.latest_blockhash(),
+        v1::TransactionConfig::empty()
+            .with_compute_unit_limit(cu_limit)
+            .with_loaded_accounts_data_size_limit(V1_LOADED_ACCOUNTS_LIMIT),
+    )
+    .expect("compile v1 message");
+    let sigs = msg.header.num_required_signatures as usize;
+    let tx_bytes = msg.serialize().len() + 64 * sigs;
+    assert!(tx_bytes <= V1_PACKET_LIMIT, "v1 transaction is {tx_bytes} bytes, above {V1_PACKET_LIMIT}");
+    let tx = VersionedTransaction::try_new(VersionedMessage::V1(msg), &signers).expect("sign v1");
+    let res = svm.send_transaction(tx);
+    svm.expire_blockhash();
+    let meta = res?;
+    Ok((Landed { compute_units: meta.compute_units_consumed, tx_bytes }, meta))
+}
+
+/// Wire size `ixs` would have as one v1 transaction from `payer` (one
+/// signature), without sending it.
+pub fn v1_size(payer: &Address, ixs: &[Instruction]) -> usize {
+    use solana_message::v1;
+    let msg = v1::Message::try_compile_with_config(
+        payer,
+        ixs,
+        Default::default(),
+        v1::TransactionConfig::empty()
+            .with_compute_unit_limit(V1_COMPUTE_UNIT_LIMIT)
+            .with_loaded_accounts_data_size_limit(V1_LOADED_ACCOUNTS_LIMIT),
+    )
+    .expect("compile v1 message");
+    msg.serialize().len() + 64 * msg.header.num_required_signatures as usize
+}
+
+/// Assert a failed v1 transaction carries `Custom(code)`.
+pub fn assert_custom_v1(res: Result<(Landed, TransactionMetadata), FailedTransactionMetadata>, code: u32) {
+    assert_custom(res.map(|(l, _)| l), code)
 }
 
 /// Assert a failed transaction carries `Custom(code)`.
@@ -382,7 +622,7 @@ pub mod loader_v3 {
     /// Create a buffer, write `elf` into it with `authority` (an Ed25519
     /// key) and return the buffer address.
     pub fn write_buffer(svm: &mut LiteSVM, payer: &Keypair, authority: &Keypair, elf: &[u8]) -> Address {
-        let buffer = Keypair::new();
+        let buffer = next_det_keypair();
         let len = BUFFER_META + elf.len();
         let lamports = svm.minimum_balance_for_rent_exemption(len);
         let init = Instruction {
@@ -486,5 +726,152 @@ pub mod loader_v3 {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../target/deploy/governed_demo_{release}.so"));
         std::fs::read(&path).unwrap_or_else(|_| panic!("build {} first (scripts/build-program.sh)", path.display()))
+    }
+}
+
+/// Token-2022 fixtures: a mint with the `TransferHook` extension, built from
+/// raw instructions so every address is deterministic.
+pub mod token2022 {
+    use super::*;
+
+    pub const TOKEN_2022: Address = Address::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+    pub const ATA_PROGRAM: Address = Address::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    /// `sha256("spl-transfer-hook-interface:execute")[..8]`.
+    const EXECUTE_DISCRIMINATOR: [u8; 8] = [105, 37, 101, 197, 75, 251, 102, 26];
+    /// Base mint (82 B) padded to 165, + account type (1) + TLV header (4) +
+    /// `TransferHook` value (authority 32 + program id 32).
+    const MINT_WITH_HOOK_LEN: usize = 165 + 1 + 4 + 64;
+
+    pub fn hook_so() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy/test_transfer_hook.so")
+    }
+
+    pub fn ata(owner: &Address, mint: &Address) -> Address {
+        Address::find_program_address(&[owner.as_ref(), TOKEN_2022.as_ref(), mint.as_ref()], &ATA_PROGRAM).0
+    }
+
+    pub fn create_ata_ix(payer: &Address, owner: &Address, mint: &Address) -> Instruction {
+        Instruction {
+            program_id: ATA_PROGRAM,
+            accounts: vec![
+                AccountMeta::new(*payer, true),
+                AccountMeta::new(ata(owner, mint), false),
+                AccountMeta::new_readonly(*owner, false),
+                AccountMeta::new_readonly(*mint, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+                AccountMeta::new_readonly(TOKEN_2022, false),
+            ],
+            data: vec![1], // CreateIdempotent
+        }
+    }
+
+    /// `ExtraAccountMetaList` TLV with one fixed, writable extra account.
+    pub fn validation_data(extra: &Address) -> Vec<u8> {
+        let mut meta = vec![0u8]; // discriminator 0: fixed address
+        meta.extend_from_slice(extra.as_ref());
+        meta.push(0); // is_signer
+        meta.push(1); // is_writable
+        let mut value = 1u32.to_le_bytes().to_vec(); // PodSlice count
+        value.extend_from_slice(&meta);
+        let mut tlv = EXECUTE_DISCRIMINATOR.to_vec();
+        tlv.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        tlv.extend_from_slice(&value);
+        tlv
+    }
+
+    pub struct Hooked {
+        pub vault: Vault,
+        pub mint: Address,
+        pub source: Address,
+        pub destination: Address,
+        pub counter: Address,
+        pub hooks: Vec<AccountMeta>,
+    }
+
+    /// A PQ wallet (seed `seed`) holding tokens of a Token-2022 mint whose
+    /// transfer hook is `programs/test-transfer-hook`.
+    pub fn setup_hooked(svm: &mut litesvm::LiteSVM, payer: &Keypair, seed: u8) -> Hooked {
+        let hook_program = det_keypair(50).pubkey();
+        if svm.get_account(&hook_program).is_none() {
+            svm.add_program_from_file(hook_program, hook_so()).expect("build test-transfer-hook (scripts/build-program.sh)");
+        }
+        let vault = Vault::new([seed; 32]);
+        send(svm, payer, &[vault.initialize_ix(&payer.pubkey())]).unwrap();
+        svm.airdrop(&vault.wallet, 1_000_000_000).unwrap();
+
+        let mint_kp = det_keypair(seed.wrapping_add(51));
+        let mint = mint_kp.pubkey();
+        let lamports = svm.minimum_balance_for_rent_exemption(MINT_WITH_HOOK_LEN);
+        let mut create = 0u32.to_le_bytes().to_vec();
+        create.extend_from_slice(&lamports.to_le_bytes());
+        create.extend_from_slice(&(MINT_WITH_HOOK_LEN as u64).to_le_bytes());
+        create.extend_from_slice(TOKEN_2022.as_ref());
+        let create = Instruction {
+            program_id: SYSTEM_PROGRAM,
+            accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(mint, true)],
+            data: create,
+        };
+        // TransferHookExtension (36) / Initialize (0): authority, program id.
+        let mut init_hook = vec![36u8, 0];
+        init_hook.extend_from_slice(payer.pubkey().as_ref());
+        init_hook.extend_from_slice(hook_program.as_ref());
+        let init_hook = Instruction { program_id: TOKEN_2022, accounts: vec![AccountMeta::new(mint, false)], data: init_hook };
+        // InitializeMint2 (20): decimals, mint authority, no freeze authority.
+        let mut init_mint = vec![20u8, 6];
+        init_mint.extend_from_slice(payer.pubkey().as_ref());
+        init_mint.push(0);
+        let init_mint = Instruction { program_id: TOKEN_2022, accounts: vec![AccountMeta::new(mint, false)], data: init_mint };
+        send_with_signers(svm, payer, &[create, init_hook, init_mint], &[&mint_kp]).expect("hooked mint");
+
+        let recipient = det_keypair(seed.wrapping_add(53)).pubkey();
+        send(svm, payer, &[create_ata_ix(&payer.pubkey(), &vault.wallet, &mint), create_ata_ix(&payer.pubkey(), &recipient, &mint)])
+            .expect("token accounts");
+        let source = ata(&vault.wallet, &mint);
+        let destination = ata(&recipient, &mint);
+        let mut mint_to = vec![7u8];
+        mint_to.extend_from_slice(&1_000_000u64.to_le_bytes());
+        let mint_to = Instruction {
+            program_id: TOKEN_2022,
+            accounts: vec![AccountMeta::new(mint, false), AccountMeta::new(source, false), AccountMeta::new_readonly(payer.pubkey(), true)],
+            data: mint_to,
+        };
+        send(svm, payer, &[mint_to]).expect("mint to");
+
+        let counter = det_keypair(seed.wrapping_add(52)).pubkey();
+        svm.set_account(
+            counter,
+            solana_account::Account {
+                lamports: svm.minimum_balance_for_rent_exemption(8),
+                data: vec![0u8; 8],
+                owner: hook_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+        let validation = Address::find_program_address(&[b"extra-account-metas", mint.as_ref()], &hook_program).0;
+        let data = validation_data(&counter);
+        svm.set_account(
+            validation,
+            solana_account::Account {
+                lamports: svm.minimum_balance_for_rent_exemption(data.len()),
+                data,
+                owner: hook_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+        let hooks = vec![
+            AccountMeta::new(counter, false),
+            AccountMeta::new_readonly(hook_program, false),
+            AccountMeta::new_readonly(validation, false),
+        ];
+        Hooked { vault, mint, source, destination, counter, hooks }
+    }
+
+    pub fn token_amount(svm: &litesvm::LiteSVM, account: &Address) -> u64 {
+        let d = svm.get_account(account).unwrap().data;
+        u64::from_le_bytes(d[64..72].try_into().unwrap())
     }
 }

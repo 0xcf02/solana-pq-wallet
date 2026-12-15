@@ -11,12 +11,24 @@ crate-type = ["cdylib", "lib"]
 
 [features]
 no-entrypoint = []
+# NIST category 3 build (n = 24): a separate deployment with its own program id.
+n24 = ["pq-xmss/n24"]
 
 [dependencies]
 pinocchio = { version = "0.12", default-features = false, features = ["cpi", "copy", "sha2"] }
 pinocchio-system = "0.7"
 pinocchio-token = "0.8"
 pq-xmss = { path = "../../crates/pq-xmss" }
+
+[target.'cfg(target_os = "solana")'.dependencies]
+solana-define-syscall = "5"
+
+# Host builds (tests, fuzzing) derive PDAs in software.
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+solana-address = { version = "2.8", features = ["curve25519"] }
+
+[dev-dependencies]
+proptest = "1"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

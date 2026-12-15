@@ -19,6 +19,7 @@
 
 ## Contents
 
+- [v0.4.0 addendum](#v040-addendum-2026-12-15-releasev040)
 1. [Executive summary](#1-executive-summary)
 2. [Scope](#2-scope)
 3. [Findings: Medium](#3-findings-medium)
@@ -63,7 +64,8 @@ operator) or a user-side precondition. Each one is analysed in section 3.
 Each test was also run against the code with its fix removed, and failed (Appendix A).
 
 **Safe to deploy?** The product is Devnet-only and experimental, which this review does not change.
-**Before any mainnet use**, move the program's upgrade authority (SR-06) behind PQ governance, add CI (SR-21) and
+**Before any mainnet use**, put the program's upgrade authority behind a threshold and a time lock, then freeze it
+(SR-06: on Devnet it has been behind PQ + Guardian governance since v0.4.0), add CI (SR-21, done in v0.4.0) and
 work through the Low findings of section 4 (the Medium findings SR-01 to SR-05 are mitigated in v0.3.1).
 
 ### Findings by severity and status
@@ -93,6 +95,44 @@ Findings that touch two layers are counted once, under the layer they are filed 
 findings of the review at `921c1ad`; the Medium findings of layers 3, 4 and 5 are mitigated in v0.3.1.
 
 ---
+
+## v0.4.0 addendum (2026-12-15, `release/v0.4.0`)
+
+Protocol v3 changes the program, so the review's statement that the program had no finding above severity 3
+is re-examined below. Ratings use the same 1-10 scale. This addendum is not a new review: it records the
+status of the findings above, re-rates those whose impact was understated, and lists what the v0.4.0 work
+found. Evidence is executable and runs in CI (`.github/workflows/ci.yml`).
+
+| ID | Finding | v0.3.1 | Re-rated | v0.4.0 status | Evidence |
+|---|---|---|---|---|---|
+| SR-10 | `expiry_slot = 0` never expires | 3 | **5**: an unlanded intent could land at any later time | **Fixed on chain**: expiry mandatory except `RotateRoot` / `ConfirmRotation` / `RevokeLeaves`, at most 1,512,000 slots ahead | `protocol_v3.rs::expiry_is_mandatory_and_bounded_off_rotation`; mutant killed |
+| SR-11 | `RotateRoot` without proof of possession | 3 | **6**: a client bug freezes the wallet for good | **Fixed on chain**: two-phase rotation, `ConfirmRotation` signed by the staged tree | `rotation_needs_proof_of_possession_of_the_new_tree`; mutant killed |
+| SR-56 (new) | A failed transaction rolls back its spent bit while its PQ signature stays public; it can land later, and re-signing the leaf enables a forgery (median 2^29 hashes, `docs/assurance/forgery-after-reuse.json`) | - | **6** | **Fixed**: `RevokeLeaves` burns any leaf on chain from any device; bounded expiry | `revoked_leaf_kills_a_leaked_signature`; SDK `exposedLeaves()` / `revokeLeaves()` |
+| SR-14 | Rotation retries: no lock, pending store optional | 3 | **5**: concurrent rotations can sign two digests on leaf 63 | **Fixed**: `rotateRoot` holds a lock and requires a pending store | `protocol-v3.test.ts` (SR-14) |
+| SR-16 | Leaf reservation not atomic across hosts | 3 | **6**: two hosts can sign two digests on one leaf | **Fixed** for stores with `compareAndSet`; single-host stores documented; leaks bounded by `RevokeLeaves` | `protocol-v3.test.ts` (SR-16 shows the lost update without CAS) |
+| SR-09 | Relayer counters per instance, check-then-charge | 4 | 4 | **Fixed**: atomic reserve / release, Redis REST store shared across instances, IPv6 /64 keys | `apps/web/test/rate-store.test.ts`; PoC mutant killed |
+| SR-06 | Program upgrade authority is one Ed25519 key | 4 (ack.) | **6** on Devnet, Critical on mainnet | **Mitigated on Devnet**: the authority of `PqV5…` is the PQ + Guardian wallet `E4tpG1EZ…HQoj` of the program itself (hybrid: XMSS + Ed25519 guardian), hand-off tx `3tTUu9ft…`. An Ed25519-only upgrade and a PQ signature without the guardian were both refused on chain, and a PQ + guardian self-upgrade to the identical ELF landed, after a full rehearsal on a copy. Residual: no time lock, and one maintainer holds both factors. A threshold with a time lock (Squads of PQ wallets) and a freeze remain the mainnet gate | `docs/DEVNET.md` (Program self-governance); `docs/pq-governance-evidence.json`; `docs/GOVERNANCE.md` |
+| SR-21 | No CI | 3 | 3 | **Fixed** | `.github/workflows/ci.yml` |
+| SR-24 | No fuzz / property tests | 3 | 3 | **Fixed** | `policy_props.rs`, `bitmask_model.rs`, `fuzz/`, `docs/assurance/` |
+| SR-26 | In-place upgrade strands state | 3 (ack.) | 3 | **Fixed for v2 → v3** (same layout, lazy relabel; v1 and unknown versions refused explicitly) | `v2_state_is_read_and_relabeled_v3` |
+| SR-45 | `measure()` caps transaction version at 0 | 1 | 1 | **Fixed** (version 1 for v1) | `client.ts` |
+| SR-47 | No events on key transitions | 2 | 2 | **Fixed**: `sol_log_data` on stage, confirm, revoke, guardian set, escape | `key_management_transitions_emit_events` |
+| SR-50 | No verifiable build | 2 | 2 | **Fixed** (pinned rebuild from `git archive`, on-chain comparison; CI checks the hash on a clean runner) | `scripts/verify-build.sh` |
+| SR-01..05 | Medium findings (fixed in v0.3.1) | 5-6 | unchanged | **Executable PoCs**: each fix reverted makes its exploit test fail | `scripts/poc-check.mjs`, `docs/assurance/pocs.txt` |
+
+Found during the v0.4.0 work:
+
+- **Benchmark nondeterminism (Info).** The v0.3.1 benchmark signed to random destinations, so its published means
+  were one random draw (a rerun of the same ELF moved the SOL-transfer mean from 42,728 to 41,089 CU). Fixed:
+  seeded keys, pinned clock, ELF hash recorded, CI regenerates and compares.
+- **v1 defaults (design note).** SIMD-0385 defaults an unset v1 compute-unit limit to 0 and loaded-data limit to
+  32 KiB; every v1 transaction must set both. The SDK and relayer do.
+- **Program change surface.** New code paths (pending account creation from the wallet PDA, close and refund,
+  hook forwarding, escape timer) have no finding in the mutation, property and fuzz checks, but have not been
+  through an independent review; they are the first items of the audit scope in `docs/WHITEPAPER.md` §17.2.
+
+Unchanged open items include SR-07, SR-08, SR-12, SR-13, SR-15, SR-17 to SR-20, SR-22, SR-23, SR-25 and the
+Informational findings.
 
 ## 2. Scope
 
@@ -444,7 +484,7 @@ Show the hash on the approval screen.
 
 | ID | Sev | Layer | Location | Finding | Recommendation | Status |
 |---|---|---|---|---|---|---|
-| SR-06 | 4 | Program ops | `docs/deployment.json:5`; `packages/sdk/scripts/deploy-program.ts:170, 177, 215`; `README.md:636-638` | The Devnet program's own upgrade authority is a single Ed25519 key, which also pays deploy fees. Whoever holds it can replace the program and drain every vault (impact 8 on mainnet). | Before mainnet: hand the authority to a PQ wallet PDA in hybrid mode with a timelock (the `governed-demo` flow), then freeze. | **Acknowledged** (intentional during Devnet iteration, section 7) |
+| SR-06 | 4 | Program ops | `docs/deployment.json:5`; `packages/sdk/scripts/deploy-program.ts:170, 177, 215`; `README.md:636-638` | The Devnet program's own upgrade authority is a single Ed25519 key, which also pays deploy fees. Whoever holds it can replace the program and drain every vault (impact 8 on mainnet). | Before mainnet: hand the authority to a PQ wallet PDA in hybrid mode with a timelock (the `governed-demo` flow), then freeze. | **Mitigated** in v0.4.0 on Devnet: PQ + Guardian wallet of the program holds the authority (v0.4.0 addendum); time lock and freeze still open |
 | SR-07 | 4 | SDK | `packages/sdk/src/swap-fee.ts:196-235` | `checkJupiterBuild` checks the program id, fee bps, route length, the fee account's presence and size, but not slippage, amount, mints, minimum output or destination against the quote; it does not pin the fee account's position. | Compare every decoded field with the quote and pin the fee-account index. | Open |
 | SR-08 | 4 | Relayer | `apps/web/src/app/api/relay/route.ts:257-291` | The 0.02 SOL drip is limited per IP only (3 per hour), with a check-then-send race and no global or per-wallet budget. A wallet can move the drip out with a sponsored transfer and be dripped again until the 0.5 SOL floor. | A global drip budget; at most one drip per wallet per day; reserve before awaiting. | Open |
 | SR-09 | 4 | Relayer | `route.ts:74`, `:113`, `:191-218` | The rate limits live in memory per serverless instance and are checked before the awaits but charged after, so concurrent requests overshoot. One transaction with 6 `Initialize` passes a cap of 3. IPv6 is not grouped by /64, and `x-forwarded-for` is trusted. The global caps let one client lock out everyone for an hour. | A shared atomic store (for example, KV); reserve before awaiting; compare `count + inits > max`; per-/64 keys. | Open |
@@ -530,7 +570,7 @@ These are deliberate choices, recorded so they are not mistaken for oversights.
 
 | Trade-off | Rationale | Where |
 |---|---|---|
-| **The Devnet program's upgrade authority is held by a single Ed25519 key** | Avoids a circular lock-out while the program is still being iterated on Devnet: if the program's own PQ wallet governed its upgrades, a bug in a new version could make further upgrades impossible. The PQ-governed upgrade path is shown separately on `governed-demo`. The authority must move behind PQ governance, and the program must then be frozen, before mainnet (SR-06). | `docs/deployment.json`, `README.md` section 8 and 16 |
+| **The Devnet program governs its own upgrades (since v0.4.0)** | The circular lock-out this trade-off used to avoid is bounded instead: the path was rehearsed on a copy of the same ELF before the hand-off, every upgrade proposal must pass the full suite first, and PQ + guardian can hand the authority back to an Ed25519 key (rehearsed). Until v0.4.0 a single Ed25519 key held the authority (SR-06). A threshold with a time lock, then a freeze, before mainnet. | `docs/deployment.json`, `docs/DEVNET.md`, `docs/GOVERNANCE.md` |
 | **n = 16 (128-bit hashes), w = 16, h = 6** | NIST security category 1, as SLH-DSA-128: about 2^64 quantum (Grover) queries for a preimage. Fits one 1,232-byte transaction. Category 3/5 needs larger transactions (roadmap). | `crates/pq-xmss/src/lib.rs:37-45`, `README.md` section 4-5 |
 | **64 one-time keys per tree, leaf 63 reserved for `RotateRoot`** | The spent bitmask fits a `u64`. Reserving leaf 63 for rotation (`mod.rs:103-105`) means a tree can never be exhausted without a successor. | `programs/pq-wallet/src/instructions/mod.rs` |
 | **One active device per seed** | Leaf state is device-local until encrypted leaf-state sync ships. SR-01 refines the restore guidance. | `README.md:624-627` |
@@ -611,14 +651,14 @@ Rated 0-4 (0 absent, 1 ad hoc, 2 partial, 3 good, 4 strong), per the auditor-ski
 
 | # | Category | Score | Basis |
 |---|---|---|---|
-| 1 | Access controls | 3 | Every action needs a PQ signature over every byte; optional guardian; no admin key in the program. The deployment's upgrade key is single-signer on Devnet (SR-06) |
+| 1 | Access controls | 3 | Every action needs a PQ signature over every byte; optional guardian; no admin key in the program. Since v0.4.0 the Devnet upgrade authority is a PQ + Guardian wallet, no longer a single Ed25519 key (SR-06) |
 | 2 | Arithmetic | 3 | Minimal arithmetic; `checked_add` / `saturating_add` where it matters; client-side u64 range checks missing (SR-32) |
 | 3 | Account and type safety | 3 | Owner, length, discriminator and version checks; canonical bumps; digest binds state and wallet |
 | 4 | Input validation | 3 | Exact-fit parsers, flag masks, account cap; relayer policy gaps (SR-03, mitigated in v0.3.1) |
 | 5 | Testing | 2 | At review: 34 Rust, 39 SDK and 23 web tests plus parity vectors. v0.3.1 adds 18 regression tests (52 SDK, 28 web). No CI (SR-21); edge cases missing (SR-24) |
 | 6 | Fuzzing and property tests | 1 | Invariants documented, but no fuzz or property tests |
 | 7 | Error handling and DoS resilience | 3 | No `unwrap` on attacker input in the program; relayer rate limits are per instance (SR-09) |
-| 8 | Upgradeability and governance | 1 | Devnet upgrade authority is a single Ed25519 key (Acknowledged, SR-06); PQ governance shown on `governed-demo`; no timelock |
+| 8 | Upgradeability and governance | 2 | v0.4.0: Devnet upgrade authority is a PQ + Guardian wallet of the program (SR-06 mitigated, self-upgrade proven on chain); no time lock or threshold yet; was 1 with a single Ed25519 key |
 | 9 | Monitoring and incident response | 1 | No events, alerts, `SECURITY.md` or runbooks (SR-23, SR-47) |
 
 Categories scoring 1 or lower (6, 8 and 9) are prioritised in the roadmap below regardless of individual finding
@@ -633,7 +673,7 @@ severity.
 | 1. Medium, client key safety | SR-01 (history scan before first signature; idempotent leaf-63 rotation; no silent memory tracker), SR-02 (verify relay replies; clear pending rotation only after the epoch advances) | **Done in v0.3.1** |
 | 2. Medium, relayer and governance | SR-03 (bind buffer authority to a PQ wallet; lamport budget; balance-delta check), SR-05 (ELF hash in `upgrade()`), SR-04 (refuse setup instructions that touch the burner) | **Done in v0.3.1** (the relayer change takes effect at its next deployment) |
 | 3. Maturity gaps | CI with tests, clippy and audits (SR-21); fuzz/property tests (SR-24); `SECURITY.md`, runbooks, alerts and on-chain logs (SR-23, SR-47) | Within two weeks |
-| 4. Mainnet gate | Move the program's upgrade authority to PQ governance with a timelock, then freeze (SR-06); verifiable build (SR-50); signed extension releases (SR-25); migration path (SR-26) | Before mainnet |
+| 4. Mainnet gate | Add a threshold and a time lock to the PQ governance that holds the upgrade authority since v0.4.0, then freeze (SR-06); verifiable build (SR-50); signed extension releases (SR-25); migration path (SR-26) | Before mainnet |
 | 5. Low and Informational | Remaining items in sections 4 and 5 | Next sprints / backlog |
 
 ---
@@ -689,7 +729,7 @@ severity.
 | Checklist / vector group | Scope | Coverage |
 |---|---|---|
 | 01 Account validation | IN-SCOPE | 90 items: 39 PASS, 0 FAIL, 51 N/A (Anchor-only) |
-| 02 Access control | IN-SCOPE | 55 items: 24 PASS, 1 FAIL (SR-06, upgrade key), 2 PARTIAL, 28 N/A |
+| 02 Access control | IN-SCOPE | 55 items: 24 PASS, 1 FAIL (SR-06, upgrade key; mitigated on Devnet in v0.4.0), 2 PARTIAL, 28 N/A |
 | 03 Arithmetic safety | IN-SCOPE | 63 items: 18 PASS, 0 FAIL, 45 N/A |
 | 04 CPI and PDA | IN-SCOPE | 70 items: 30 PASS, 0 FAIL, 2 PARTIAL (SR-46), 38 N/A |
 | 05 State machine | IN-SCOPE | 74 items: 21 PASS, 1 FAIL (SR-48), 2 PARTIAL, 50 N/A |

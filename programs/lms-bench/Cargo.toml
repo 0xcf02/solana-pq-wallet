@@ -1,0 +1,22 @@
+[package]
+name = "lms-bench"
+description = "Benchmark-only program: verifies one HSS/LMS signature with lms-verify (sol_sha256) to measure on-chain cost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false }
+lms-verify = { path = "../../crates/lms-verify" }
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(target_os, values("solana"))']

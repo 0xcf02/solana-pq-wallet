@@ -1,0 +1,21 @@
+[package]
+name = "test-transfer-hook"
+description = "Test-only Token-2022 transfer hook: counts transfers in a writable extra account (exercises TransferToken hook accounts)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false }
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(target_os, values("solana"))']

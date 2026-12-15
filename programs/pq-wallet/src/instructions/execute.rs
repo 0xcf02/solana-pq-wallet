@@ -20,11 +20,11 @@
 //! data) is covered by the signature, so a relayer cannot swap accounts or
 //! escalate privileges.
 
-use super::{authorize, check_wallet, split_auth};
-use crate::{error::VaultError, tag, WALLET_SEED};
+use super::{authorize, check_wallet, split_auth, Tree};
+use crate::{error::VaultError, signer_seeds, tag, WALLET_SEED};
 use core::{mem::MaybeUninit, slice::from_raw_parts};
 use pinocchio::{
-    cpi::{invoke_signed_with_bounds, Seed, Signer},
+    cpi::{invoke_signed_with_bounds, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
     AccountView, Address, ProgramResult,
@@ -36,28 +36,47 @@ pub const MAX_EXEC_ACCOUNTS: usize = 16;
 const FLAG_WRITABLE: u8 = 0b01;
 const FLAG_SIGNER: u8 = 0b10;
 
+/// Parsed `Execute` arguments.
+pub struct ExecArgs<'a> {
+    /// `n` as sent (one byte), signed as part of the body.
+    pub n_byte: &'a [u8],
+    pub flags: &'a [u8],
+    /// `data_len` as sent (u16 le), signed as part of the body.
+    pub len_bytes: &'a [u8],
+    pub cpi_data: &'a [u8],
+}
+
+/// Parse `n || flags[n] || data_len (u16 le) || data` with an exact fit.
+/// Pure, so the fuzz target reaches the same code the program runs.
+pub fn parse_args(args: &[u8]) -> Result<ExecArgs<'_>, VaultError> {
+    let (&n, rest) = args.split_first().ok_or(VaultError::InvalidInstruction)?;
+    let n = n as usize;
+    if n > MAX_EXEC_ACCOUNTS {
+        return Err(VaultError::TooManyAccounts);
+    }
+    if rest.len() < n + 2 {
+        return Err(VaultError::InvalidInstruction);
+    }
+    let (flags, rest) = rest.split_at(n);
+    let (len_bytes, cpi_data) = rest.split_at(2);
+    if cpi_data.len() != u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize {
+        return Err(VaultError::InvalidInstruction);
+    }
+    if flags.iter().any(|f| f & !(FLAG_WRITABLE | FLAG_SIGNER) != 0) {
+        return Err(VaultError::InvalidAccountFlags);
+    }
+    Ok(ExecArgs { n_byte: &args[..1], flags, len_bytes, cpi_data })
+}
+
 pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
     let [state, wallet, target, metas @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let (auth, args) = split_auth(data)?;
-
-    // Parse `n || flags || data_len || data` and require an exact fit.
-    let (&n, rest) = args.split_first().ok_or(VaultError::InvalidInstruction)?;
-    let n = n as usize;
-    if n > MAX_EXEC_ACCOUNTS {
-        return Err(VaultError::TooManyAccounts.into());
-    }
-    if metas.len() < n || rest.len() < n + 2 {
+    let ExecArgs { n_byte, flags, len_bytes, cpi_data } = parse_args(args)?;
+    let n = flags.len();
+    if metas.len() < n {
         return Err(VaultError::InvalidInstruction.into());
-    }
-    let (flags, rest) = rest.split_at(n);
-    let (len_bytes, cpi_data) = rest.split_at(2);
-    if cpi_data.len() != u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize {
-        return Err(VaultError::InvalidInstruction.into());
-    }
-    if flags.iter().any(|f| f & !(FLAG_WRITABLE | FLAG_SIGNER) != 0) {
-        return Err(VaultError::InvalidAccountFlags.into());
     }
     if target.address() == program_id {
         return Err(VaultError::SelfCpiForbidden.into());
@@ -67,7 +86,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     // Signed body.
     let mut body: [&[u8]; 4 + 2 * MAX_EXEC_ACCOUNTS] = [&[]; 4 + 2 * MAX_EXEC_ACCOUNTS];
     body[0] = target.address().as_array();
-    body[1] = &args[..1];
+    body[1] = n_byte;
     let mut k = 2;
     for i in 0..n {
         body[k] = metas[i].address().as_array();
@@ -78,7 +97,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     body[k + 1] = cpi_data;
     k += 2;
 
-    let ok = authorize(program_id, accounts, state, tag::EXECUTE, &auth, &body[..k])?;
+    let ok = authorize(program_id, accounts, state, tag::EXECUTE, &auth, &body[..k], Tree::Current)?;
     check_wallet(wallet, &ok)?;
 
     let mut ix_accounts =
@@ -98,6 +117,6 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     };
 
     let bump = [ok.wallet_bump];
-    let seeds = [Seed::from(WALLET_SEED), Seed::from(&ok.vault_id), Seed::from(&bump)];
+    let seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &bump);
     invoke_signed_with_bounds::<MAX_EXEC_ACCOUNTS, AccountView>(&ix, metas, &[Signer::from(&seeds)])
 }

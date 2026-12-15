@@ -29,6 +29,7 @@
  * off-chain metering headers (`METERING_HEADERS`), exposed as `telemetry`.
  */
 import { PublicKey, Transaction } from '@solana/web3.js';
+import { decodeTransaction, serializeTransaction, verifySignatures, type BuiltTransaction, type DecodedTransaction } from './tx-format.js';
 import { Buffer } from 'buffer';
 import bs58 from './bs58.js';
 import { bytesEqual } from './bytes.js';
@@ -38,6 +39,8 @@ import { decodeProgramError, PqWalletError } from './client.js';
 export interface TransactionSubmitter {
   readonly publicKey: PublicKey;
   submit(tx: Transaction): Promise<{ signature: string; raw: Uint8Array }>;
+  /** Any format (legacy, v0, v1): the submitter adds the fee-payer signature. */
+  submitBuilt?(tx: BuiltTransaction): Promise<{ signature: string; raw: Uint8Array }>;
 }
 
 export interface RelayInfo {
@@ -177,6 +180,20 @@ export class RelayFeePayer implements TransactionSubmitter {
     };
   }
 
+  /** Submit a legacy, v0 or v1 transaction (see `tx-format.ts`); same checks as `submit`. */
+  async submitBuilt(tx: BuiltTransaction): Promise<{ signature: string; raw: Uint8Array; telemetry?: PaymasterTelemetry }> {
+    if (!tx.signers[0]?.equals(this.publicKey)) throw new Error('transaction fee payer must be the relayer');
+    const { json: out, headers } = await call<{ signature: string; transaction: string }>(
+      this.fetchImpl,
+      this.url,
+      { transaction: Buffer.from(serializeTransaction(tx)).toString('base64') },
+      this.apiKey,
+    );
+    const raw = verifyBuiltRelayReply(tx, this.publicKey, out);
+    this.lastTelemetry = parsePaymasterTelemetry(headers);
+    return { signature: out.signature, raw, ...(this.lastTelemetry ? { telemetry: this.lastTelemetry } : {}) };
+  }
+
   /** Ask the relayer to send a little Devnet SOL to an initialized PQ wallet (state PDA + wallet PDA). */
   async drip(state: PublicKey, wallet: PublicKey): Promise<{ signature: string; lamports: number }> {
     const { json } = await call<{ signature: string; lamports: number }>(
@@ -227,5 +244,39 @@ export function verifyRelayReply(
   }
   if (!returned.verifySignatures(true)) bad('a signature is missing or does not verify');
   if (bs58.encode(fee!.signature!) !== reply.signature) bad('the reported signature is not this transaction\'s');
+  return raw;
+}
+
+/**
+ * `verifyRelayReply` for any transaction format: the reply must be the same
+ * format with a byte-identical message, the relayer's fee-payer signature
+ * first and valid, the client's signatures unchanged, every signature valid,
+ * and the reported signature equal to the fee-payer signature.
+ */
+export function verifyBuiltRelayReply(
+  submitted: BuiltTransaction,
+  relayer: PublicKey,
+  reply: { signature?: unknown; transaction?: unknown },
+): Uint8Array {
+  const bad = (why: string): never => {
+    throw new PqWalletError(`relay reply rejected: ${why}`, null);
+  };
+  if (typeof reply.signature !== 'string' || typeof reply.transaction !== 'string') bad('missing signature or transaction');
+  const raw = Uint8Array.from(Buffer.from(reply.transaction as string, 'base64'));
+  let returned: DecodedTransaction;
+  try {
+    returned = decodeTransaction(raw);
+  } catch {
+    return bad('the returned transaction does not deserialize');
+  }
+  if (returned.format !== submitted.format) bad('the relayer changed the transaction format');
+  if (!bytesEqual(returned.message, submitted.message)) bad('the relayer changed the transaction message');
+  if (!returned.signers[0]?.equals(relayer)) bad('the fee payer is not the relayer');
+  submitted.signatures.forEach((mine, i) => {
+    if (mine.every((b) => b === 0)) return;
+    if (!bytesEqual(returned.signatures[i] ?? new Uint8Array(0), mine)) bad(`the signature of ${submitted.signers[i]!.toBase58()} was altered`);
+  });
+  if (!verifySignatures(returned, true)) bad('a signature is missing or does not verify');
+  if (bs58.encode(returned.signatures[0]!) !== reply.signature) bad("the reported signature is not this transaction's");
   return raw;
 }

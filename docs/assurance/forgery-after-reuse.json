@@ -1,0 +1,19 @@
+{
+  "generator": "scripts/forgery-after-reuse.py",
+  "model": "two signatures on one leaf (n = 16, w = 16, 35 chains); forger grinds R, one digest hash per try",
+  "pairs": 20000,
+  "seed": 20261215,
+  "impossible": 0,
+  "log2WorkPercentiles": {
+    "p1": 14.17,
+    "p5": 16.26,
+    "p25": 20.02,
+    "median": 29.05,
+    "p75": 34.33,
+    "p95": 40.31,
+    "p99": 44.61
+  },
+  "log2WorkMin": 10.78,
+  "log2WorkMax": 53.99,
+  "log2WorkMean": 27.85
+}
