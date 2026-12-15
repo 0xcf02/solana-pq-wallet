@@ -1,14 +1,14 @@
 # Solana PQ Wallet: Business Plan
 
 **Post-quantum authority, treasury and wallet infrastructure for Solana.**
-Version 1.1, December 15, 2026. Applies to release `v0.3.0` (protocol v2, Devnet program
+Version 1.1, December 15, 2026. Applies to release `v0.3.1` (protocol v2, Devnet program
 `PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`).
 
 > **Status disclosure.** The product is experimental and live on Devnet only. It is **not externally audited by a
 > third-party firm**: security assurance is driven by structured Solana Audit Skill reviews (`auditor-skill`
 > methodology), with findings and fixes tracked publicly in the repository (the v0.2.1 P1-P4 hardening is the first
 > published round; the [December 15, 2026 Solana Audit Skill security review](SECURITY_REVIEW.md) found no Critical
-> or High issues and five open Medium findings, all off-chain). Every mainnet revenue line depends on the Phase 2 assurance work (further Solana Audit Skill
+> or High issues and five Medium findings, all off-chain and all mitigated in `v0.3.1` with regression tests). Every mainnet revenue line depends on the Phase 2 assurance work (further Solana Audit Skill
 > review rounds, formal verification of the leaf bitmask, a mainnet canary with deposit limits) described in the
 > [README roadmap](../README.md#17-institutional-production-roadmap). A third-party firm audit is optional and
 > would be client-funded or Foundation-grant-sponsored; the plan neither budgets for one nor waits for one. Competitor prices were

@@ -11,6 +11,13 @@
  * Merkle-Winternitz signature, and the relayer's own key is refused in any
  * instruction slot where it could be spent.
  *
+ * The relayer's reply is not trusted either (security review SR-02):
+ * `submit` accepts it only if the returned transaction carries exactly the
+ * submitted message, a valid fee-payer signature from the relayer key, the
+ * client's own signatures unchanged, and a reported signature that is that
+ * fee-payer signature. Confirmation is then polled from the client's own RPC
+ * connection, so a relayer cannot pass off another transaction as this one.
+ *
  * Wire protocol (JSON over HTTPS):
  *   GET  <url>                         -> RelayInfo
  *   POST <url> { transaction: base64 } -> { signature, transaction: base64 }
@@ -21,8 +28,10 @@
  * tier; without it the free public tier applies. Sponsored responses carry
  * off-chain metering headers (`METERING_HEADERS`), exposed as `telemetry`.
  */
-import { PublicKey, type Transaction } from '@solana/web3.js';
+import { PublicKey, Transaction } from '@solana/web3.js';
 import { Buffer } from 'buffer';
+import bs58 from './bs58.js';
+import { bytesEqual } from './bytes.js';
 import { decodeProgramError, PqWalletError } from './client.js';
 
 /** Something that adds the fee-payer signature and broadcasts. */
@@ -159,10 +168,11 @@ export class RelayFeePayer implements TransactionSubmitter {
       { transaction: Buffer.from(wire).toString('base64') },
       this.apiKey,
     );
+    const raw = verifyRelayReply(tx, this.publicKey, out);
     this.lastTelemetry = parsePaymasterTelemetry(headers);
     return {
       signature: out.signature,
-      raw: Uint8Array.from(Buffer.from(out.transaction, 'base64')),
+      raw,
       ...(this.lastTelemetry ? { telemetry: this.lastTelemetry } : {}),
     };
   }
@@ -177,4 +187,45 @@ export class RelayFeePayer implements TransactionSubmitter {
     );
     return json;
   }
+}
+
+/**
+ * Check a relayer's reply against the transaction the client submitted and
+ * return the signed wire bytes. Throws `PqWalletError` unless:
+ *
+ * - the returned transaction deserializes and its message is byte-identical
+ *   to the submitted one;
+ * - its first signature is the relayer's (the fee payer) and verifies;
+ * - every signature the client had already added is unchanged, and every
+ *   signature present verifies;
+ * - the reported signature is that fee-payer signature, i.e. the id of this
+ *   very transaction.
+ */
+export function verifyRelayReply(
+  submitted: Transaction,
+  relayer: PublicKey,
+  reply: { signature?: unknown; transaction?: unknown },
+): Uint8Array {
+  const bad = (why: string): never => {
+    throw new PqWalletError(`relay reply rejected: ${why}`, null);
+  };
+  if (typeof reply.signature !== 'string' || typeof reply.transaction !== 'string') bad('missing signature or transaction');
+  const raw = Uint8Array.from(Buffer.from(reply.transaction as string, 'base64'));
+  let returned: Transaction;
+  try {
+    returned = Transaction.from(raw);
+  } catch {
+    return bad('the returned transaction does not deserialize');
+  }
+  if (!bytesEqual(returned.serializeMessage(), submitted.serializeMessage())) bad('the relayer changed the transaction message');
+  const fee = returned.signatures[0];
+  if (!fee || !fee.publicKey.equals(relayer) || !fee.signature) bad('the fee-payer signature is missing');
+  for (const mine of submitted.signatures) {
+    if (!mine.signature) continue;
+    const theirs = returned.signatures.find((s) => s.publicKey.equals(mine.publicKey));
+    if (!theirs?.signature || !bytesEqual(theirs.signature, mine.signature)) bad(`the signature of ${mine.publicKey.toBase58()} was altered`);
+  }
+  if (!returned.verifySignatures(true)) bad('a signature is missing or does not verify');
+  if (bs58.encode(fee!.signature!) !== reply.signature) bad('the reported signature is not this transaction\'s');
+  return raw;
 }

@@ -23,11 +23,16 @@ export const LEAVES = 1 << HEIGHT;
 export const ROTATION_LEAF = LEAVES - 1;
 /**
  * Regular leaves kept free below the rotation leaf (61 and 62): regular
- * actions stop before them, so a rotation whose signed intent expired
- * without landing can still move to the next tree on a fresh leaf.
+ * actions stop before them, so a rotation can still move to the next tree
+ * if leaf 63 already carries a different signature (for example, a v0.3.0
+ * intent that expired without landing).
  */
 export const ROTATION_FALLBACK_LEAVES = 2;
-/** Validity of a signed `RotateRoot` intent: about 24 hours of 400 ms slots. */
+/**
+ * @deprecated Validity of a `RotateRoot` intent signed by SDK v0.3.0 (about
+ * 24 hours of 400 ms slots). Since v0.3.1 rotations are signed with expiry 0
+ * so every retry re-signs identical bytes; kept to recognise older intents.
+ */
 export const ROTATION_EXPIRY_SLOTS = 216_000;
 /** WOTS+ signature size in bytes. */
 export const SIG_BYTES = LEN * N;

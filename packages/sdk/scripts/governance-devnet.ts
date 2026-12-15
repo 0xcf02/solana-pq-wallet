@@ -36,6 +36,8 @@ import {
   PqWallet,
   PqWalletClient,
   randomBytes,
+  sha256v,
+  toHex,
   type SendResult,
 } from '../src/index.js';
 import {
@@ -223,7 +225,10 @@ async function main() {
   // The buffer's rent is refunded to the PQ treasury itself. (Were the
   // guardian listed as spill, its fee-payer signature would count as the
   // co-signature, which is the intended semantics.)
-  const upgrade = await gov.upgrade(program, buf2, wallet.address);
+  // The buffer is checked before anything is signed: its authority must be
+  // the PQ wallet and its SHA-256 must be the audited v2 ELF's.
+  const upgrade = await gov.upgrade(program, buf2, wallet.address, { expectedSha256: toHex(sha256v(v2)) });
+  console.log(`buffer SHA-256 ${upgrade.bufferSha256} (${upgrade.bufferElfBytes} bytes)`);
   record('PQ-signed upgrade v1 -> v2 (Execute(loader-v3 Upgrade), hybrid: XMSS + guardian)', upgrade);
   await sleep(2_000);
   await callProgram('Invoke governed-demo: logs v2', 'governed-demo v2');

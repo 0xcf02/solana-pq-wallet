@@ -16,6 +16,10 @@
  *
  * Leaf state is local to one device. A single seed must not be used
  * concurrently on several devices: they cannot see each other's attempts.
+ * When that local record is missing (new install, restored seed, cleared
+ * storage, a fresh in-memory tracker), the client rebuilds it from the
+ * chain before its first signature in a tree (`scanLeafExposures`), and
+ * records here that the scan is done.
  */
 import { ROTATION_LEAF } from './constants.js';
 import { isLeafSpent } from './state.js';
@@ -49,6 +53,14 @@ export interface LeafTracker {
   /** Persist (or clear, with `null`) the wallet's pending rotation intent. */
   savePendingRotation?(stateKey: string, intent: PendingIntent | null): Promise<void>;
   loadPendingRotation?(stateKey: string): Promise<PendingIntent | null>;
+  /**
+   * Whether this tracker's leaf record of tree `epoch` already includes the
+   * leaves found by the on-chain history scan. Kept in the same storage as
+   * the leaf record, so losing one loses the other and forces a new scan.
+   * Trackers without it are scanned once per client instance.
+   */
+  historySynced?(stateKey: string, epoch: number): Promise<boolean>;
+  markHistorySynced?(stateKey: string, epoch: number): Promise<void>;
 }
 
 /** Leaf state could not be read or persisted: nothing was signed. */
@@ -119,6 +131,7 @@ export async function reserveLeaf(
 export class MemoryLeafTracker implements LeafTracker {
   private readonly map = new Map<string, Set<number>>();
   private readonly pending = new Map<string, PendingIntent>();
+  private readonly synced = new Set<string>();
 
   async attempted(stateKey: string, epoch: number): Promise<number[]> {
     return [...(this.map.get(`${stateKey}:${epoch}`) ?? [])];
@@ -147,6 +160,12 @@ export class MemoryLeafTracker implements LeafTracker {
   async loadPendingRotation(stateKey: string): Promise<PendingIntent | null> {
     return this.pending.get(stateKey) ?? null;
   }
+  async historySynced(stateKey: string, epoch: number): Promise<boolean> {
+    return this.synced.has(`${stateKey}:${epoch}`);
+  }
+  async markHistorySynced(stateKey: string, epoch: number): Promise<void> {
+    this.synced.add(`${stateKey}:${epoch}`);
+  }
 }
 
 /** Minimal async key-value interface (localStorage, chrome.storage, AsyncStorage, SecureStore...). */
@@ -167,6 +186,10 @@ export class StorageLeafTracker implements LeafTracker {
 
   private pendingKey(stateKey: string): string {
     return `${this.prefix}pending-rotation:${stateKey}`;
+  }
+
+  private syncedKey(stateKey: string, epoch: number): string {
+    return `${this.prefix}history-synced:${stateKey}:${epoch}`;
   }
 
   private async read(stateKey: string, epoch: number): Promise<number[]> {
@@ -219,6 +242,14 @@ export class StorageLeafTracker implements LeafTracker {
   async loadPendingRotation(stateKey: string): Promise<PendingIntent | null> {
     const raw = await this.store.getItem(this.pendingKey(stateKey));
     return raw ? (JSON.parse(raw) as PendingIntent) : null;
+  }
+
+  async historySynced(stateKey: string, epoch: number): Promise<boolean> {
+    return (await this.store.getItem(this.syncedKey(stateKey, epoch))) === '1';
+  }
+
+  async markHistorySynced(stateKey: string, epoch: number): Promise<void> {
+    await this.writeVerified(this.syncedKey(stateKey, epoch), '1');
   }
 }
 

@@ -3,16 +3,33 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
-import { createAssociatedTokenAccountIdempotentInstruction, createTransferInstruction } from '@solana/spl-token';
+import {
+  createAssociatedTokenAccountIdempotentInstruction,
+  createAssociatedTokenAccountInstruction,
+  createTransferInstruction,
+  getAssociatedTokenAddressSync,
+} from '@solana/spl-token';
 import { Buffer } from 'buffer';
 import { PqWallet, PROGRAM_ID } from '@0xcf02/solana-pq';
-import { checkPolicy, initializeCount, isVersioned, LIMITS, LOADER_V3, PolicyError, walletStates } from '../src/lib/relay-policy';
+import {
+  checkPolicy,
+  checkRelayerOutflow,
+  initializeCount,
+  isVersioned,
+  LIMITS,
+  LOADER_V3,
+  PolicyError,
+  sponsoredRentLamports,
+  walletStates,
+} from '../src/lib/relay-policy';
 
 const relayer = Keypair.generate().publicKey;
 const wallet = PqWallet.fromMasterSeed(new Uint8Array(32).fill(5));
 const dest = Keypair.generate().publicKey;
 const rentFor = (space: number) => 890_880 + space * 6_960;
-const ctx = { relayer, pqProgram: PROGRAM_ID, rentFor };
+/** The route resolves state accounts on chain; here only `wallet` is initialized. */
+const walletOfState = (s: PublicKey) => (s.equals(wallet.state) ? wallet.address : null);
+const ctx = { relayer, pqProgram: PROGRAM_ID, rentFor, walletOfState };
 const tx = (...ixs: TransactionInstruction[]) =>
   new Transaction({ feePayer: relayer, blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 1 }).add(...ixs);
 const ok = (t: Transaction) => assert.doesNotThrow(() => checkPolicy(t, ctx));
@@ -60,14 +77,7 @@ test('governance buffers: small loader-v3 buffers at the rent minimum only', () 
   const buffer = Keypair.generate().publicKey;
   const create = (space: number, lamports: number, owner = LOADER_V3) =>
     SystemProgram.createAccount({ fromPubkey: relayer, newAccountPubkey: buffer, lamports, space, programId: owner });
-  const init = new TransactionInstruction({
-    programId: LOADER_V3,
-    keys: [
-      { pubkey: buffer, isSigner: false, isWritable: true },
-      { pubkey: wallet.address, isSigner: false, isWritable: false },
-    ],
-    data: Buffer.from([0, 0, 0, 0]),
-  });
+  const init = initBuffer(buffer, wallet.address, wallet.state);
   ok(tx(create(37, rentFor(37)), init));
   denied(tx(create(37, rentFor(37) + 1), init), /rent/);
   denied(tx(create(10_000, rentFor(10_000)), init), /too large/);
@@ -78,9 +88,90 @@ test('governance buffers: small loader-v3 buffers at the rent minimum only', () 
 
 test('associated token accounts: relayer only as rent payer', () => {
   const mint = Keypair.generate().publicKey;
-  const ata = new PublicKey(new Uint8Array(32).fill(9));
-  ok(tx(createAssociatedTokenAccountIdempotentInstruction(relayer, ata, dest, mint), wallet.initializeInstruction(relayer)));
+  const ata = getAssociatedTokenAddressSync(mint, dest, true);
+  const transfer = wallet.transferToken({ epoch: 0, leaf: 4, mint, destination: ata, amount: 1n, decimals: 0 }).instruction;
+  ok(tx(createAssociatedTokenAccountIdempotentInstruction(relayer, ata, dest, mint), transfer));
   denied(tx(createAssociatedTokenAccountIdempotentInstruction(relayer, ata, relayer, mint)), /rent payer/);
+});
+
+// ------------------------------------------------- SR-03 (security review)
+
+function initBuffer(buffer: PublicKey, authority: PublicKey, state?: PublicKey) {
+  return new TransactionInstruction({
+    programId: LOADER_V3,
+    keys: [
+      { pubkey: buffer, isSigner: false, isWritable: true },
+      { pubkey: authority, isSigner: false, isWritable: false },
+      ...(state ? [{ pubkey: state, isSigner: false, isWritable: false }] : []),
+    ],
+    data: Buffer.from([0, 0, 0, 0]),
+  });
+}
+const createBuffer = (buffer: PublicKey, space = 64) =>
+  SystemProgram.createAccount({ fromPubkey: relayer, newAccountPubkey: buffer, lamports: rentFor(space), space, programId: LOADER_V3 });
+
+test('SR-03: the rent-recovery transaction from the review (attacker buffer authority, four attacker ATAs) is refused', () => {
+  const attacker = Keypair.generate().publicKey;
+  const buffer = Keypair.generate().publicKey;
+  const atas = Array.from({ length: 4 }, () => {
+    const mint = Keypair.generate().publicKey;
+    return createAssociatedTokenAccountInstruction(relayer, getAssociatedTokenAddressSync(mint, attacker), attacker, mint);
+  });
+  denied(tx(createBuffer(buffer), initBuffer(buffer, attacker), ...atas), /buffer authority must be a PQ wallet PDA/);
+  // Each half on its own is refused as well.
+  denied(tx(createBuffer(buffer), initBuffer(buffer, attacker)), /PQ wallet PDA/);
+  denied(tx(wallet.transferSol({ epoch: 0, leaf: 9, destination: dest, lamports: 1n }).instruction, atas[0]!), /token account must belong to a PQ wallet/);
+});
+
+test('SR-03: a sponsored buffer authority must be a PQ wallet PDA, proven by its state account or a PQ action', () => {
+  const buffer = Keypair.generate().publicKey;
+  ok(tx(createBuffer(buffer), initBuffer(buffer, wallet.address, wallet.state)));
+  // A state account that is not this authority's (or not a PQ wallet at all).
+  const other = PqWallet.fromMasterSeed(new Uint8Array(32).fill(8));
+  denied(tx(createBuffer(buffer), initBuffer(buffer, other.address, wallet.state)), /PQ wallet PDA/);
+  denied(tx(createBuffer(buffer), initBuffer(buffer, other.address, other.state)), /PQ wallet PDA/);
+  denied(tx(createBuffer(buffer), initBuffer(buffer, wallet.address)), /PQ wallet PDA/);
+  // Proven by a PQ-signed action of that wallet in the same transaction.
+  const act = wallet.execute({ epoch: 0, leaf: 3, instruction: SystemProgram.transfer({ fromPubkey: wallet.address, toPubkey: dest, lamports: 1 }) });
+  ok(tx(createBuffer(buffer), initBuffer(buffer, wallet.address), act.instruction));
+});
+
+test('SR-03: every account the relayer funds must be initialized as a buffer in the same transaction', () => {
+  const buffer = Keypair.generate().publicKey;
+  const pq = wallet.transferSol({ epoch: 0, leaf: 10, destination: dest, lamports: 1n }).instruction;
+  // An uninitialized loader-v3 account can be closed by anyone, rent included.
+  denied(tx(createBuffer(buffer), pq), /must be initialized as a buffer/);
+  const elsewhere = Keypair.generate().publicKey;
+  denied(tx(createBuffer(buffer), initBuffer(elsewhere, wallet.address, wallet.state)), /must be initialized as a buffer/);
+});
+
+test('SR-03: sponsored token accounts only for an acting PQ wallet or the destination of its TransferToken', () => {
+  const mint = Keypair.generate().publicKey;
+  const attacker = Keypair.generate().publicKey;
+  const own = getAssociatedTokenAddressSync(mint, wallet.address, true);
+  const send = wallet.transferSol({ epoch: 0, leaf: 11, destination: dest, lamports: 1n }).instruction;
+  ok(tx(createAssociatedTokenAccountIdempotentInstruction(relayer, own, wallet.address, mint), send));
+  const theirs = getAssociatedTokenAddressSync(mint, attacker);
+  denied(tx(createAssociatedTokenAccountIdempotentInstruction(relayer, theirs, attacker, mint), send), /token account must belong/);
+  const pay = wallet.transferToken({ epoch: 0, leaf: 12, mint, destination: theirs, amount: 1n, decimals: 0 }).instruction;
+  ok(tx(createAssociatedTokenAccountIdempotentInstruction(relayer, theirs, attacker, mint), pay));
+  // An Initialize is not a PQ-signed action: it proves no wallet.
+  denied(tx(createAssociatedTokenAccountIdempotentInstruction(relayer, theirs, attacker, mint), wallet.initializeInstruction(relayer)), /token account/);
+});
+
+test('SR-03: the relayer may lose at most the fee plus the listed rent in simulation, and rent is counted', () => {
+  const buffer = Keypair.generate().publicKey;
+  const rent = sponsoredRentLamports(tx(createBuffer(buffer), initBuffer(buffer, wallet.address, wallet.state), wallet.initializeInstruction(relayer)), {
+    pqProgram: PROGRAM_ID,
+    stateRent: 1_000,
+    tokenAccountRent: 2_000,
+  });
+  assert.equal(rent, rentFor(64) + 1_000);
+  assert.equal(checkRelayerOutflow({ preLamports: 1_000_000, postLamports: 995_000, allowedLamports: 5_000 }), 5_000);
+  assert.throws(() => checkRelayerOutflow({ preLamports: 1_000_000, postLamports: 994_999, allowedLamports: 5_000 }), PolicyError);
+  assert.throws(() => checkRelayerOutflow({ preLamports: 1_000_000, postLamports: null, allowedLamports: 5_000 }), /did not report/);
+  const big = LIMITS.maxRelayerOutflowLamports + 1;
+  assert.throws(() => checkRelayerOutflow({ preLamports: big, postLamports: 0, allowedLamports: big }), /would take/);
 });
 
 test('versioned transactions are detected', () => {

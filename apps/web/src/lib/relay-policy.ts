@@ -10,6 +10,15 @@
  * short list of programs and instruction shapes, and refuses the relayer's
  * key in any position where a program could move its lamports, except the
  * bounded rent payments listed below.
+ *
+ * Rent the relayer pays must stay with a PQ wallet (security review SR-03):
+ * a sponsored loader-v3 buffer must be initialized in the same transaction
+ * with a PQ wallet PDA as its authority, and a sponsored associated token
+ * account must belong to a PQ wallet acting in the transaction or receive
+ * its PQ-signed `TransferToken`. Otherwise the requester could close those
+ * accounts and keep the rent. On top of that, the route charges all
+ * sponsored rent to lamport budgets and rejects any transaction whose
+ * simulated relayer balance drops by more than its fee plus that rent.
  */
 import { ComputeBudgetProgram, PublicKey, SystemProgram, Transaction, type TransactionInstruction } from '@solana/web3.js';
 
@@ -34,6 +43,8 @@ export const LIMITS = {
   /** Largest account the relayer may create (an empty loader-v3 buffer is 37 bytes). */
   maxCreatedAccountSpace: 64,
   pqWalletTags: [0, 1, 2, 3, 4, 5],
+  /** Most lamports one sponsored transaction may take from the relayer (fees and rent together). */
+  maxRelayerOutflowLamports: 10_000_000,
 };
 
 /** Sponsorship budgets enforced by the route (per server instance, in memory). */
@@ -48,17 +59,21 @@ export const CAPS = {
   initializeGlobal: { max: 60, windowMs: 60 * 60_000 },
   /** Sponsored transactions, all clients together. */
   txGlobal: { max: 600, windowMs: 60 * 60_000 },
+  /** Lamports of rent the relayer funds (state accounts, buffers, token accounts) per client IP. */
+  rentLamportsPerIp: { max: 20_000_000, windowMs: 60 * 60_000 },
+  /** Lamports of rent the relayer funds, all clients together. */
+  rentLamportsGlobal: { max: 250_000_000, windowMs: 60 * 60_000 },
 };
 
 export const POLICY_SUMMARY = [
   'Fee payer must be the relayer; legacy transactions only; at most 3 signatures and 6 instructions.',
   'Solana PQ Wallet instructions: the relayer may only appear as the rent payer of Initialize.',
   'Compute Budget: unit limit <= 400,000, unit price <= 1,000 micro-lamports (priority fee <= 400 lamports).',
-  'System CreateAccount: only loader-v3 buffers of <= 64 bytes, rent-exempt minimum only.',
-  'Loader-v3: InitializeBuffer only (the PQ wallet becomes the buffer authority).',
-  'Associated Token Account: Create / CreateIdempotent with the relayer as rent payer only.',
-  'Every sponsored transaction is simulated with signature verification before broadcast.',
-  'Budgets: 40 transactions per IP per 10 min, 20 sponsored transactions per PQ wallet per 10 min, 3 sponsored Initialize per IP per hour.',
+  'System CreateAccount: only loader-v3 buffers of <= 64 bytes, rent-exempt minimum only, each initialized in the same transaction.',
+  'Loader-v3: InitializeBuffer only, with a PQ wallet PDA as authority (proven by its state account, listed third, or by a PQ action of that wallet in the transaction).',
+  'Associated Token Account: Create / CreateIdempotent with the relayer as rent payer, for a PQ wallet acting in the transaction or the destination of its PQ TransferToken.',
+  'Every sponsored transaction is simulated with signature verification; the relayer balance may drop by at most its fee plus the rent listed above (0.01 SOL at most).',
+  'Budgets: 40 transactions per IP per 10 min, 20 sponsored transactions per PQ wallet per 10 min, 3 sponsored Initialize per IP per hour, 0.02 SOL of sponsored rent per IP per hour, 0.25 SOL per hour in total.',
 ];
 
 export class PolicyError extends Error {}
@@ -90,15 +105,62 @@ export function isVersioned(wire: Uint8Array): boolean {
   return first === undefined || (first & 0x80) !== 0;
 }
 
+/** PQ-signed action tags whose account 1 is the wallet PDA (checked on chain against the state). */
+const TAGS_WITH_WALLET = [1, 2, 3];
+const TRANSFER_TOKEN = 2;
+
+/**
+ * Wallet PDAs a transaction's PQ-signed actions act for (account 1 of
+ * `TransferSol`, `TransferToken` and `Execute`; the program rejects the
+ * action unless it matches the action's state PDA), and the destinations of
+ * its `TransferToken` actions.
+ */
+export function pqActors(tx: Transaction, pqProgram: PublicKey): { wallets: PublicKey[]; tokenDestinations: PublicKey[] } {
+  const wallets: PublicKey[] = [];
+  const tokenDestinations: PublicKey[] = [];
+  for (const ix of tx.instructions) {
+    if (!ix.programId.equals(pqProgram)) continue;
+    const tag = ix.data[0];
+    if (tag === undefined || !TAGS_WITH_WALLET.includes(tag)) continue;
+    const wallet = ix.keys[1]?.pubkey;
+    if (wallet) wallets.push(wallet);
+    const dest = ix.keys[4]?.pubkey;
+    if (tag === TRANSFER_TOKEN && dest) tokenDestinations.push(dest);
+  }
+  return { wallets, tokenDestinations };
+}
+
+/**
+ * State PDAs named by `InitializeBuffer` instructions (account 2) as proof
+ * that the buffer authority (account 1) is that state's wallet PDA. The
+ * route reads them on chain and passes `walletOfState` to `checkPolicy`.
+ */
+export function bufferAuthorityStates(tx: Transaction): PublicKey[] {
+  return tx.instructions
+    .filter((ix) => ix.programId.equals(LOADER_V3) && ix.data.length === 4 && ix.data.readUInt32LE(0) === 0)
+    .map((ix) => ix.keys[2]?.pubkey)
+    .filter((k): k is PublicKey => k !== undefined);
+}
+
 /**
  * Throws `PolicyError` unless `tx` may be sponsored. `rentFor(space)` must
- * return the rent-exempt minimum for an account of `space` bytes.
+ * return the rent-exempt minimum for an account of `space` bytes, and
+ * `walletOfState(state)` the wallet PDA of an initialized PQ wallet state
+ * account (read on chain), or null.
  */
 export function checkPolicy(
   tx: Transaction,
-  ctx: { relayer: PublicKey; pqProgram: PublicKey; rentFor: (space: number) => number },
+  ctx: {
+    relayer: PublicKey;
+    pqProgram: PublicKey;
+    rentFor: (space: number) => number;
+    walletOfState?: (state: PublicKey) => PublicKey | null;
+  },
 ): void {
   const { relayer, pqProgram } = ctx;
+  const actors = pqActors(tx, pqProgram);
+  const created: PublicKey[] = [];
+  const initialized: PublicKey[] = [];
   if (!tx.feePayer?.equals(relayer)) fail('fee payer must be the relayer');
   if (tx.signatures.length > LIMITS.maxSignatures) fail(`at most ${LIMITS.maxSignatures} signatures`);
   if (tx.instructions.length === 0 || tx.instructions.length > LIMITS.maxInstructions) {
@@ -139,14 +201,32 @@ export function checkPolicy(
       if (!(relayerAt.length === 1 && relayerAt[0] === 0) || ix.keys[1]?.pubkey.equals(relayer)) {
         at('the relayer may only fund the new account');
       }
+      created.push(ix.keys[1]!.pubkey);
     } else if (ix.programId.equals(LOADER_V3)) {
       if (data.length !== 4 || data.readUInt32LE(0) !== 0) at('only InitializeBuffer is allowed');
       if (relayerAt.length) at('the relayer cannot be a buffer or its authority');
+      const buffer = ix.keys[0]?.pubkey;
+      const authority = ix.keys[1]?.pubkey;
+      if (!buffer || !authority) return at('InitializeBuffer needs a buffer and an authority');
+      const state = ix.keys[2]?.pubkey;
+      const proven = state ? ctx.walletOfState?.(state) : null;
+      const acting = actors.wallets.some((w) => w.equals(authority));
+      if (!acting && !proven?.equals(authority)) {
+        at('the buffer authority must be a PQ wallet PDA (list its state account third, or act for that wallet in the transaction)');
+      }
+      initialized.push(buffer);
     } else if (ix.programId.equals(ATA_PROGRAM)) {
       if (!(data.length === 0 || (data.length === 1 && (data[0] === 0 || data[0] === 1)))) at('only Create is allowed');
       if (!(relayerAt.length === 1 && relayerAt[0] === 0)) at('the relayer may only be the rent payer');
       const tokenProgram = ix.keys[5]?.pubkey;
       if (!tokenProgram || !TOKEN_PROGRAMS.some((t) => t.equals(tokenProgram))) at('unknown token program');
+      const ata = ix.keys[1]?.pubkey;
+      const owner = ix.keys[2]?.pubkey;
+      const forActingWallet = !!owner && actors.wallets.some((w) => w.equals(owner));
+      const forTransfer = !!ata && actors.tokenDestinations.some((d) => d.equals(ata));
+      if (!forActingWallet && !forTransfer) {
+        at('a sponsored token account must belong to a PQ wallet acting in the transaction or receive its TransferToken');
+      }
     } else {
       at(`program ${ix.programId.toBase58()} is not sponsored`);
     }
@@ -154,6 +234,45 @@ export function checkPolicy(
   if (!hasPqInstruction && !tx.instructions.some((ix) => ix.programId.equals(LOADER_V3))) {
     fail('only Solana PQ Wallet transactions (or governance buffers) are sponsored');
   }
+  // An uninitialized loader-v3 account can be closed by anyone, rent included.
+  for (const acc of created) {
+    if (!initialized.some((b) => b.equals(acc))) {
+      fail(`created account ${acc.toBase58()} must be initialized as a buffer in the same transaction`);
+    }
+  }
+}
+
+/**
+ * Upper bound of the rent the relayer funds for `tx`: `CreateAccount`
+ * lamports, one state account per `Initialize`, one token account per
+ * associated-token-account creation (an idempotent create of an existing
+ * account costs nothing, so this over-counts).
+ */
+export function sponsoredRentLamports(tx: Transaction, ctx: { pqProgram: PublicKey; stateRent: number; tokenAccountRent: number }): number {
+  let rent = 0;
+  for (const ix of tx.instructions) {
+    const d = ix.data;
+    if (ix.programId.equals(SystemProgram.programId) && d.length === 52 && d.readUInt32LE(0) === 0) rent += Number(d.readBigUInt64LE(4));
+    else if (ix.programId.equals(ctx.pqProgram) && d[0] === 0) rent += ctx.stateRent;
+    else if (ix.programId.equals(ATA_PROGRAM)) rent += ctx.tokenAccountRent;
+  }
+  return rent;
+}
+
+/**
+ * Compare the relayer's balance before simulation with its balance in the
+ * simulated post-state. Throws `PolicyError` when the transaction would take
+ * more than `allowedLamports` (its fee plus the rent the policy allows), or
+ * more than `LIMITS.maxRelayerOutflowLamports` in any case, or when the
+ * simulation did not report the relayer's account. Returns the outflow.
+ */
+export function checkRelayerOutflow(p: { preLamports: number; postLamports: number | null | undefined; allowedLamports: number }): number {
+  const post = p.postLamports;
+  if (post === null || post === undefined || !Number.isFinite(post)) return fail('simulation did not report the relayer balance');
+  const outflow = p.preLamports - post;
+  const cap = Math.min(p.allowedLamports, LIMITS.maxRelayerOutflowLamports);
+  if (outflow > cap) fail(`the transaction would take ${outflow} lamports from the relayer (allowed: ${cap})`);
+  return outflow;
 }
 
 /**

@@ -8,7 +8,6 @@
  * the fee. The user approves every request in a popup window.
  */
 import {
-  ComputeBudgetProgram,
   LAMPORTS_PER_SOL,
   PublicKey,
   TransactionInstruction,
@@ -19,6 +18,7 @@ import {
   bitmaskString,
   createConnection,
   decodeJupiterSwap,
+  describeSetup,
   estimateExecuteTransactionBytes,
   fromHex,
   inspectWalletInstruction,
@@ -26,6 +26,7 @@ import {
   worstRisk,
   PqWallet,
   PqWalletClient,
+  planDappTransaction as planInstructions,
   randomBytes,
   remainingLeaves,
   StorageLeafTracker,
@@ -144,36 +145,18 @@ function instructionsFromWire(bytes: Uint8Array): TransactionInstruction[] {
           })),
           data: Buffer.from(ci.data),
         }),
-    )
-    .filter((ix) => !ix.programId.equals(ComputeBudgetProgram.programId));
+    );
 }
 
 /**
- * Split a dApp transaction into instructions that need no wallet signature
- * (sent as-is, paid by the burner) and the single instruction that needs the
- * wallet PDA's signature (wrapped into a PQ `Execute`).
+ * Split a dApp transaction into setup instructions (sent as-is, paid by the
+ * burner) and the single instruction that needs the wallet PDA's signature
+ * (wrapped into a PQ `Execute`). The SDK planner refuses any instruction
+ * that lists the burner: as fee payer it signs every instruction, so a
+ * setup instruction naming it could drain or reassign it (SR-04).
  */
-function planDappTransaction(wallet: PqWallet, bytes: Uint8Array) {
-  const ixs = instructionsFromWire(bytes);
-  const needsWallet = ixs.filter((ix) => ix.keys.some((k) => k.isSigner && k.pubkey.equals(wallet.address)));
-  if (needsWallet.length !== 1) {
-    throw new Error(
-      needsWallet.length === 0
-        ? 'transaction does not require the PQ wallet signature'
-        : 'Solana PQ Wallet signs one wallet instruction per transaction (1,232-byte packet limit)',
-    );
-  }
-  const target = needsWallet[0]!;
-  const idx = ixs.indexOf(target);
-  if (ixs.slice(idx + 1).length > 0) throw new Error('instructions after the wallet instruction are not supported');
-  for (const ix of ixs) {
-    for (const k of ix.keys) {
-      if (k.isSigner && !k.pubkey.equals(wallet.address)) {
-        throw new Error(`instruction requires an extra signer ${k.pubkey.toBase58()}`);
-      }
-    }
-  }
-  return { pre: ixs.slice(0, idx), target };
+function planDappTransaction(wallet: PqWallet, burner: PublicKey, bytes: Uint8Array) {
+  return planInstructions(wallet.address, instructionsFromWire(bytes), burner);
 }
 
 /** Swap fee telemetry of the wallet instruction (Jupiter v6 swaps only). */
@@ -223,7 +206,8 @@ async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
   const review = async (): Promise<Omit<PendingView, 'id'>> => {
     const w = await currentWallet();
     if (!w) return { origin, kind: 'signAndSend', summary: ['Unlock the wallet to review this transaction.'] };
-    const plan = planDappTransaction(w, bytes);
+    const burner = (await loadOrCreateBurner(localStore)).publicKey;
+    const plan = planDappTransaction(w, burner, bytes);
     const findings = inspectWalletInstruction(plan.target, w.address);
     return {
       origin,
@@ -231,7 +215,8 @@ async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
       summary: [
         `Program: ${plan.target.programId.toBase58()}`,
         `Accounts: ${plan.target.keys.length}, data: ${plan.target.data.length} bytes`,
-        plan.pre.length ? `${plan.pre.length} unsigned setup instruction(s) paid by the gas burner` : 'No setup instructions',
+        plan.pre.length ? `${plan.pre.length} setup instruction(s) paid by the gas burner, none of which may use it:` : 'No setup instructions',
+        ...describeSetup(plan.setup),
         'Wrapped into a PQ Execute: burns one Merkle-Winternitz leaf.',
       ],
       findings,
@@ -246,7 +231,7 @@ async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
   // Re-derive the review from the bytes that will be signed (defense in
   // depth: never rely on what the approval window reported).
   const client = await requireClient();
-  const { pre, target } = planDappTransaction(client.wallet, bytes);
+  const { pre, target } = planDappTransaction(client.wallet, client.feePayer.publicKey, bytes);
   const findings = inspectWalletInstruction(target, client.wallet.address);
   const risk = worstRisk(findings);
   if (risk === 'block') {

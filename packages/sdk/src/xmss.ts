@@ -231,6 +231,38 @@ export class XmssKeypair {
   }
 
   /**
+   * The base-16 chain positions that `sig` reveals, if it was produced by
+   * this key pair's one-time key `leaf`; `null` otherwise.
+   *
+   * Every element of a genuine signature is the secret chain start of that
+   * leaf advanced by 0 to 15 steps. Nobody without the secret seed can
+   * produce such a value except by copying it from a signature this key
+   * already published on that leaf, so a match proves that this leaf's
+   * signature is public. Used by the on-chain history scan
+   * (`scanLeafExposures`) to recognise this wallet's own exposed leaves and
+   * ignore look-alike instructions that anyone can submit to fail.
+   */
+  revealedDigits(leaf: number, sig: Uint8Array): number[] | null {
+    if (leaf < 0 || leaf >= LEAVES || sig.length !== SIG_BYTES) return null;
+    const digits: number[] = [];
+    for (let i = 0; i < LEN; i++) {
+      const want = sig.subarray(i * N, (i + 1) * N);
+      let x = this.wotsSecret(leaf, i);
+      let found = -1;
+      for (let d = 0; d < W; d++) {
+        if (bytesEqual(x, want)) {
+          found = d;
+          break;
+        }
+        if (d < W - 1) x = chain(this.ctx, leaf, i, x, d, 1);
+      }
+      if (found < 0) return null;
+      digits.push(found);
+    }
+    return digits;
+  }
+
+  /**
    * Deterministic message randomizer R (the SLH-DSA PRF_msg role):
    * Trunc16(SHA-256("SOLANA-PQ-WALLET/v2/msg-rand" || SK.seed || leaf_le32 || message)).
    * Unpredictable without the secret seed; fixed per (leaf, message).

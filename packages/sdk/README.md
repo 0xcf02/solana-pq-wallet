@@ -11,8 +11,15 @@ program governance on Solana with persistent, rotatable Merkle-Winternitz (WOTS+
   `setGuardian`.
 - `PqWalletClient`: reserves each leaf atomically (chosen and recorded under a lock, write verified, before
   anything is signed), adds the hybrid-mode guardian co-signature, measures transaction bytes and CUs,
-  rebroadcasts until confirmed, and decodes program errors. `rotateRoot` stores its signed intent (valid about
-  24 h) and resends the identical bytes on retry. Leaf state is per device: use one active device per seed.
+  rebroadcasts until confirmed, and decodes program errors. Before its first signature in a tree it recovers,
+  from the state PDA's on-chain history, every leaf whose signature is public (`syncLeafHistory`), and refuses
+  to sign if that history cannot be read. `rotateRoot` signs a deterministic intent (expiry 0), stores it, resends
+  the identical bytes on retry, and clears it only once the on-chain epoch has advanced. Leaf state is per
+  device: use one active device per seed.
+- `RelayFeePayer`: accepts a relayer's reply only if it carries the submitted message and a valid relayer
+  signature (`verifyRelayReply`).
+- `planDappTransaction`: splits a dApp transaction into setup instructions and the wallet instruction, and
+  refuses any instruction that lists the local fee payer.
 - `inspectWalletInstruction`: decodes an instruction the wallet PDA would sign and grades it `block`, `high`,
   `warn` or `info`, for approval screens.
 - Fee payers: a local Ed25519 gas burner, or `RelayFeePayer` for a sponsoring relayer (no user Ed25519 key).
@@ -48,7 +55,9 @@ await client.rotateRoot();                                           // fresh 64
 import { PqUpgradeAuthority } from '@0xcf02/solana-pq/governance';
 
 const gov = new PqUpgradeAuthority(client);
-await gov.upgrade(program, bufferOwnedByTheWallet, spill);           // PQ-signed loader-v3 Upgrade
+const { bufferSha256 } = await gov.upgrade(program, bufferOwnedByTheWallet, spill, {
+  expectedSha256: auditedElfSha256,                                  // checked, with the buffer authority, before signing
+});                                                                  // PQ-signed loader-v3 Upgrade
 await gov.setAuthority(program, successorWalletPda);                 // PQ -> PQ hand-off
 ```
 

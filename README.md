@@ -129,6 +129,18 @@ product surfaces. `crates/pq-xmss` and `programs/pq-wallet` are unchanged; the n
 | [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) | The four offerings and tiers of the plan, an interactive paymaster / swap / assessment estimator built on the SDK tables, the "Complements Squads" positioning and a Devnet / assurance-status disclosure |
 | [`/enterprise`](https://solana-pq-wallet.vercel.app/enterprise) | Live `BPFLoaderUpgradeable` (and loader-v4) authority scanner on Mainnet, Devnet or a custom RPC: Single On-Curve Ed25519 Key, Squads v3 / v4 Vault, SPL Governance, PQ Wallet PDA (re-derived from the seeds when possible), Other PDA or Immutable; registry eligibility, migration scope, a copy-ready `@0xcf02/solana-pq/governance` command and an Assessment request |
 
+**v0.3.1 (security remediation, no on-chain change).** It closes the five Medium findings of the
+[Solana Audit Skill security review](docs/SECURITY_REVIEW.md), all off-chain. `programs/` and `crates/` are
+unchanged, so the deployed Devnet program and the 36 transactions in [`docs/DEVNET.md`](docs/DEVNET.md) still apply.
+
+| Finding | Change |
+|---|---|
+| SR-01: leaf history was device-local | Before its first signature in a tree, the client scans the state PDA's history (failed transactions included) and marks every leaf that carries a signature of this wallet's key; look-alike instructions from other keys are ignored, and an unreadable history aborts before anything is signed. `RotateRoot` is signed with expiry 0, so a retry on any device re-signs byte-identical bytes, and a published rotation that did not land is resumed from the chain |
+| SR-02: the relay's reply was trusted | `RelayFeePayer.submit` accepts a reply only if it carries the submitted message, a valid relayer signature and the client's signatures unchanged, and reports that transaction's own signature. A pending rotation is cleared only when the state account shows the epoch has advanced |
+| SR-03: sponsored rent could be recovered | A sponsored buffer must be initialized in the same transaction with a PQ wallet PDA as authority, and a sponsored token account must belong to an acting PQ wallet or receive its `TransferToken`. Rent has per-IP and global lamport budgets, and the relayer's simulated balance may drop by at most its fee plus that rent |
+| SR-04: extension setup instructions could use the gas burner | The extension refuses any dApp instruction that lists the burner, whatever signer flag it declares, and lists every setup instruction on the approval screen |
+| SR-05: a PQ upgrade covered the buffer's address only | `PqUpgradeAuthority.upgrade` reads the buffer first: its authority must be the wallet PDA (so no Ed25519 key can still rewrite it) and its SHA-256 must match `expectedSha256` when given; the hash is returned |
+
 ## 3. Components and architecture
 
 | Component | Path | What it does |
@@ -302,9 +314,9 @@ transaction signatures it verifies.
 | Digest collision by the party composing an action | 16-byte secret randomizer `R` in every digest | Second preimage only: 2^128 classical / 2^64 quantum |
 | Replay (same tx, same intent, other wallet, other program, old tree) | Bitmask, leaf + epoch + state + wallet + program id in the digest | None (tested on chain) |
 | Malicious relayer (swap destination, accounts, privileges, data, spill) | Every byte of the action is signed | Censorship or delay only |
-| Relayer drain via sponsored transactions | Strict policy: relayer key refused in every spendable position; priority fee <= 400 lamports per transaction; per-IP, per-wallet and global budgets; simulation with signature verification | A transaction can pass simulation and revert on chain (base fee lost, no leaf burned), within those budgets; rent of sponsored `Initialize` / ATA / buffers (Devnet) |
-| One-time key reuse (two messages, one leaf) | Leaf reserved and recorded under a lock before signing, write verified (failure aborts); bitmask on chain; expiry slot; rotation intents resent byte for byte | Leaf state is per device: a seed used concurrently on two devices, or restored without its history, can reuse a leaf. Use one device per seed; after a restore, rotate first |
-| Malicious dApp request through the extension | The wallet PDA's instruction is decoded before approval: `Assign` / `Allocate` of the wallet blocked, high-risk and unrecognized programs need an acknowledgment | A user who acknowledges a hostile high-risk instruction still signs it |
+| Relayer drain via sponsored transactions | Strict policy: relayer key refused in every spendable position; priority fee <= 400 lamports per transaction; sponsored buffers and token accounts bound to a PQ wallet; per-IP, per-wallet and global transaction and rent budgets; simulation with signature verification and a cap on the relayer's simulated balance drop | A transaction can pass simulation and revert on chain (base fee lost, no leaf burned), within those budgets; rent the relayer pays for a PQ wallet's own state, buffers and token accounts (Devnet) |
+| One-time key reuse (two messages, one leaf) | Leaf reserved and recorded under a lock before signing, write verified (failure aborts); bitmask on chain; expiry slot; before the first signature in a tree, the leaves exposed on chain (failed transactions included) are recovered from the state PDA's history; deterministic rotation intents resent byte for byte | A signature that never reached the chain (dropped, or withheld by a relayer) cannot be recovered after a restore, and two devices used at the same time cannot see each other's attempts. Use one device per seed; after a restore, rotate first |
+| Malicious dApp request through the extension | The wallet PDA's instruction is decoded before approval: `Assign` / `Allocate` of the wallet blocked, high-risk and unrecognized programs need an acknowledgment; any instruction that lists the gas burner is refused, and setup instructions are listed | A user who acknowledges a hostile high-risk instruction still signs it |
 | Front-running `Initialize` | Wallet id = first root: same root, same state | Guardian cannot be set at `Initialize` for this reason |
 | Guardian key loss in hybrid mode | Guardian may be a multisig PDA invoking via CPI; change requires PQ + both guardians | A lost guardian freezes the wallet (by design of dual control); a timelocked PQ-only escape hatch is on the roadmap |
 | Compromised classical guardian | PQ signature still required | None for theft; the guardian can refuse to co-sign |
@@ -321,9 +333,11 @@ this repository; the v0.2.1 P1-P4 hardening (section 2) is the first published r
 Foundation-grant-sponsored.
 
 The latest round is the **[Solana Audit Skill security review](docs/SECURITY_REVIEW.md)** of commit `921c1ad`
-(December 15, 2026): no Critical or High findings; five Medium findings are open, all off-chain (SDK leaf-history
+(December 15, 2026): no Critical or High findings, and five Medium findings, all off-chain (SDK leaf-history
 recovery and relay-reply checks, relayer rent sponsorship, extension setup instructions, upgrade-buffer
-binding), each with a remediation plan. It is a structured review, not a third-party firm audit.
+binding). All five are **mitigated in v0.3.1** (section 2), each with regression tests that replay its exploit
+path; Low and Informational findings remain tracked in the review. It is a structured review, not a third-party
+firm audit.
 
 ## 6. On-chain program
 
@@ -424,7 +438,7 @@ POST /api/relay { op: "drip", state, wallet } -> 0.02 Devnet SOL to an initializ
 ```
 
 The client is `RelayFeePayer` in the SDK; `new PqWalletClient(connection, wallet, await RelayFeePayer.connect(url))`
-sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/relay-policy.ts), 8 unit tests):
+sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/relay-policy.ts), 13 unit tests):
 
 - the fee payer must be the relayer; legacy transactions; at most 3 signatures and 6 instructions;
 - PQ wallet instructions only, where the relayer may appear **only** as the rent payer of `Initialize`. A fee
@@ -432,13 +446,17 @@ sends every action through it. The policy ([`relay-policy.ts`](apps/web/src/lib/
   could otherwise spend it (tested, and refused on Devnet);
 - Compute Budget caps: unit limit <= 400,000 and unit price <= 1,000 micro-lamports, so a transaction's priority
   fee is at most 400 lamports; `CreateAccount` only for loader-v3 buffers of 64 bytes or fewer at the rent
-  minimum; `InitializeBuffer` only; ATA creation with the relayer as payer only;
-- simulation of the exact signed bytes with signature verification before broadcast; drips only to verified,
-  initialized PQ wallets below 0.05 SOL, and only while the relayer holds its floor balance;
+  minimum, each initialized in the same transaction; `InitializeBuffer` only, with a PQ wallet PDA as authority
+  (proven by its state account, listed third, or by a PQ action of that wallet in the transaction); ATA creation
+  with the relayer as payer only, for a PQ wallet acting in the transaction or the destination of its
+  `TransferToken`. Rent the relayer pays therefore stays with a PQ wallet instead of returning to the requester;
+- simulation of the exact signed bytes with signature verification before broadcast, rejected if the relayer's
+  simulated balance drops by more than the fee plus the rent listed above (0.01 SOL at most); drips only to
+  verified, initialized PQ wallets below 0.05 SOL, and only while the relayer holds its floor balance;
 - budgets: 40 requests per IP per 10 minutes; 20 sponsored transactions per PQ wallet (keyed by its state PDA) per
   10 minutes, charged only after simulation passes, so forged requests naming someone else's wallet cannot use up
   its budget; 3 sponsored `Initialize` per IP and 60 in total per hour (each costs 659,200 lamports, about 0.00066 SOL, of rent);
-  600 sponsored transactions per hour in total. These counters are per server instance. A Vercel Firewall
+  0.02 SOL of sponsored rent per IP and 0.25 SOL in total per hour; 600 sponsored transactions per hour in total. These counters are per server instance. A Vercel Firewall
   rule (60 `POST /api/relay` per IP per 10 minutes) applies across instances and regions.
 
 **Paymaster tiers and metering (v0.3.0).** An optional `Authorization: Bearer <api key>` header selects a tier
@@ -575,7 +593,7 @@ platform-tools v1.58 for SBPFv3 (downloaded by `cargo build-sbf`), Node.js 20 or
 # Rust: SBPFv3 build of both programs + 12 crypto unit tests + 21 LiteSVM integration tests + benchmarks
 bash scripts/test-program.sh
 
-# TypeScript: SDK (39 tests incl. Rust<->TS vectors) + web (23: relay policy, metering, scanner), builds, typecheck
+# TypeScript: SDK (52 tests incl. Rust<->TS vectors and security regressions) + web (28: relay policy, metering, scanner), builds, typecheck
 npm install
 npm test
 npm run build            # sdk -> extension (.zip) -> web
@@ -628,11 +646,19 @@ resumes interrupted uploads, skips chunks already on chain, and records `docs/de
   device.
 - **Do not use one seed concurrently on several devices** (two extensions, extension plus mobile, two browsers).
   The devices cannot see each other's attempted leaves, so they can sign two messages with one leaf. Until
-  encrypted leaf-state sync ships, use one active device per seed. After restoring a seed elsewhere, rotate first
-  (`rotate_root` moves to a fresh tree).
-- **Rotation retries.** A `RotateRoot` intent is valid for about 24 hours, stored before broadcast, and resent
-  byte for byte if the first attempt does not land. Regular actions stop two leaves early (leaves 61 and 62 are
-  kept), so an expired rotation can still be signed on a fresh leaf.
+  encrypted leaf-state sync ships, use one active device per seed.
+- **Restoring a seed.** On a new install (or after cleared storage) the client rebuilds its leaf record from the
+  chain before its first signature in the current tree: it scans the state PDA's history, failed transactions
+  included, and marks every leaf that carries a signature of this wallet's key (`syncLeafHistory`). If the RPC
+  node cannot serve that history, nothing is signed. Then rotate first (`rotate_root` moves to a fresh tree):
+  the rotation is deterministic, so it re-signs byte-identical bytes even if another device already signed it,
+  and a published rotation that did not land is resumed from the chain. The scan cannot see a signature that
+  never reached the chain (dropped, or withheld by a relayer), which is why the old device should stop first.
+- **Rotation retries.** A `RotateRoot` is signed with expiry 0 (it never expires: landing late can only move the
+  owner to their own next tree), stored before broadcast, and resent byte for byte, with the current guardian,
+  until an independent read of the state account shows the epoch has advanced; a relayer's report alone never
+  clears it. Regular actions stop two leaves early (leaves 61 and 62 are kept), so a rotation can still be signed
+  on a fresh leaf if leaf 63 already carries a different signature (for example a v0.3.0 intent that expired).
 - **One PQ-authorized action per transaction** (684-byte header). Address lookup tables would allow larger CPIs.
 - **Category 1 only.** 4,096-byte v1 transactions (SIMD-0385) are active and have room for `n` = 24 / 32, but the
   program, SDK and relayer use legacy transactions only, so a category 3 / 5 parameter set is a new program version.

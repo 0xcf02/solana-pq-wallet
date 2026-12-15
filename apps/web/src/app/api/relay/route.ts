@@ -30,7 +30,18 @@ import { bs58, createConnection, decodeState, findWalletPda, PROGRAM_ID, STATE_L
 import { effectiveTier } from '@0xcf02/solana-pq/paymaster';
 import { Buffer } from 'buffer';
 import { randomUUID } from 'node:crypto';
-import { CAPS, checkPolicy, initializeCount, isVersioned, PolicyError, POLICY_SUMMARY, walletStates } from '@/lib/relay-policy';
+import {
+  bufferAuthorityStates,
+  CAPS,
+  checkPolicy,
+  checkRelayerOutflow,
+  initializeCount,
+  isVersioned,
+  PolicyError,
+  POLICY_SUMMARY,
+  sponsoredRentLamports,
+  walletStates,
+} from '@/lib/relay-policy';
 import {
   ApiKeyRegistry,
   enterpriseOverrides,
@@ -81,6 +92,10 @@ function live(key: string, now: number) {
 /** True when `key` has already used its budget (does not count). */
 function over(key: string, cap: Cap): boolean {
   return (live(key, Date.now())?.n ?? 0) >= cap.max;
+}
+/** True when `uses` more would exceed `key`'s budget (does not count). */
+function wouldExceed(key: string, cap: Cap, uses: number): boolean {
+  return (live(key, Date.now())?.n ?? 0) + uses > cap.max;
 }
 /** Count one use of `key`. */
 function hit(key: string, cap: Cap, uses = 1): void {
@@ -178,7 +193,25 @@ export async function POST(req: Request) {
       .map((ix) => Number(Buffer.from(ix.data).readBigUInt64LE(12)));
     const rents = new Map<number, number>();
     for (const s of spaces) rents.set(s, await rentFor(s));
-    checkPolicy(tx, { relayer: relayer.publicKey, pqProgram: PROGRAM_ID, rentFor: (s) => rents.get(s) ?? 0 });
+    // A buffer authority must be a PQ wallet PDA: resolve the state accounts
+    // named as proof, on chain (SR-03).
+    const states = bufferAuthorityStates(tx).slice(0, 6);
+    const stateAccounts = states.length ? await connection.getMultipleAccountsInfo(states, 'confirmed') : [];
+    const walletByState = new Map<string, PublicKey>();
+    stateAccounts.forEach((acc, i) => {
+      if (!acc || !acc.owner.equals(PROGRAM_ID)) return;
+      try {
+        walletByState.set(states[i]!.toBase58(), findWalletPda(decodeState(acc.data).vaultId, PROGRAM_ID)[0]);
+      } catch {
+        // not a PQ wallet state account: no proof
+      }
+    });
+    checkPolicy(tx, {
+      relayer: relayer.publicKey,
+      pqProgram: PROGRAM_ID,
+      rentFor: (s) => rents.get(s) ?? 0,
+      walletOfState: (s) => walletByState.get(s.toBase58()) ?? null,
+    });
   } catch (e) {
     if (e instanceof PolicyError) return json({ error: `policy: ${e.message}` }, 403);
     throw e;
@@ -196,24 +229,45 @@ export async function POST(req: Request) {
   }
   if (over('tx:global', CAPS.txGlobal)) return json({ error: 'relayer budget exhausted, retry later' }, 429);
 
-  // Rent figures for the metering record, fetched (and cached) before anything is signed.
+  // Rent figures for the budgets and the metering record, fetched (and cached) before anything is signed.
   const [stateRent, tokenAccountRent] = await Promise.all([rentFor(STATE_LEN), rentFor(TOKEN_ACCOUNT_BYTES)]);
+  const rent = sponsoredRentLamports(tx, { pqProgram: PROGRAM_ID, stateRent, tokenAccountRent });
+  if (rent > 0 && (wouldExceed(`rent:${ip}`, CAPS.rentLamportsPerIp, rent) || wouldExceed('rent:global', CAPS.rentLamportsGlobal, rent))) {
+    return json({ error: 'rate limited: sponsored rent budget used, pay the rent with your own key or retry later' }, 429);
+  }
+  const networkLamports = relayNetworkLamports(tx, { pqProgram: PROGRAM_ID, stateRent, tokenAccountRent });
 
   tx.partialSign(relayer);
   if (!tx.verifySignatures(true)) return json({ error: 'missing or invalid signatures' }, 400);
   const signed = tx.serialize();
 
-  // Simulate the exact signed bytes, signatures verified, original blockhash.
+  // Simulate the exact signed bytes, signatures verified, original blockhash,
+  // and read the relayer's balance in the simulated post-state (SR-03).
+  const preLamports = await connection.getBalance(relayer.publicKey, 'confirmed');
   const sim = await connection
-    .simulateTransaction(VersionedTransaction.deserialize(signed), { sigVerify: true, commitment: 'confirmed' })
-    .catch((e: Error) => ({ value: { err: e.message as unknown, logs: [] as string[] | null } }));
+    .simulateTransaction(VersionedTransaction.deserialize(signed), {
+      sigVerify: true,
+      commitment: 'confirmed',
+      accounts: { encoding: 'base64', addresses: [relayer.publicKey.toBase58()] },
+    })
+    .catch((e: Error) => ({ value: { err: e.message as unknown, logs: [] as string[] | null, accounts: null } }));
   if (sim.value.err) {
     return json({ error: `simulation failed: ${JSON.stringify(sim.value.err)}`, logs: sim.value.logs ?? [] }, 422);
+  }
+  try {
+    checkRelayerOutflow({ preLamports, postLamports: sim.value.accounts?.[0]?.lamports, allowedLamports: networkLamports });
+  } catch (e) {
+    if (e instanceof PolicyError) return json({ error: `policy: ${e.message}` }, 403);
+    throw e;
   }
   for (const w of wallets) hit(`wallet:${w}`, CAPS.txPerWallet);
   if (inits > 0) {
     hit(`init:${ip}`, CAPS.initializePerIp, inits);
     hit('init:global', CAPS.initializeGlobal, inits);
+  }
+  if (rent > 0) {
+    hit(`rent:${ip}`, CAPS.rentLamportsPerIp, rent);
+    hit('rent:global', CAPS.rentLamportsGlobal, rent);
   }
   hit('tx:global', CAPS.txGlobal);
   const signature = await connection.sendRawTransaction(signed, { skipPreflight: true, maxRetries: 5 });
@@ -227,7 +281,7 @@ export async function POST(req: Request) {
     feePayer: relayer.publicKey,
     wallets,
     pqProgram: PROGRAM_ID,
-    networkLamports: relayNetworkLamports(tx, { pqProgram: PROGRAM_ID, stateRent, tokenAccountRent }),
+    networkLamports,
     cluster: CLUSTER,
     settlement: SETTLEMENT,
     overrides: OVERRIDES,

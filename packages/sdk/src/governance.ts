@@ -19,10 +19,12 @@ import {
   SYSVAR_CLOCK_PUBKEY,
   SYSVAR_RENT_PUBKEY,
   TransactionInstruction,
+  type Commitment,
   type Connection,
 } from '@solana/web3.js';
 import { Buffer } from 'buffer';
-import type { PqWalletClient, SendResult } from './client.js';
+import { sha256v, toHex } from './bytes.js';
+import { PqWalletError, type PqWalletClient, type SendResult } from './client.js';
 
 export const LOADER_V3_ID = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
 /** Buffer account header: tag (u32) + Option<authority>. */
@@ -49,13 +51,21 @@ export function programDataAddress(program: PublicKey): PublicKey {
   return PublicKey.findProgramAddressSync([program.toBytes()], LOADER_V3_ID)[0];
 }
 
-/** `InitializeBuffer`: the authority does not sign, so it can be a PDA. */
-export function initializeBufferIx(buffer: PublicKey, authority: PublicKey): TransactionInstruction {
+/**
+ * `InitializeBuffer`: the authority does not sign, so it can be a PDA.
+ *
+ * `state`, when given, is the PQ wallet's state PDA, appended as a third,
+ * read-only account. The loader reads only the first two accounts; a
+ * sponsoring relayer reads the third to check that the authority is that
+ * state's wallet PDA before it pays the buffer's rent.
+ */
+export function initializeBufferIx(buffer: PublicKey, authority: PublicKey, state?: PublicKey): TransactionInstruction {
   return new TransactionInstruction({
     programId: LOADER_V3_ID,
     keys: [
       { pubkey: buffer, isSigner: false, isWritable: true },
       { pubkey: authority, isSigner: false, isWritable: false },
+      ...(state ? [{ pubkey: state, isSigner: false, isWritable: false }] : []),
     ],
     data: u32(0),
   });
@@ -195,6 +205,33 @@ export async function fetchProgramGovernance(connection: Connection, program: Pu
   return { program, programData, authority: d.authority, lastDeploySlot: d.slot, elfBytes: d.elfBytes };
 }
 
+/** What a loader-v3 buffer holds, read from the chain. */
+export interface BufferInspection {
+  buffer: PublicKey;
+  /** Buffer authority: the only key that can still `Write` to it (null: none). */
+  authority: PublicKey | null;
+  /** Bytes after the 37-byte header (the ELF, when the buffer was sized for it). */
+  elfBytes: number;
+  /** SHA-256 of those bytes, lowercase hex: compare it with `sha256sum` of the audited ELF. */
+  sha256: string;
+}
+
+/**
+ * Read a loader-v3 buffer: its authority and the SHA-256 of its contents.
+ * Buffers sized exactly for their ELF (as `createBufferAccountIx` and
+ * `solana program write-buffer` make them) hash to `sha256(ELF)`.
+ */
+export async function inspectBuffer(connection: Connection, buffer: PublicKey, commitment?: Commitment): Promise<BufferInspection> {
+  const acc = await connection.getAccountInfo(buffer, commitment);
+  if (!acc || !acc.owner.equals(LOADER_V3_ID)) throw new PqWalletError(`${buffer.toBase58()} is not a loader-v3 account`, null);
+  const data = Uint8Array.from(acc.data);
+  if (data.length < BUFFER_METADATA_BYTES) throw new PqWalletError(`${buffer.toBase58()} is too short to be a buffer`, null);
+  const d = decodeUpgradeableAccount(data);
+  if (d.kind !== 'buffer') throw new PqWalletError(`${buffer.toBase58()} is a ${d.kind} account, not a buffer`, null);
+  const elf = data.subarray(BUFFER_METADATA_BYTES);
+  return { buffer, authority: d.authority, elfBytes: elf.length, sha256: toHex(sha256v(elf)) };
+}
+
 /**
  * Upgrade-authority operations of a program governed by a PQ wallet. Every
  * call spends one one-time key and is wrapped by the wallet's `Execute`, so
@@ -214,9 +251,46 @@ export class PqUpgradeAuthority {
     return { ...g, governedByThisWallet: g.authority?.equals(this.authority) ?? false };
   }
 
-  /** Upgrade `program` from a buffer whose authority is also this wallet. */
-  upgrade(program: PublicKey, buffer: PublicKey, spill: PublicKey): Promise<SendResult> {
-    return this.client.execute(upgradeIx(program, buffer, spill, this.authority));
+  /**
+   * Check a buffer before an upgrade from it is signed (security review
+   * SR-05). Its authority must already be this wallet PDA, so no Ed25519
+   * key can rewrite it any more, and its SHA-256 must equal
+   * `expectedSha256` when given. Returns what the buffer holds, so an
+   * operator can compare the hash with the audited ELF before signing.
+   */
+  async verifyBuffer(buffer: PublicKey, expectedSha256?: string): Promise<BufferInspection> {
+    const b = await inspectBuffer(this.client.connection, buffer, this.client.commitment);
+    if (!b.authority?.equals(this.authority)) {
+      throw new PqWalletError(
+        `buffer authority is ${b.authority?.toBase58() ?? 'none'}, not this PQ wallet (${this.authority.toBase58()}): ` +
+          'whoever holds that authority can still rewrite the buffer, so the upgrade was not signed',
+        null,
+      );
+    }
+    if (expectedSha256 !== undefined && expectedSha256.trim().toLowerCase().replace(/^0x/, '') !== b.sha256) {
+      throw new PqWalletError(`buffer SHA-256 is ${b.sha256}, expected ${expectedSha256}: the upgrade was not signed`, null);
+    }
+    return b;
+  }
+
+  /**
+   * Upgrade `program` from a buffer whose authority is also this wallet.
+   *
+   * The PQ signature covers the buffer's address, so the buffer is checked
+   * first (`verifyBuffer`): its authority must be this wallet, which freezes
+   * its contents, and its SHA-256 must match `expectedSha256` when given.
+   * Nothing is reserved or signed if a check fails. The result carries the
+   * hash of what was deployed.
+   */
+  async upgrade(
+    program: PublicKey,
+    buffer: PublicKey,
+    spill: PublicKey,
+    opts: { expectedSha256?: string } = {},
+  ): Promise<SendResult & { bufferSha256: string; bufferElfBytes: number }> {
+    const b = await this.verifyBuffer(buffer, opts.expectedSha256);
+    const res = await this.client.execute(upgradeIx(program, buffer, spill, this.authority));
+    return { ...res, bufferSha256: b.sha256, bufferElfBytes: b.elfBytes };
   }
 
   /** Hand the upgrade authority to `next` (e.g. another PQ wallet), or `null` to freeze the program. */

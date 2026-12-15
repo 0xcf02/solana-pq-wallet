@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, type Connection } from '@solana/web3.js';
+import { Keypair, SystemProgram, TransactionInstruction } from '@solana/web3.js';
 import {
   createApproveInstruction,
   createCloseAccountInstruction,
@@ -20,6 +20,7 @@ import {
   PqWallet,
   PqWalletClient,
   pickNextLeaf,
+  actionToPending,
   ROTATION_EXPIRY_SLOTS,
   ROTATION_LEAF,
   StorageLeafTracker,
@@ -29,68 +30,7 @@ import {
   type LeafTracker,
 } from '../src/index.js';
 import { setAuthorityIx, upgradeIx } from '../src/governance.js';
-
-const SLOT = 1_000_000;
-const tick = () => new Promise((r) => setTimeout(r, Math.random() * 3));
-
-/** Async store with random latency, so unlocked read-modify-write would interleave. */
-function slowStore(): KeyValueStore & { data: Map<string, string> } {
-  const data = new Map<string, string>();
-  return {
-    data,
-    getItem: async (k) => {
-      await tick();
-      return data.get(k) ?? null;
-    },
-    setItem: async (k, v) => {
-      await tick();
-      data.set(k, v);
-    },
-  };
-}
-
-function stateAccount(wallet: PqWallet, epoch = 0, spent = 0n): Buffer {
-  const d = Buffer.alloc(128);
-  d[0] = 0x50;
-  d[1] = 2;
-  d.writeUInt32LE(epoch, 4);
-  d.writeBigUInt64LE(spent, 8);
-  d.set(wallet.vaultId, 24);
-  return d;
-}
-
-interface FakeChain {
-  conn: Connection;
-  sent: Transaction[];
-  setSpent(spent: bigint): void;
-  failSends: number;
-  slot: number;
-}
-
-function fakeChain(wallet: PqWallet, spent = 0n): FakeChain {
-  const chain = { sent: [] as Transaction[], failSends: 0, slot: SLOT, spent } as FakeChain & { spent: bigint };
-  chain.setSpent = (s) => void (chain.spent = s);
-  chain.conn = {
-    getAccountInfo: async () => {
-      await tick();
-      return { owner: wallet.programId, data: stateAccount(wallet, 0, chain.spent), lamports: 1, executable: false };
-    },
-    getSlot: async () => chain.slot,
-    getLatestBlockhash: async () => ({ blockhash: new PublicKey(new Uint8Array(32).fill(7)).toBase58(), lastValidBlockHeight: 10 }),
-    sendRawTransaction: async (raw: Uint8Array) => {
-      chain.sent.push(Transaction.from(raw));
-      if (chain.failSends > 0) {
-        chain.failSends -= 1;
-        throw new Error('fetch failed: network timeout');
-      }
-      return 'sig' + chain.sent.length;
-    },
-    getSignatureStatuses: async () => ({ value: [{ confirmationStatus: 'confirmed', err: null }] }),
-    getBlockHeight: async () => 1,
-    getTransaction: async () => ({ slot: SLOT, meta: { computeUnitsConsumed: 1 } }),
-  } as unknown as Connection;
-  return chain;
-}
+import { fakeChain, slowStore, SLOT } from './fake-chain.js';
 
 const wallet = PqWallet.fromMasterSeed(new Uint8Array(32).fill(3));
 const payer = Keypair.generate();
@@ -148,7 +88,7 @@ test('regular actions keep two fallback leaves for rotation', async () => {
   await assert.rejects(client.nextAuth(), /rotate the root/);
   const rot = await client.nextAuth({ rotation: true });
   assert.equal(rot.leaf, ROTATION_LEAF);
-  assert.equal(rot.expirySlot, BigInt(SLOT + ROTATION_EXPIRY_SLOTS));
+  assert.equal(rot.expirySlot, 0n, 'rotations never expire, so a retry re-signs identical bytes (SR-01)');
 });
 
 test('a failed rotation is resent with the identical PQ-signed bytes, never re-signed', async () => {
@@ -169,17 +109,20 @@ test('a failed rotation is resent with the identical PQ-signed bytes, never re-s
   assert.equal(await tracker.loadPendingRotation(stateKey), null, 'cleared after landing');
 });
 
-test('an expired rotation intent is dropped and a fresh fallback leaf signs the retry', async () => {
+test('an expired v0.3.0 rotation intent is dropped and a fresh fallback leaf signs the retry', async () => {
   const tracker = new MemoryLeafTracker();
   const chain = fakeChain(wallet, (1n << 61n) - 1n);
-  const client = new PqWalletClient(chain.conn, wallet, payer, { tracker });
-  chain.failSends = 1;
-  await assert.rejects(client.rotateRoot());
+  const client = new PqWalletClient(chain.conn, wallet, payer, { tracker, pollIntervalMs: 1 });
+  // A v0.3.0 client signed leaf 63 with an expiring intent that never landed.
+  const legacy = wallet.rotateRoot({ epoch: 0, expirySlot: BigInt(SLOT + ROTATION_EXPIRY_SLOTS) });
+  await tracker.markAttempted(stateKey, 0, ROTATION_LEAF);
+  await tracker.savePendingRotation(stateKey, actionToPending(legacy));
   chain.slot += ROTATION_EXPIRY_SLOTS + 1;
   const res = await client.rotateRoot();
   assert.equal(res.resumed, false);
-  const leaf = chain.sent[1]!.instructions.at(-1)!.data.readUInt32LE(1);
-  assert.equal(leaf, 61, 'leaf 63 already carries a public signature: never signed again');
+  const sentIx = chain.sent[0]!.instructions.at(-1)!;
+  assert.equal(sentIx.data.readUInt32LE(1), 61, 'leaf 63 already carries a public signature: never signed again');
+  assert.equal(sentIx.data.readBigUInt64LE(5), 0n, 'the fallback rotation never expires');
 });
 
 // ------------------------------------------------------------ inspector

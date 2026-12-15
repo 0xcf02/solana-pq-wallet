@@ -607,7 +607,7 @@ export default function Playground() {
                   const kp = Keypair.generate();
                   const rent = await connection.getMinimumBalanceForRentExemption(BUFFER_METADATA_BYTES);
                   const r = await client!.send(
-                    [createBufferAccountIx(client!.feePayer.publicKey, kp.publicKey, 0, rent), initializeBufferIx(kp.publicKey, wallet!.address)],
+                    [createBufferAccountIx(client!.feePayer.publicKey, kp.publicKey, 0, rent), initializeBufferIx(kp.publicKey, wallet!.address, wallet!.state)],
                     [kp],
                   );
                   window.localStorage.setItem(BUFFER_KEY, kp.publicKey.toBase58());

@@ -23,7 +23,6 @@ import {
 } from '@solana/spl-token';
 import {
   PROGRAM_ERRORS,
-  ROTATION_EXPIRY_SLOTS,
   ROTATION_FALLBACK_LEAVES,
   ROTATION_LEAF,
   Tag,
@@ -32,12 +31,14 @@ import {
 import { Buffer } from 'buffer';
 import { fromHex, toHex } from './bytes.js';
 import {
+  LeafStateError,
   MemoryLeafTracker,
   pickNextLeaf,
   reserveLeaf,
   type LeafTracker,
   type PendingIntent,
 } from './leaf-tracker.js';
+import { scanLeafExposures, type HistoryScanResult } from './history.js';
 import { decodeState, isLeafSpent, type WalletState } from './state.js';
 import type { PqWallet, SignedAction } from './wallet.js';
 import type { TransactionSubmitter } from './relay.js';
@@ -63,6 +64,15 @@ export interface ClientOptions {
    * the local fee payer itself).
    */
   guardian?: Signer;
+  /**
+   * Rebuild the leaf record from the chain before the first signature in
+   * each tree (default true; see `scanLeafExposures`). Turn it off only
+   * where the leaf tracker is known to be complete, such as a test
+   * validator without transaction history.
+   */
+  historyScan?: boolean;
+  /** Delay between confirmation polls, in milliseconds (default 1,500). */
+  pollIntervalMs?: number;
 }
 
 export interface SendResult {
@@ -120,7 +130,12 @@ export class PqWalletClient {
   readonly commitment: Commitment;
   readonly cluster: Cluster;
   readonly expirySlots: number;
+  readonly historyScan: boolean;
+  readonly pollIntervalMs: number;
   guardian: Signer | undefined;
+  /** Trees already scanned by this instance (for trackers without `historySynced`). */
+  private readonly scannedEpochs = new Set<number>();
+  private readonly scansInFlight = new Map<number, Promise<HistoryScanResult | null>>();
 
   constructor(
     readonly connection: Connection,
@@ -132,6 +147,8 @@ export class PqWalletClient {
     this.commitment = opts.commitment ?? 'confirmed';
     this.cluster = opts.cluster ?? 'devnet';
     this.expirySlots = opts.expirySlots ?? 300;
+    this.historyScan = opts.historyScan ?? true;
+    this.pollIntervalMs = opts.pollIntervalMs ?? 1500;
     this.guardian = opts.guardian;
   }
 
@@ -182,7 +199,55 @@ export class PqWalletClient {
    */
   async nextAuth(opts: { rotation?: boolean } = {}): Promise<{ state: WalletState; leaf: number; expirySlot: bigint }> {
     const state = await this.requireState();
+    await this.syncLeafHistory(state);
     return { state, ...(await this.reserveAuth(state, opts)) };
+  }
+
+  /**
+   * Make sure the local leaf record of the current tree includes every leaf
+   * whose signature is public on chain (security review SR-01), before
+   * anything is signed in that tree. Runs once per tree: the result is
+   * recorded in the tracker (`markHistorySynced`), so a new install, a
+   * restored seed, cleared storage or a fresh in-memory tracker scans again.
+   *
+   * Exposed leaves are marked as attempted, and a published `RotateRoot`
+   * that has not landed is kept as the pending rotation so `rotateRoot`
+   * resends it byte for byte. Throws `HistoryScanError` (nothing signed) if
+   * the history cannot be read completely, or `LeafStateError` if the
+   * record cannot be stored.
+   */
+  async syncLeafHistory(state?: WalletState): Promise<HistoryScanResult | null> {
+    if (!this.historyScan) return null;
+    const st = state ?? (await this.requireState());
+    const stateKey = this.wallet.state.toBase58();
+    if (this.scannedEpochs.has(st.epoch)) return null;
+    if (await this.tracker.historySynced?.(stateKey, st.epoch)) return null;
+    let inFlight = this.scansInFlight.get(st.epoch);
+    if (!inFlight) {
+      inFlight = this.runHistoryScan(stateKey, st.epoch).finally(() => this.scansInFlight.delete(st.epoch));
+      this.scansInFlight.set(st.epoch, inFlight);
+    }
+    return inFlight;
+  }
+
+  private async runHistoryScan(stateKey: string, epoch: number): Promise<HistoryScanResult> {
+    const res = await scanLeafExposures(this.connection, this.wallet, epoch, { commitment: this.commitment });
+    try {
+      for (const e of res.exposures) await this.tracker.markAttempted(stateKey, epoch, e.leaf);
+      // A published rotation that did not land: keep it, so the retry resends it.
+      // Prefer one that never expires, then the latest expiry.
+      const rank = (e: (typeof res.exposures)[number]) => (e.expirySlot === 0n ? Number.MAX_SAFE_INTEGER : Number(e.expirySlot));
+      const rotations = res.exposures.filter((e) => e.intent).sort((a, b) => rank(b) - rank(a));
+      if (rotations[0]?.intent && this.tracker.savePendingRotation && !(await this.tracker.loadPendingRotation?.(stateKey))) {
+        await this.tracker.savePendingRotation(stateKey, rotations[0].intent);
+      }
+      await this.tracker.markHistorySynced?.(stateKey, epoch);
+    } catch (e) {
+      if (e instanceof LeafStateError) throw e;
+      throw new LeafStateError(`leaf state could not be persisted, nothing was signed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    this.scannedEpochs.add(epoch);
+    return res;
   }
 
   private async reserveAuth(state: WalletState, opts: { rotation?: boolean }): Promise<{ leaf: number; expirySlot: bigint }> {
@@ -201,7 +266,12 @@ export class PqWalletClient {
         null,
       );
     }
-    return { leaf, expirySlot: BigInt(slot + (opts.rotation ? ROTATION_EXPIRY_SLOTS : this.expirySlots)) };
+    // A rotation is signed with expiry 0 (never expires): its digest then
+    // depends only on the seed, the tree and the leaf, so a retry on any
+    // device, with or without the local record, re-signs byte-identical
+    // bytes instead of a second message on the same one-time key (SR-01).
+    // Landing it late can only move the owner to their own next tree.
+    return { leaf, expirySlot: opts.rotation ? 0n : BigInt(slot + this.expirySlots) };
   }
 
   async transferSol(destination: PublicKey, lamports: bigint): Promise<SendResult> {
@@ -264,14 +334,18 @@ export class PqWalletClient {
   /**
    * Replenish keys: move to the next 64-leaf tree, same wallet address.
    *
-   * The signed intent is valid for `ROTATION_EXPIRY_SLOTS` (about 24 h) and
-   * is persisted before broadcast. A retry within that window resends the
-   * exact same PQ-signed instruction (in a fresh outer transaction) instead
-   * of signing the rotation leaf again. Once the stored intent has expired
-   * unlanded, the next attempt signs on a fresh fallback leaf.
+   * The rotation is signed with expiry 0 on leaf 63 (falling back to leaves
+   * 62 and 61 only if leaf 63 already carries another signature), so its
+   * PQ-signed bytes are the same on every attempt and every device. The
+   * intent is persisted before broadcast and resent byte for byte on retry,
+   * with the current guardian (the guardian is not part of the digest). It
+   * is cleared only once an independent read of the state account shows
+   * the epoch has advanced: a relayer's or RPC node's word that the
+   * transaction confirmed is not enough (security review SR-02).
    */
   async rotateRoot(): Promise<SendResult & { nextEpoch: number; resumed: boolean }> {
     const state = await this.requireState();
+    await this.syncLeafHistory(state);
     const stateKey = this.wallet.state.toBase58();
     const signers = this.guardianSigners(state.guardian);
     const nextEpoch = state.epoch + 1;
@@ -279,8 +353,8 @@ export class PqWalletClient {
     const pending = await this.tracker.loadPendingRotation?.(stateKey);
     if (pending) {
       if (await this.pendingStillValid(pending, state)) {
-        const res = await this.send([pendingToInstruction(pending)], signers);
-        await this.clearPendingRotation(stateKey);
+        const res = await this.send([pendingToInstruction(pending, state.guardian)], signers);
+        await this.confirmRotation(stateKey, state.epoch);
         return { ...res, nextEpoch, resumed: true };
       }
       await this.clearPendingRotation(stateKey);
@@ -291,18 +365,41 @@ export class PqWalletClient {
     // Persist before the signature leaves this process; a failed write aborts.
     await this.tracker.savePendingRotation?.(stateKey, actionToPending(action));
     const res = await this.sendAction(action, [], signers);
-    await this.clearPendingRotation(stateKey);
+    await this.confirmRotation(stateKey, state.epoch);
     return { ...res, nextEpoch: action.nextEpoch, resumed: false };
   }
 
-  /** A stored rotation can be resent if its tree, leaf, expiry and guardian still match the chain. */
+  /**
+   * Clear the pending rotation only when the state account, read from this
+   * client's own RPC connection, shows the tree has moved past `epoch`.
+   * Otherwise keep the intent and throw, so the next call resends it.
+   */
+  private async confirmRotation(stateKey: string, epoch: number): Promise<void> {
+    let seen: number | undefined;
+    for (let i = 0; i < 5; i++) {
+      const st = await this.fetchState();
+      seen = st?.epoch;
+      if (st && st.epoch > epoch) {
+        await this.clearPendingRotation(stateKey);
+        return;
+      }
+      if (i < 4) await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+    }
+    throw new PqWalletError(
+      `rotation reported as confirmed, but the on-chain epoch is still ${seen ?? 'unknown'}: ` +
+        'the signed intent is kept and the next rotateRoot() resends it byte for byte',
+      null,
+    );
+  }
+
+  /** A stored rotation can be resent if its program, tree, leaf and expiry still match the chain. */
   private async pendingStillValid(p: PendingIntent, state: WalletState): Promise<boolean> {
     if (p.tag !== Tag.RotateRoot || p.epoch !== state.epoch || isLeafSpent(state.spent, p.leaf)) return false;
     if (p.programId !== this.wallet.programId.toBase58()) return false;
-    const signer = p.keys.find((k) => k.isSigner)?.pubkey ?? null;
-    if (signer !== (state.guardian?.toBase58() ?? null)) return false;
-    const slot = await this.connection.getSlot(this.commitment);
-    return BigInt(p.expirySlot) >= BigInt(slot);
+    if (p.keys[0]?.pubkey !== this.wallet.state.toBase58()) return false;
+    const expiry = BigInt(p.expirySlot);
+    if (expiry === 0n) return true;
+    return expiry >= BigInt(await this.connection.getSlot(this.commitment));
   }
 
   private async clearPendingRotation(stateKey: string): Promise<void> {
@@ -414,7 +511,7 @@ export class PqWalletClient {
         }
         await this.connection.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => undefined);
       }
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, this.pollIntervalMs));
     }
   }
 
@@ -467,11 +564,24 @@ export function actionToPending(action: SignedAction): PendingIntent {
   };
 }
 
-/** Rebuild the exact PQ-signed instruction stored by `actionToPending`. */
-export function pendingToInstruction(p: PendingIntent): TransactionInstruction {
+/**
+ * Rebuild the exact PQ-signed instruction stored by `actionToPending`.
+ *
+ * With `guardian` (a `RotateRoot` only), the accounts are rebuilt as the
+ * state PDA plus the current guardian, if any: the guardian is not part of
+ * the signed digest, so the PQ-signed data stays byte-identical.
+ */
+export function pendingToInstruction(p: PendingIntent, guardian?: PublicKey | null): TransactionInstruction {
+  const keys =
+    guardian !== undefined && p.tag === Tag.RotateRoot && p.keys[0]
+      ? [
+          { pubkey: new PublicKey(p.keys[0].pubkey), isSigner: false, isWritable: true },
+          ...(guardian ? [{ pubkey: guardian, isSigner: true, isWritable: false }] : []),
+        ]
+      : p.keys.map((k) => ({ pubkey: new PublicKey(k.pubkey), isSigner: k.isSigner, isWritable: k.isWritable }));
   return new TransactionInstruction({
     programId: new PublicKey(p.programId),
-    keys: p.keys.map((k) => ({ pubkey: new PublicKey(k.pubkey), isSigner: k.isSigner, isWritable: k.isWritable })),
+    keys,
     data: Buffer.from(fromHex(p.dataHex)),
   });
 }
