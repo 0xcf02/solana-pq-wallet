@@ -1,5 +1,5 @@
 /** Popup UI (vanilla TypeScript, no framework, strict CSP compatible). */
-import type { ActionResult, Envelope, PendingView, PopupRequest, Reply, StatusResult } from './shared.js';
+import type { ActionResult, Envelope, Finding, PendingView, PopupRequest, Reply, StatusResult } from './shared.js';
 
 const app = document.getElementById('app')!;
 const approveId = new URLSearchParams(location.search).get('approve');
@@ -157,30 +157,56 @@ function dashboard(s: StatusResult) {
   $('airdrop').onclick = () => act('Requesting airdrop', async () => void (await send({ type: 'airdrop' })));
 }
 
+const RISK_LABEL: Record<Finding['level'], string> = { block: 'BLOCKED', high: 'HIGH RISK', warn: 'MOVES VALUE', info: 'INFO' };
+
+function findingsHtml(findings: Finding[]): string {
+  return findings
+    .map(
+      (f) => `<div class="finding ${f.level}"><div class="finding-head"><span class="badge">${RISK_LABEL[f.level]}</span><b>${esc(f.title)}</b></div>
+        <div class="mono finding-detail">${esc(f.detail)}</div></div>`,
+    )
+    .join('');
+}
+
 async function approval(id: string) {
+  // Unlock first: the risk review is built with the unlocked wallet.
+  const status = await send<StatusResult>({ type: 'status' });
+  if (!status.unlocked) return locked(() => void approval(id));
   let view: PendingView;
   try {
     view = await send<PendingView>({ type: 'pending', id });
   } catch (e) {
-    app.innerHTML = `<div class="card err">${esc(String(e))}</div>`;
+    app.innerHTML = `<div class="card err">${esc(e instanceof Error ? e.message : String(e))}</div>`;
     return;
   }
-  const status = await send<StatusResult>({ type: 'status' });
-  if (!status.unlocked) return locked(() => void approval(id));
+  const blocked = view.risk === 'block';
+  const needsAck = view.risk === 'high';
   app.innerHTML = `
     <div class="card">
       <b>${view.kind === 'connect' ? 'Connection request' : 'Transaction request'}</b>
       <div class="mono" style="margin:6px 0">${esc(view.origin)}</div>
       ${view.summary.map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
     </div>
+    ${view.findings ? `<div class="card"><label>What the wallet PDA would sign</label>${findingsHtml(view.findings)}</div>` : ''}
+    ${
+      blocked
+        ? '<div class="card err">Solana PQ Wallet never signs this for a website: it would hand the wallet account to another program.</div>'
+        : needsAck
+          ? `<div class="card"><label class="ack"><input type="checkbox" id="ack" /> I understand this instruction can move funds or authorities held by my wallet, and I trust ${esc(view.origin)}.</label></div>`
+          : ''
+    }
     <div class="card"><label>Signing as</label><div class="mono">${status.address}</div>
       <div class="muted">${status.remainingLeaves ?? '?'} one-time keys left in epoch ${status.epoch ?? '?'}</div></div>
-    <div class="row"><button class="primary" id="yes">Approve</button><button class="danger" id="no">Reject</button></div>`;
+    <div class="row">${blocked ? '' : `<button class="primary" id="yes"${needsAck ? ' disabled' : ''}>Approve</button>`}<button class="danger" id="no">Reject</button></div>`;
   const done = async (approved: boolean) => {
-    await send({ type: 'resolve', id, approved });
+    const acknowledged = needsAck && $<HTMLInputElement>('ack').checked;
+    await send({ type: 'resolve', id, approved, acknowledged });
     window.close();
   };
-  $('yes').onclick = () => void done(true);
+  if (!blocked) {
+    $('yes').onclick = () => void done(true);
+    if (needsAck) $<HTMLInputElement>('ack').onchange = () => ($<HTMLButtonElement>('yes').disabled = !$<HTMLInputElement>('ack').checked);
+  }
   $('no').onclick = () => void done(false);
 }
 

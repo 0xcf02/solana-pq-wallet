@@ -3,7 +3,9 @@
 A Chromium Manifest V3 wallet implementing the Solana Wallet Standard on `solana:devnet`.
 
 - `src/background.ts`: key custody and the Devnet client. It also runs the approval queue and wraps dApp
-  instructions into PQ-signed `Execute` calls.
+  instructions into PQ-signed `Execute` calls. Each request is reviewed with the SDK's
+  `inspectWalletInstruction`: `Assign` / `Allocate` of the wallet PDA is blocked, and high-risk or unrecognized
+  instructions need an acknowledgment, enforced again by the worker after approval.
 - `src/inpage.ts`: the Wallet Standard provider (`standard:connect`, `standard:disconnect`, `standard:events`,
   `solana:signAndSendTransaction`).
 - `src/content.ts`: a relay between the page and the worker. It forwards `dapp:*` requests only.

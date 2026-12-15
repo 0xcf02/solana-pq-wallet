@@ -30,3 +30,14 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 a { color: #5eead4; }
 .tabs { display: flex; gap: 6px; }
 .tabs button.active { border-color: #5eead4; color: #5eead4; }
+.finding { border-left: 3px solid #1c2533; padding: 6px 8px; margin-top: 6px; border-radius: 4px; background: #07090d; }
+.finding-head { display: flex; gap: 6px; align-items: center; }
+.finding-detail { color: #8a97ab; font-size: 11px; margin-top: 3px; }
+.badge { font-size: 9px; font-weight: 700; letter-spacing: 0.06em; padding: 1px 5px; border-radius: 4px; border: 1px solid currentColor; }
+.finding.block, .finding.high { border-left-color: #f87171; }
+.finding.block .badge, .finding.high .badge { color: #f87171; }
+.finding.warn { border-left-color: #fbbf24; }
+.finding.warn .badge { color: #fbbf24; }
+.finding.info .badge { color: #8a97ab; }
+label.ack { display: flex; gap: 8px; align-items: flex-start; text-transform: none; letter-spacing: 0; font-size: 12px; color: #e6edf6; margin: 0; }
+label.ack input { width: auto; margin-top: 2px; }

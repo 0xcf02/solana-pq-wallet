@@ -1,1 +1,1 @@
-503810beafd3af68abfcca45d4d8d9bb36fe38605408b5d66da8ec7e4a6246ed  solana-pq-wallet-extension.zip
+7977d7563ae5e9e0201a6d34cdfbb9db3d6f4d1e0bd87a22dc71995b73ea0a68  solana-pq-wallet-extension.zip

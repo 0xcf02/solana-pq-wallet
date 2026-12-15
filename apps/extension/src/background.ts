@@ -19,7 +19,9 @@ import {
   bitmaskString,
   createConnection,
   fromHex,
+  inspectWalletInstruction,
   loadOrCreateBurner,
+  worstRisk,
   PqWallet,
   PqWalletClient,
   randomBytes,
@@ -78,16 +80,26 @@ const toResult = (r: SendResult): ActionResult => ({
 
 // ---------------------------------------------------------------- approvals
 
+interface Decision {
+  approved: boolean;
+  /** The user ticked the high-risk acknowledgment. */
+  acknowledged: boolean;
+  /** The view on screen when the user decided. */
+  shown: PendingView;
+}
+
 interface Pending {
   view: PendingView;
-  resolve: (approved: boolean) => void;
+  resolve: (d: Decision) => void;
   windowId?: number;
+  /** Rebuilds the view when the popup asks for it (after an unlock, the risk review becomes available). */
+  build?: () => Promise<Omit<PendingView, 'id'>>;
 }
 const pending = new Map<string, Pending>();
 
-async function askUser(view: Omit<PendingView, 'id'>): Promise<boolean> {
+async function askUser(view: Omit<PendingView, 'id'>, build?: Pending['build']): Promise<Decision> {
   const id = toHex(randomBytes(8));
-  const approved = new Promise<boolean>((resolve) => pending.set(id, { view: { ...view, id }, resolve }));
+  const approved = new Promise<Decision>((resolve) => pending.set(id, { view: { ...view, id }, resolve, build }));
   const win = await chrome.windows.create({
     url: chrome.runtime.getURL(`popup.html?approve=${id}`),
     type: 'popup',
@@ -103,7 +115,7 @@ chrome.windows.onRemoved.addListener((windowId) => {
   for (const [id, p] of pending) {
     if (p.windowId === windowId) {
       pending.delete(id);
-      p.resolve(false);
+      p.resolve({ approved: false, acknowledged: false, shown: p.view });
     }
   }
 });
@@ -167,13 +179,13 @@ async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
     const wallet = await currentWallet();
     if (wallet && known.includes(origin)) return { address: wallet.address.toBase58() };
     if (req.silent) return { address: null };
-    const ok = await askUser({
+    const { approved } = await askUser({
       origin,
       kind: 'connect',
       summary: ['Share your PQ wallet address with this site.', 'The site cannot move funds without your approval.'],
     });
     const w = await currentWallet();
-    if (!ok || !w) throw new Error('connection rejected');
+    if (!approved || !w) throw new Error('connection rejected');
     await chrome.storage.local.set({ origins: [...new Set([...known, origin])] });
     return { address: w.address.toBase58() };
   }
@@ -184,20 +196,40 @@ async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
   // signAndSend
   if (!known.includes(origin)) throw new Error('site is not connected');
   const bytes = Uint8Array.from(Buffer.from(req.transaction, 'base64'));
-  const preview = (await currentWallet()) ?? null;
-  const plan = preview ? planDappTransaction(preview, bytes) : null;
-  const summary = plan
-    ? [
+  // The review needs the wallet address, so it is (re)built when the
+  // approval window asks for it, after any unlock.
+  const review = async (): Promise<Omit<PendingView, 'id'>> => {
+    const w = await currentWallet();
+    if (!w) return { origin, kind: 'signAndSend', summary: ['Unlock the wallet to review this transaction.'] };
+    const plan = planDappTransaction(w, bytes);
+    const findings = inspectWalletInstruction(plan.target, w.address);
+    return {
+      origin,
+      kind: 'signAndSend',
+      summary: [
         `Program: ${plan.target.programId.toBase58()}`,
         `Accounts: ${plan.target.keys.length}, data: ${plan.target.data.length} bytes`,
         plan.pre.length ? `${plan.pre.length} unsigned setup instruction(s) paid by the gas burner` : 'No setup instructions',
         'Wrapped into a PQ Execute: burns one Merkle-Winternitz leaf.',
-      ]
-    : ['Unlock the wallet to review this transaction.'];
-  const ok = await askUser({ origin, kind: 'signAndSend', summary });
-  if (!ok) throw new Error('transaction rejected');
+      ],
+      findings,
+      risk: worstRisk(findings),
+    };
+  };
+  const decision = await askUser(await review(), review);
+  if (!decision.approved) throw new Error('transaction rejected');
+
+  // Re-derive the review from the bytes that will be signed (defense in
+  // depth: never rely on what the approval window reported).
   const client = await requireClient();
   const { pre, target } = planDappTransaction(client.wallet, bytes);
+  const findings = inspectWalletInstruction(target, client.wallet.address);
+  const risk = worstRisk(findings);
+  if (risk === 'block') {
+    throw new Error(`blocked by Solana PQ Wallet: ${findings.filter((f) => f.level === 'block').map((f) => f.title).join('; ')}`);
+  }
+  if (!decision.shown.findings) throw new Error('transaction was not reviewed: unlock the wallet and resubmit it');
+  if (risk === 'high' && !decision.acknowledged) throw new Error('high-risk instruction was not acknowledged');
   const { state, leaf, expirySlot } = await client.nextAuth();
   const action = client.wallet.execute({ epoch: state.epoch, leaf, expirySlot, instruction: target });
   const res = await client.sendAction(action, pre);
@@ -288,13 +320,15 @@ async function handlePopup(req: PopupRequest): Promise<unknown> {
     case 'pending': {
       const p = pending.get(req.id);
       if (!p) throw new Error('request expired');
+      if (p.build) p.view = { ...(await p.build()), id: req.id };
       return p.view;
     }
     case 'resolve': {
       const p = pending.get(req.id);
       if (p) {
         pending.delete(req.id);
-        p.resolve(req.approved);
+        const blocked = p.view.risk === 'block';
+        p.resolve({ approved: req.approved && !blocked, acknowledged: !!req.acknowledged, shown: p.view });
       }
       return null;
     }

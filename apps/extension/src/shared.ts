@@ -16,7 +16,7 @@ export type PopupRequest =
   | { type: 'rotate' }
   | { type: 'exportSeed'; password: string }
   | { type: 'pending'; id: string }
-  | { type: 'resolve'; id: string; approved: boolean }
+  | { type: 'resolve'; id: string; approved: boolean; acknowledged?: boolean }
   | { type: 'forgetOrigin'; origin: string };
 
 export type DappRequest =
@@ -56,9 +56,21 @@ export interface ActionResult {
   epoch?: number;
 }
 
+export type RiskLevel = 'block' | 'high' | 'warn' | 'info';
+
+export interface Finding {
+  level: RiskLevel;
+  title: string;
+  detail: string;
+}
+
 export interface PendingView {
   id: string;
   origin: string;
   kind: 'connect' | 'signAndSend';
   summary: string[];
+  /** Decoded review of the instruction the wallet PDA would sign (signAndSend, unlocked wallet). */
+  findings?: Finding[];
+  /** Most severe finding: `block` cannot be approved, `high` needs an acknowledgment. */
+  risk?: RiskLevel;
 }
