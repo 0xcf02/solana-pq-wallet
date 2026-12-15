@@ -18,6 +18,8 @@ import { Buffer } from 'buffer';
 import {
   bitmaskString,
   createConnection,
+  decodeJupiterSwap,
+  estimateExecuteTransactionBytes,
   fromHex,
   inspectWalletInstruction,
   loadOrCreateBurner,
@@ -31,8 +33,9 @@ import {
   type KeyValueStore,
   type SendResult,
 } from '@0xcf02/solana-pq';
+import { matchSwapFeeTiers } from '@0xcf02/solana-pq/swap-fee';
 import { decryptSeed, encryptSeed, type EncryptedSeed } from './crypto-store.js';
-import type { ActionResult, DappRequest, Envelope, PendingView, PopupRequest, Reply, StatusResult } from './shared.js';
+import type { ActionResult, BudgetView, DappRequest, Envelope, PendingView, PopupRequest, Reply, StatusResult, SwapFeeView } from './shared.js';
 import { RPC_URL } from './shared.js';
 
 const connection = createConnection(RPC_URL);
@@ -173,6 +176,25 @@ function planDappTransaction(wallet: PqWallet, bytes: Uint8Array) {
   return { pre: ixs.slice(0, idx), target };
 }
 
+/** Swap fee telemetry of the wallet instruction (Jupiter v6 swaps only). */
+function swapView(target: TransactionInstruction): SwapFeeView | null {
+  const s = decodeJupiterSwap(target);
+  if (!s) return null;
+  return {
+    instruction: s.instruction,
+    platformFeeBps: s.platformFeeBps,
+    slippageBps: s.slippageBps,
+    routeSteps: s.routeSteps,
+    matchingTiers: matchSwapFeeTiers(s.platformFeeBps).map((t) => `${t.label} (${t.product})`),
+  };
+}
+
+/** Exact size of the PQ Execute transaction (setup instructions + Execute), before any leaf is reserved. */
+function budgetView(wallet: PqWallet, pre: TransactionInstruction[], target: TransactionInstruction): BudgetView {
+  const b = estimateExecuteTransactionBytes({ instruction: target, wallet: wallet.address, state: wallet.state, pre });
+  return { txBytes: b.txBytes, limit: b.limit, fits: b.fits, reasons: b.reasons };
+}
+
 async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
   const known = await origins();
   if (req.type === 'dapp:connect') {
@@ -214,6 +236,8 @@ async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
       ],
       findings,
       risk: worstRisk(findings),
+      swap: swapView(plan.target),
+      budget: budgetView(w, plan.pre, plan.target),
     };
   };
   const decision = await askUser(await review(), review);
@@ -230,6 +254,9 @@ async function handleDapp(req: DappRequest, origin: string): Promise<unknown> {
   }
   if (!decision.shown.findings) throw new Error('transaction was not reviewed: unlock the wallet and resubmit it');
   if (risk === 'high' && !decision.acknowledged) throw new Error('high-risk instruction was not acknowledged');
+  // Refuse an oversized transaction before a one-time key is reserved for it.
+  const budget = budgetView(client.wallet, pre, target);
+  if (!budget.fits) throw new Error(`cannot sign as one PQ Execute: ${budget.reasons.join('; ')}`);
   const { state, leaf, expirySlot } = await client.nextAuth();
   const action = client.wallet.execute({ epoch: state.epoch, leaf, expirySlot, instruction: target });
   const res = await client.sendAction(action, pre);

@@ -168,6 +168,25 @@ function findingsHtml(findings: Finding[]): string {
     .join('');
 }
 
+function swapHtml(view: PendingView): string {
+  const parts: string[] = [];
+  const s = view.swap;
+  if (s) {
+    const ours = s.matchingTiers.length
+      ? `Matches the Solana PQ Wallet ${esc(s.matchingTiers.join(' / '))} rate.`
+      : `Not a Solana PQ Wallet tier: this fee goes to the site's own fee account.`;
+    parts.push(`<div class="finding ${s.platformFeeBps > 100 ? 'high' : 'info'}"><div class="finding-head"><span class="badge">SWAP FEE</span><b>Jupiter ${esc(s.instruction)}</b></div>
+      <div class="mono finding-detail">Platform fee ${s.platformFeeBps} bps (${(s.platformFeeBps / 100).toFixed(2)}%), signed into the swap bytes. ${ours}
+      Slippage ${s.slippageBps} bps. Route: ${s.routeSteps === 1 ? 'direct, 1 pool' : `${s.routeSteps} steps`}.${s.platformFeeBps > 100 ? ' Above 1%: check the site before approving.' : ''}</div></div>`);
+  }
+  const b = view.budget;
+  if (b) {
+    parts.push(`<div class="finding ${b.fits ? 'info' : 'block'}"><div class="finding-head"><span class="badge">${b.fits ? 'FITS' : 'TOO LARGE'}</span><b>PQ transaction size</b></div>
+      <div class="mono finding-detail">${b.txBytes} of ${b.limit} bytes (Execute adds a 685-byte PQ authorization)${b.fits ? '' : `: ${esc(b.reasons.join('; '))}. It will be refused before any one-time key is used.`}</div></div>`);
+  }
+  return parts.length ? `<div class="card"><label>Fees and routing</label>${parts.join('')}</div>` : '';
+}
+
 async function approval(id: string) {
   // Unlock first: the risk review is built with the unlocked wallet.
   const status = await send<StatusResult>({ type: 'status' });
@@ -188,6 +207,7 @@ async function approval(id: string) {
       ${view.summary.map((l) => `<div class="muted">${esc(l)}</div>`).join('')}
     </div>
     ${view.findings ? `<div class="card"><label>What the wallet PDA would sign</label>${findingsHtml(view.findings)}</div>` : ''}
+    ${swapHtml(view)}
     ${
       blocked
         ? '<div class="card err">Solana PQ Wallet never signs this for a website: it would hand the wallet account to another program.</div>'

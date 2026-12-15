@@ -73,4 +73,24 @@ export interface PendingView {
   findings?: Finding[];
   /** Most severe finding: `block` cannot be approved, `high` needs an acknowledgment. */
   risk?: RiskLevel;
+  /** Decoded swap / routing fee of a Jupiter swap (display only; the P4 review above still gates approval). */
+  swap?: SwapFeeView | null;
+  /** Size of the PQ `Execute` transaction that would be signed. */
+  budget?: BudgetView;
+}
+
+export interface SwapFeeView {
+  instruction: string;
+  platformFeeBps: number;
+  slippageBps: number;
+  routeSteps: number;
+  /** Solana PQ Wallet tiers that charge exactly this fee (empty: the fee goes to the site's own fee account). */
+  matchingTiers: string[];
+}
+
+export interface BudgetView {
+  txBytes: number;
+  limit: number;
+  fits: boolean;
+  reasons: string[];
 }
