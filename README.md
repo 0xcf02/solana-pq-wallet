@@ -9,6 +9,7 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | | |
 |---|---|
 | **Live hub + playground** | **https://solana-pq-wallet.vercel.app** (try it with no wallet: fees sponsored by `/api/relay`) |
+| **Whitepaper** | **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)**: formal construction, security analysis, runtime mechanics, verified benchmarks and Devnet evidence, ecosystem comparison, threat model and limitations, open-core model |
 | Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (protocol v2, SBPFv3, Pinocchio, 34,584 bytes) |
 | PQ-governed program | [`BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr`](https://explorer.solana.com/address/BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr?cluster=devnet): its upgrade authority is a PQ wallet PDA, upgraded on Devnet by a PQ signature |
 | Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 36 real transactions (core wallet, hybrid mode, gas relayer, governance) including 5 attacks rejected on chain |
@@ -19,6 +20,8 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | Mobile | [`apps/mobile`](apps/mobile) (Expo, iOS + Android) |
 | License | Open core: Apache-2.0, with the paymaster, metering, governance and enterprise-onboarding modules under BSL 1.1 ([details](#18-licensing-open-core)) |
 | Business plan | [docs/BUSINESS_PLAN.md](docs/BUSINESS_PLAN.md): products, pricing, unit economics and go-to-market |
+| Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1 |
+| Ecosystem references | [docs/REFERENCES.md](docs/REFERENCES.md): verified notes on SIMD-0385, SIMD-0461, SIMD-0579, Blueshift, Anza PoKoS and Quantumglow |
 
 Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, Devnet only, not audited by a third-party
 firm** (assurance: structured Solana Audit Skill reviews, see [section 5](#5-threat-model-and-security-model)).
