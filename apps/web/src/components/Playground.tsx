@@ -14,6 +14,7 @@ import { createMint, getAccount, getAssociatedTokenAddressSync, getOrCreateAssoc
 import { Buffer } from 'buffer';
 import {
   AUTH_PATH_BYTES,
+  bs58,
   createConnection,
   explorerAddressUrl,
   explorerTxUrl,
@@ -25,6 +26,7 @@ import {
   PqWalletClient,
   PqWalletError,
   randomBytes,
+  RelayFeePayer,
   remainingLeaves,
   ROTATION_LEAF,
   SIG_BYTES,
@@ -35,11 +37,27 @@ import {
   type SendResult,
   type WalletState,
 } from '@0xcf02/solana-pq';
+import {
+  createBufferAccountIx,
+  decodeUpgradeableAccount,
+  fetchProgramGovernance,
+  initializeBufferIx,
+  PqUpgradeAuthority,
+  BUFFER_METADATA_BYTES,
+  type ProgramGovernance,
+} from '@0xcf02/solana-pq/governance';
+import governance from '@/data/governance-evidence.json';
 
 const RPC = process.env.NEXT_PUBLIC_RPC_URL ?? 'https://api.devnet.solana.com';
 const MEMO_PROGRAM = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
 const SEED_KEY = 'pqw:playground:seed';
 const MINT_KEY = 'pqw:playground:mint';
+const GUARDIAN_KEY = 'pqw:playground:guardian';
+const BUFFER_KEY = 'pqw:playground:buffer';
+const RELAY_URL = process.env.NEXT_PUBLIC_RELAY_URL ?? '/api/relay';
+
+type FeeMode = 'relay' | 'burner';
+const governed = governance as { program?: string; authorityWallet?: string; upgradeTx?: string; explorer?: string };
 
 const store: KeyValueStore = {
   getItem: (k) => (typeof window === 'undefined' ? null : window.localStorage.getItem(k)),
@@ -93,12 +111,24 @@ export default function Playground() {
   const [amount, setAmount] = useState('0.01');
   const [tokenAmount, setTokenAmount] = useState('25');
   const [memo, setMemo] = useState('Authorized by a Merkle-Winternitz signature');
+  const [relay, setRelay] = useState<RelayFeePayer | null>(null);
+  const [relayError, setRelayError] = useState<string | null>(null);
+  const [feeMode, setFeeMode] = useState<FeeMode>('relay');
+  const [guardian, setGuardian] = useState<Keypair | null>(null);
+  const [buffer, setBuffer] = useState<string>('');
+  const [bufferAuthority, setBufferAuthority] = useState<string | null>(null);
+  const [newAuthority, setNewAuthority] = useState('');
+  const [governedStatus, setGovernedStatus] = useState<ProgramGovernance | null>(null);
   const logId = useRef(0);
 
   const tracker = useMemo(() => new StorageLeafTracker(store), []);
+  const feePayer = feeMode === 'relay' ? relay : burner;
   const client = useMemo(
-    () => (wallet && burner ? new PqWalletClient(connection, wallet, burner, { tracker, cluster: 'devnet' }) : null),
-    [connection, wallet, burner, tracker],
+    () =>
+      wallet && feePayer
+        ? new PqWalletClient(connection, wallet, feePayer, { tracker, cluster: 'devnet', guardian: guardian ?? undefined })
+        : null,
+    [connection, wallet, feePayer, tracker, guardian],
   );
 
   const push = useCallback((e: Omit<LogEntry, 'id'>) => {
@@ -106,9 +136,19 @@ export default function Playground() {
     setLog((l) => [{ ...e, id: logId.current }, ...l].slice(0, 40));
   }, []);
 
-  // Boot: burner + saved seed.
+  // Boot: relay, burner, guardian, saved seed.
   useEffect(() => {
     void loadOrCreateBurner(store).then(setBurner);
+    RelayFeePayer.connect(RELAY_URL)
+      .then(setRelay)
+      .catch((e: Error) => {
+        setRelayError(e.message);
+        setFeeMode('burner');
+      });
+    const g = window.localStorage.getItem(GUARDIAN_KEY);
+    if (g) setGuardian(Keypair.fromSecretKey(bs58.decode(g)));
+    const b = window.localStorage.getItem(BUFFER_KEY);
+    if (b) setBuffer(b);
     const saved = window.localStorage.getItem(SEED_KEY);
     if (saved) setSeedHex(saved);
     const savedMint = window.localStorage.getItem(MINT_KEY);
@@ -128,6 +168,19 @@ export default function Playground() {
   }, [seedHex]);
 
   const refresh = useCallback(async () => {
+    if (governed.program) {
+      fetchProgramGovernance(connection, new PublicKey(governed.program)).then(setGovernedStatus).catch(() => undefined);
+    }
+    if (buffer) {
+      connection
+        .getAccountInfo(new PublicKey(buffer))
+        .then((acc) => {
+          if (!acc) return setBufferAuthority('closed');
+          const d = decodeUpgradeableAccount(acc.data);
+          setBufferAuthority(d.kind === 'buffer' ? (d.authority?.toBase58() ?? 'none') : d.kind);
+        })
+        .catch(() => undefined);
+    }
     if (!wallet || !burner || !client) return;
     const [st, b, w] = await Promise.all([
       client.fetchState(),
@@ -147,7 +200,7 @@ export default function Playground() {
       }
     }
     setBalances({ burner: b, wallet: w, token });
-  }, [wallet, burner, client, connection, tracker, mint]);
+  }, [wallet, burner, client, connection, tracker, mint, buffer]);
 
   useEffect(() => {
     void refresh();
@@ -210,6 +263,15 @@ export default function Playground() {
 
   const ready = !!client && !busy;
   const initialized = !!state;
+  const hybrid = !!state?.guardian;
+
+  const ensureGuardian = (): Keypair => {
+    if (guardian) return guardian;
+    const kp = Keypair.generate();
+    window.localStorage.setItem(GUARDIAN_KEY, bs58.encode(kp.secretKey));
+    setGuardian(kp);
+    return kp;
+  };
 
   return (
     <div className="mt-8 grid gap-6 lg:grid-cols-[1fr_1.1fr]">
@@ -248,34 +310,54 @@ export default function Playground() {
         </div>
 
         <div className="card">
-          <h2 className="font-semibold">2. Ed25519 gas burner (fees only)</h2>
+          <h2 className="font-semibold">2. Transaction fees</h2>
           <p className="mt-1 text-xs text-mute">
-            Solana still needs one Ed25519 fee-payer signature per transaction. This throwaway key pays fees and has no
-            authority over the wallet.
+            Solana still needs one Ed25519 fee-payer signature per transaction. Neither option has any authority over the
+            wallet: every action is authorized by the Merkle-Winternitz signature.
           </p>
-          {burner && (
-            <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
-              <span className="mono text-xs">{burner.publicKey.toBase58()}</span>
-              <span className="mono text-pq">{sol(balances.burner)} SOL</span>
+          <div className="mt-3 flex flex-wrap gap-2 text-sm">
+            <button className={feeMode === 'relay' ? 'btn-primary' : 'btn-ghost'} disabled={!relay || !!busy} onClick={() => setFeeMode('relay')}>
+              Sponsored (Devnet relayer)
+            </button>
+            <button className={feeMode === 'burner' ? 'btn-primary' : 'btn-ghost'} disabled={!!busy} onClick={() => setFeeMode('burner')}>
+              My own gas burner
+            </button>
+          </div>
+          {feeMode === 'relay' && relay && (
+            <div className="mt-3 space-y-1 text-xs">
+              <div><span className="label">Relayer (fee payer)</span><span className="mono">{relay.publicKey.toBase58()}</span></div>
+              <p className="text-mute">
+                No Ed25519 key needed: the <span className="mono">/api/relay</span> paymaster checks each transaction against a strict
+                policy, signs as fee payer and broadcasts. It can refuse, but it cannot change or redirect anything you signed.
+              </p>
             </div>
           )}
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button
-              className="btn-ghost"
-              disabled={!burner || !!busy}
-              onClick={() =>
-                run('Airdrop 1 SOL to gas burner', async () => {
-                  const sig = await connection.requestAirdrop(burner!.publicKey, LAMPORTS_PER_SOL);
-                  const bh = await connection.getLatestBlockhash();
-                  await connection.confirmTransaction({ signature: sig, ...bh });
-                  push({ label: 'Airdrop 1 SOL to gas burner', ok: true, signature: sig });
-                })
-              }
-            >
-              Request airdrop
-            </button>
-            <a className="btn-ghost" href="https://faucet.solana.com" target="_blank" rel="noreferrer">Open faucet.solana.com</a>
-          </div>
+          {relayError && <p className="mt-2 text-xs text-warn">Relayer unavailable ({relayError}): using the gas burner.</p>}
+          {feeMode === 'burner' && burner && (
+            <>
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+                <span className="mono text-xs">{burner.publicKey.toBase58()}</span>
+                <span className="mono text-pq">{sol(balances.burner)} SOL</span>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  className="btn-ghost"
+                  disabled={!!busy}
+                  onClick={() =>
+                    run('Airdrop 1 SOL to gas burner', async () => {
+                      const sig = await connection.requestAirdrop(burner.publicKey, LAMPORTS_PER_SOL);
+                      const bh = await connection.getLatestBlockhash();
+                      await connection.confirmTransaction({ signature: sig, ...bh });
+                      push({ label: 'Airdrop 1 SOL to gas burner', ok: true, signature: sig });
+                    })
+                  }
+                >
+                  Request airdrop
+                </button>
+                <a className="btn-ghost" href="https://faucet.solana.com" target="_blank" rel="noreferrer">Open faucet.solana.com</a>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="card">
@@ -289,9 +371,24 @@ export default function Playground() {
             <button className="btn-primary" disabled={!ready || initialized} onClick={() => run('Initialize wallet', async () => recordPq('Initialize wallet', await client!.initialize()))}>
               Initialize
             </button>
+            {feeMode === 'relay' && (
+              <button
+                className="btn-ghost"
+                disabled={!ready || !initialized || !relay}
+                onClick={() =>
+                  run('Devnet SOL drip from the relayer', async () => {
+                    const r = await relay!.drip(wallet!.state, wallet!.address);
+                    push({ label: `Relayer drip: ${sol(r.lamports)} SOL to the PQ wallet`, ok: true, signature: r.signature });
+                  })
+                }
+              >
+                Get Devnet SOL
+              </button>
+            )}
             <button
               className="btn-ghost"
-              disabled={!ready}
+              disabled={!ready || feeMode !== 'burner'}
+              title="Paid by the gas burner"
               onClick={() =>
                 run('Fund wallet with 0.1 SOL', async () => {
                   const tx = new Transaction().add(
@@ -306,7 +403,8 @@ export default function Playground() {
             </button>
             <button
               className="btn-ghost"
-              disabled={!ready}
+              disabled={!ready || feeMode !== 'burner'}
+              title="Paid by the gas burner"
               onClick={() =>
                 run('Create test SPL token and mint 1,000 to the wallet', async () => {
                   const m = await createMint(connection, burner!, burner!.publicKey, null, 6);
@@ -407,6 +505,147 @@ export default function Playground() {
             </button>
           </div>
         </div>
+        <div className="card">
+          <div className="flex items-center justify-between">
+            <h2 className="font-semibold">5. Hybrid mode: Ed25519 guardian + XMSS</h2>
+            <span className={`mono text-xs ${hybrid ? 'text-pq' : 'text-mute'}`}>{hybrid ? 'ON' : 'off'}</span>
+          </div>
+          <p className="mt-1 text-xs text-mute">
+            For the transition period an institution can require <em>both</em> signature families: every PQ action must also be
+            co-signed by a classical Ed25519 guardian. Zero extra instruction bytes; one key and one signature on the wire (or one
+            byte if the guardian pays the fees). Enabling, changing and disabling it are PQ-signed too.
+          </p>
+          <div className="mt-3 space-y-1 text-xs">
+            <div><span className="label">On-chain guardian</span><span className="mono break-all">{state?.guardian?.toBase58() ?? 'none (PQ only)'}</span></div>
+            {guardian && <div><span className="label">Guardian key in this browser</span><span className="mono break-all">{guardian.publicKey.toBase58()}</span></div>}
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              className="btn-primary"
+              disabled={!ready || !initialized || hybrid}
+              onClick={() =>
+                run('Enable hybrid mode', async () => {
+                  const g = ensureGuardian();
+                  recordPq('SetGuardian: hybrid mode ON (PQ + guardian signatures)', await client!.setGuardian(g));
+                })
+              }
+            >
+              Enable hybrid mode
+            </button>
+            <button
+              className="btn-ghost"
+              disabled={!ready || !initialized || !hybrid}
+              onClick={() => run('Disable hybrid mode', async () => recordPq('SetGuardian: hybrid mode OFF', await client!.setGuardian(null)))}
+            >
+              Disable
+            </button>
+            <button
+              className="btn-ghost border-bad/50 text-bad"
+              disabled={!ready || !initialized || !hybrid}
+              onClick={() =>
+                run('PQ-only attempt in hybrid mode', async () => {
+                  const { state: st, leaf, expirySlot } = await client!.nextAuth();
+                  // Leave the guardian out on purpose and only simulate. The
+                  // signature still reaches the RPC node, so the one-time key
+                  // is burned locally first and never signs anything else.
+                  const a = wallet!.transferSol({ epoch: st.epoch, leaf, expirySlot, destination: recipient(), lamports: 1n });
+                  await tracker.markAttempted(wallet!.state.toBase58(), st.epoch, leaf);
+                  const sim = await client!.simulate([a.instruction]);
+                  const msg = sim.ok ? 'UNEXPECTED: accepted without guardian' : `${sim.error?.name ?? 'rejected'}: ${sim.error?.message ?? ''}`;
+                  push({ label: 'PQ signature without the guardian (simulated)', ok: !sim.ok, error: msg });
+                })
+              }
+            >
+              Try without guardian
+            </button>
+          </div>
+        </div>
+
+        <div className="card">
+          <h2 className="font-semibold">6. Program governance: PQ upgrade authority</h2>
+          <p className="mt-1 text-xs text-mute">
+            A program&apos;s <span className="mono">BPFLoaderUpgradeable</span> authority is usually a hot Ed25519 key. Here it is the PQ
+            wallet PDA: only a Merkle-Winternitz signature, wrapped by <span className="mono">Execute</span>, can upgrade the program or
+            move its authority.
+          </p>
+          {governed.program && (
+            <div className="mt-3 space-y-1 rounded-lg border border-edge/60 p-2 text-xs">
+              <div className="font-semibold text-slate-200">Live Devnet program governed by a PQ wallet</div>
+              <div>
+                <span className="label">Program</span>
+                <a className="mono break-all text-pq underline" href={explorerAddressUrl(governed.program)} target="_blank" rel="noreferrer">{governed.program}</a>
+              </div>
+              <div>
+                <span className="label">Upgrade authority (read live from ProgramData)</span>
+                <span className="mono break-all">{governedStatus ? (governedStatus.authority?.toBase58() ?? 'immutable') : '...'}</span>
+              </div>
+              <div className={governedStatus?.authority?.toBase58() === governed.authorityWallet ? 'text-pq' : 'text-mute'}>
+                {governedStatus?.authority?.toBase58() === governed.authorityWallet ? 'Authority is a PQ wallet PDA (no private key exists for it).' : 'See docs/DEVNET.md for its history.'}
+              </div>
+              {governed.upgradeTx && (
+                <a className="text-pq underline" href={explorerTxUrl(governed.upgradeTx)} target="_blank" rel="noreferrer">PQ-signed upgrade transaction</a>
+              )}
+            </div>
+          )}
+          <div className="mt-3 text-xs">
+            <span className="label">Try it: a loader-v3 buffer whose authority is your PQ wallet</span>
+            {buffer ? (
+              <div className="space-y-1">
+                <a className="mono break-all text-pq underline" href={explorerAddressUrl(buffer)} target="_blank" rel="noreferrer">{buffer}</a>
+                <div><span className="label">Authority</span><span className="mono break-all">{bufferAuthority ?? '...'}</span></div>
+              </div>
+            ) : (
+              <span className="text-mute">none yet</span>
+            )}
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              className="btn-ghost"
+              disabled={!ready || !initialized}
+              onClick={() =>
+                run('Create governed buffer', async () => {
+                  const kp = Keypair.generate();
+                  const rent = await connection.getMinimumBalanceForRentExemption(BUFFER_METADATA_BYTES);
+                  const r = await client!.send(
+                    [createBufferAccountIx(client!.feePayer.publicKey, kp.publicKey, 0, rent), initializeBufferIx(kp.publicKey, wallet!.address)],
+                    [kp],
+                  );
+                  window.localStorage.setItem(BUFFER_KEY, kp.publicKey.toBase58());
+                  setBuffer(kp.publicKey.toBase58());
+                  push({ label: 'Loader-v3 buffer created, authority = PQ wallet PDA', ok: true, signature: r.signature, txBytes: r.txBytes, cu: r.computeUnits });
+                })
+              }
+            >
+              Create governed buffer
+            </button>
+            <input className="input max-w-[14rem]" placeholder="new authority address" value={newAuthority} onChange={(e) => setNewAuthority(e.target.value)} />
+            <button
+              className="btn-primary"
+              disabled={!ready || !initialized || !buffer || bufferAuthority !== wallet?.address.toBase58() || !newAuthority}
+              onClick={() =>
+                run('PQ-signed SetAuthority', async () => {
+                  const next = new PublicKey(newAuthority.trim());
+                  recordPq('PQ-signed loader-v3 SetAuthority (authority hand-off)', await new PqUpgradeAuthority(client!).setBufferAuthority(new PublicKey(buffer), next));
+                })
+              }
+            >
+              PQ SetAuthority
+            </button>
+            <button
+              className="btn-ghost"
+              disabled={!ready || !initialized || !buffer || bufferAuthority !== wallet?.address.toBase58()}
+              onClick={() =>
+                run('PQ-signed Close', async () => {
+                  recordPq('PQ-signed loader-v3 Close (rent back to the PQ wallet)', await new PqUpgradeAuthority(client!).closeBuffer(new PublicKey(buffer), wallet!.address));
+                  window.localStorage.removeItem(BUFFER_KEY);
+                  setBuffer('');
+                })
+              }
+            >
+              PQ Close (reclaim rent)
+            </button>
+          </div>
+        </div>
       </div>
 
       <div className="space-y-5">
@@ -414,7 +653,7 @@ export default function Playground() {
           <div className="flex items-center justify-between">
             <h2 className="font-semibold">Spent-leaf bitmask</h2>
             <span className="mono text-xs text-mute">
-              epoch {state?.epoch ?? '-'} | {state ? remainingLeaves(state.spent) : '-'} keys left | {state ? state.actions.toString() : '-'} actions
+              epoch {state?.epoch ?? '-'} | {state ? remainingLeaves(state.spent) : '-'} keys left | {state ? state.actions.toString() : '-'} actions{hybrid ? ' | hybrid' : ''}
             </span>
           </div>
           <div className="mt-4 grid grid-cols-16 gap-1" style={{ gridTemplateColumns: 'repeat(16, minmax(0, 1fr))' }}>

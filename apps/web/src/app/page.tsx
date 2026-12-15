@@ -2,6 +2,7 @@ import Link from 'next/link';
 import benchmarks from '@/data/benchmarks.json';
 import deployment from '@/data/deployment.json';
 import evidence from '@/data/devnet-evidence.json';
+import governance from '@/data/governance-evidence.json';
 
 type Bench = { action: string; samples: number; cuMin: number; cuMean: number; cuMax: number; ixDataBytes: number; txBytes: number };
 type Ev = { step: string; signature: string; explorer: string; txBytes?: number; computeUnits?: number | null; error?: string; note?: string };
@@ -13,6 +14,11 @@ const ACTION_LABEL: Record<string, string> = {
   transfer_token: 'PQ SPL transfer (TransferChecked)',
   execute_system_transfer: 'PQ arbitrary CPI (Execute)',
   rotate: 'rotate_root',
+  transfer_sol_hybrid_guardian_is_fee_payer: 'Hybrid SOL transfer (guardian = fee payer)',
+  transfer_sol_hybrid_separate_guardian: 'Hybrid SOL transfer (separate guardian key)',
+  set_guardian: 'SetGuardian (enable / change hybrid mode)',
+  execute_loader_v3_upgrade: 'PQ program upgrade (loader-v3 Upgrade via Execute)',
+  execute_loader_v3_set_authority: 'PQ upgrade-authority hand-off (SetAuthority)',
 };
 
 function Stat({ k, v }: { k: string; v: string }) {
@@ -38,6 +44,9 @@ export default function Home() {
   const ev = ((evidence as { evidence?: Ev[] }).evidence ?? []) as Ev[];
   const dep = deployment as { deployTx?: string; elfSha256?: string; elfBytes?: number };
   const maxTx = results.reduce((m, r) => Math.max(m, r.txBytes), 0);
+  const meanCu = results.find((r) => r.action === 'transfer_sol')?.cuMean;
+  const gov = governance as { program?: string; authorityWallet?: string; evidence?: Ev[] };
+  const govEv = (gov.evidence ?? []) as Ev[];
 
   return (
     <div className="space-y-24 pt-16">
@@ -61,8 +70,8 @@ export default function Home() {
         <div className="grid grid-cols-2 gap-3">
           <Stat v="560 B" k="WOTS+ signature (35 x 16 bytes)" />
           <Stat v="96 B" k="Merkle proof (height 6)" />
-          <Stat v={maxTx ? `${maxTx} B` : '< 1,232 B'} k="Largest transaction (SPL transfer)" />
-          <Stat v="~40k CU" k="Mean on-chain verification + action" />
+          <Stat v={maxTx ? `${maxTx} B` : '< 1,232 B'} k="Largest transaction (PQ program upgrade)" />
+          <Stat v={meanCu ? `~${Math.round(meanCu / 1000)}k CU` : '~41k CU'} k="Mean on-chain verification + transfer" />
           <Stat v="64" k="One-time keys per Merkle root" />
           <Stat v="Unlimited" k="Root rotations, same address forever" />
         </div>
@@ -117,16 +126,72 @@ export default function Home() {
         </div>
       </section>
 
+      <section id="institutions">
+        <h2 className="text-2xl font-semibold">Built for the institutions that face the risk first</h2>
+        <p className="mt-2 max-w-3xl text-sm text-mute">
+          A retail user can move funds once a migration path exists. A protocol cannot move its{' '}
+          <span className="mono">BPFLoaderUpgradeable</span> authority, its treasury or its DAO executor after the fact: whoever
+          recovers that one Ed25519 key can replace the program for every user at once. Solana PQ Wallet turns those keys into
+          post-quantum smart-wallet PDAs today.
+        </p>
+        <div className="mt-6 grid gap-3 md:grid-cols-4">
+          <FlowBox
+            title="Domain-separated hashing (v2)"
+            body="Every one of the ~600 SHA-256 calls per verification runs under its own tweak: program id, wallet, tree, epoch, leaf, chain, step, height and node index. Precomputation cannot be amortized across positions, wallets or deployments. Zero extra bytes."
+            accent="border-pq/50"
+          />
+          <FlowBox
+            title="Hybrid Ed25519 + XMSS"
+            body="An optional guardian must co-sign every PQ action. Defense in depth while hash-based keys earn institutional trust: an attacker needs both a classical and a post-quantum break. Zero instruction bytes; 1 byte if the guardian pays fees."
+            accent="border-rot/50"
+          />
+          <FlowBox
+            title="PQ upgrade authority"
+            body="The wallet PDA holds a program's loader-v3 upgrade authority. Upgrades and authority hand-offs are Execute-wrapped loader instructions, covered byte for byte by the signature, and fit in 1,119 bytes."
+            accent="border-pq/50"
+          />
+          <FlowBox
+            title="Gas relayer (/api/relay)"
+            body="A policy-checked Devnet paymaster signs only as fee payer, so evaluators drive PQ transactions with no Ed25519 key at all. It can refuse a transaction, never alter one."
+            accent="border-warn/50"
+          />
+        </div>
+        {govEv.length > 0 && (
+          <div className="card mt-4 overflow-x-auto !p-0">
+            <div className="p-3 text-sm">
+              Live Devnet governance: program{' '}
+              <a className="mono text-pq underline" href={`https://explorer.solana.com/address/${gov.program}?cluster=devnet`} target="_blank" rel="noreferrer">{gov.program}</a>{' '}
+              whose upgrade authority is the PQ wallet PDA <span className="mono">{gov.authorityWallet}</span>.
+            </div>
+            <table className="w-full text-sm">
+              <tbody>
+                {govEv.map((e) => (
+                  <tr key={e.signature} className="border-t border-edge/50">
+                    <td className="p-3">{e.step}</td>
+                    <td className="mono p-3 text-right">{e.txBytes ?? ''}</td>
+                    <td className="mono p-3 text-right">{e.computeUnits ?? ''}</td>
+                    <td className={`p-3 text-xs ${e.note ? 'text-warn' : 'text-pq'}`}>{e.error ?? 'success'}</td>
+                    <td className="p-3"><a className="mono text-xs text-pq underline" href={e.explorer} target="_blank" rel="noreferrer">{e.signature.slice(0, 10)}...</a></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       <section id="how">
         <h2 className="text-2xl font-semibold">How it works</h2>
         <div className="mt-6 grid gap-3 md:grid-cols-4">
           <FlowBox title="1. Master seed (32 bytes)" body="Deterministically derives 64 WOTS+ one-time keys per epoch (SLH-DSA-style PRF). Back it up once; every future tree is derived from it." />
           <FlowBox title="2. Merkle root (16 bytes)" body="The 64 compressed WOTS+ public keys are hashed into a height-6 tree. Only the root and a public seed are stored on chain." accent="border-pq/50" />
           <FlowBox title="3. State PDA + wallet PDA" body="State holds root, epoch and spent-leaf bitmask. The wallet PDA (your address) holds SOL, owns token accounts and signs CPIs." />
-          <FlowBox title="4. Ed25519 gas burner" body="A throwaway key only pays fees. It has zero authority: a quantum attacker who breaks it gets a few cents of gas." accent="border-warn/50" />
+          <FlowBox title="4. Fee payer: relayer or gas burner" body="A relayer or a throwaway key only pays fees. It has zero authority: a quantum attacker who breaks it gets a few cents of gas. In hybrid mode an Ed25519 guardian co-signs as well." accent="border-warn/50" />
         </div>
         <div className="card mt-4 mono overflow-x-auto text-xs leading-6 text-mute">
-          <div>digest = Trunc16(SHA-256(&quot;SOLANA-PQ-WALLET-v1&quot; || program_id || state || epoch || leaf || expiry_slot || tag || action))</div>
+          <div>digest = Trunc16(SHA-256(&quot;SOLANA-PQ-WALLET-v2&quot; || program_id || state || wallet || epoch || leaf || expiry_slot || tag || action))</div>
+          <div>seed = Trunc16(SHA-256(&quot;SOLANA-PQ-WALLET/v2/tweak&quot; || program_id || genesis_pub_seed || pub_seed || epoch))</div>
+          <div>F(x) = Trunc16(SHA-256(seed || ADRS[type, chain, step, height, epoch, leaf, index] || x)), one 48-byte block per step</div>
           <div>sig_i = F^d_i(sk_i), i = 0..34 (32 message digits + 3 checksum digits, base 16)</div>
           <div>on chain: pk_i = F^(15-d_i)(sig_i) -&gt; leaf = T(pk) -&gt; root&apos; via 6 sibling hashes -&gt; root&apos; == root and bit[leaf] == 0</div>
           <div>then: bit[leaf] = 1 -&gt; invoke_signed(action, seeds = [&quot;pq-wallet&quot;, vault_id, bump])</div>
@@ -139,13 +204,15 @@ export default function Home() {
           <table className="mt-3 w-full text-sm">
             <tbody className="[&_td]:py-1.5 [&_td:first-child]:text-mute">
               <tr><td>Hash</td><td className="mono">SHA-256 (sol_sha256 syscall), truncated to n = 16 bytes</td></tr>
-              <tr><td>Tweakable hash</td><td className="mono">T(PK.seed, ADRS, M), 8-byte ADRS</td></tr>
+              <tr><td>Tweakable hash</td><td className="mono">T(seed, ADRS, M), per-tree seed binds program, wallet, epoch; 16-byte ADRS</td></tr>
               <tr><td>Winternitz w</td><td className="mono">16 (4 bits per chain)</td></tr>
               <tr><td>Chains</td><td className="mono">len1 = 32, len2 = 3, len = 35</td></tr>
               <tr><td>Merkle height</td><td className="mono">h = 6, 64 leaves, leaf 63 reserved for rotation</td></tr>
               <tr><td>Signature + proof</td><td className="mono">560 + 96 = 656 bytes</td></tr>
               <tr><td>Security level</td><td className="mono">SLH-DSA-128 parameters (NIST category 1)</td></tr>
               <tr><td>Replay protection</td><td className="mono">u64 spent-leaf bitmask + epoch + expiry slot</td></tr>
+              <tr><td>Intent binding</td><td className="mono">program id, state PDA, wallet PDA, epoch, leaf, expiry</td></tr>
+              <tr><td>Hybrid mode</td><td className="mono">optional Ed25519 guardian co-signature</td></tr>
             </tbody>
           </table>
         </div>
@@ -154,8 +221,9 @@ export default function Home() {
           <p className="mt-3 text-sm leading-relaxed text-mute">
             With w = 16, n = 20 bytes needs 43 chains (860-byte signature) and n = 24 needs 51 chains (1,224 bytes).
             Adding the Merkle proof, the account keys of an SPL transfer and the fee-payer signature pushes both past
-            the 1,232-byte packet. n = 16 is exactly the SLH-DSA-128 security parameter standardized in FIPS 205. Every
-            hash is domain-separated by its address (tweak) and public seed, which rules out multi-target attacks.
+            the 1,232-byte packet. n = 16 is exactly the SLH-DSA-128 security parameter standardized in FIPS 205. Truncation
+            is safe only with strict domain separation: every hash runs under a per-tree seed (program, wallet, epoch) and a
+            16-byte address (epoch, leaf, chain, step, height, index), so an attacker cannot attack many targets at once.
           </p>
         </div>
       </section>
@@ -250,21 +318,27 @@ eas build -p android --profile preview   # installable APK`}</pre>
       </section>
 
       <section className="card">
-        <h2 className="text-xl font-semibold">Roadmap</h2>
-        <div className="mt-4 grid gap-4 text-sm text-mute md:grid-cols-3">
+        <h2 className="text-xl font-semibold">Institutional production roadmap</h2>
+        <div className="mt-4 grid gap-4 text-sm text-mute md:grid-cols-4">
           <div>
-            <div className="font-semibold text-slate-200">Now (Devnet MVP)</div>
-            Persistent PQ wallet program, SDK, Wallet Standard extension, Expo app, public benchmarks.
+            <div className="font-semibold text-slate-200">Phase 1: now (Devnet)</div>
+            Persistent XMSS wallet with v2 domain separation, hybrid Ed25519 + XMSS mode, PQ upgrade-authority governance and
+            a policy-checked gas relayer.
           </div>
           <div>
-            <div className="font-semibold text-slate-200">Next (Q1 2027)</div>
-            Independent audit, relayer network with fee sponsorship, address lookup tables for large CPIs, PQ multisig
-            (M-of-N roots), treasury and upgrade-authority templates.
+            <div className="font-semibold text-slate-200">Phase 2: Q1 2027</div>
+            External cryptographic and program audit, formal verification of the u64 bitmask transitions, air-gapped
+            offline signing (intents sign no blockhash).
           </div>
           <div>
-            <div className="font-semibold text-slate-200">After the protocol migration (2027+)</div>
-            Swap the Ed25519 gas burner for native PQ transaction signatures when Solana ships them; wallet addresses
-            and funds stay where they are.
+            <div className="font-semibold text-slate-200">Phase 3: Q2 2027</div>
+            Migration bridge to Solana&apos;s native PQ Key Registry (targeted for March 31, 2027) and to Falcon-512 / ML-DSA-44
+            verification once the runtime exposes it.
+          </div>
+          <div>
+            <div className="font-semibold text-slate-200">Phase 4: H2 2027</div>
+            Institutional custody: on-chain timelocks, M-of-N post-quantum thresholds, HSM-backed signing and policy
+            engines.
           </div>
         </div>
       </section>

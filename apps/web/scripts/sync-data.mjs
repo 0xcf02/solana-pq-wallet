@@ -9,7 +9,7 @@ const docs = resolve(here, '../../../docs');
 const out = resolve(here, '../src/data');
 mkdirSync(out, { recursive: true });
 
-for (const name of ['benchmarks.json', 'deployment.json', 'devnet-evidence.json']) {
+for (const name of ['benchmarks.json', 'deployment.json', 'devnet-evidence.json', 'governance-evidence.json']) {
   const src = resolve(docs, name);
   if (existsSync(src)) copyFileSync(src, resolve(out, name));
   else if (!existsSync(resolve(out, name))) writeFileSync(resolve(out, name), '{}\n');
