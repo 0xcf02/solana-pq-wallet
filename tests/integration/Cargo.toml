@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Run against the n = 24 (category 3) program build: benchmarks and n24 tests.
+n24 = ["pq-xmss/n24"]
+
 [dependencies]
 pq-xmss = { path = "../../crates/pq-xmss", features = ["signer"] }
 litesvm = "0.18.4"
