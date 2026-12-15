@@ -4,7 +4,7 @@
 // Change License: Apache-2.0.
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Connection } from '@solana/web3.js';
 import {
   connectionRpc,
@@ -19,7 +19,7 @@ import {
 
 type ClusterChoice = 'mainnet' | 'devnet' | 'custom';
 
-const PUBLIC_RPC = {
+export const PUBLIC_RPC = {
   mainnet: process.env.NEXT_PUBLIC_MAINNET_RPC_URL || 'https://api.mainnet-beta.solana.com',
   devnet: process.env.NEXT_PUBLIC_RPC_URL || 'https://api.devnet.solana.com',
 };
@@ -34,7 +34,7 @@ const PRESETS: { label: string; cluster: ClusterChoice; ids: string }[] = [
   { label: 'Mainnet: SPL Token (immutable)', cluster: 'mainnet', ids: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' },
 ];
 
-const EXPOSURE_STYLE: Record<Exposure, string> = {
+export const EXPOSURE_STYLE: Record<Exposure, string> = {
   critical: 'border-bad/60 bg-bad/10 text-bad',
   high: 'border-warn/60 bg-warn/10 text-warn',
   medium: 'border-warn/40 bg-warn/5 text-warn',
@@ -42,7 +42,7 @@ const EXPOSURE_STYLE: Record<Exposure, string> = {
   none: 'border-edge bg-ink text-mute',
 };
 
-interface Result {
+export interface Result {
   input: string;
   scan?: ProgramScan;
   command?: string;
@@ -50,7 +50,7 @@ interface Result {
   source?: string;
 }
 
-async function scanViaServer(cluster: 'mainnet' | 'devnet', id: string): Promise<Result | 'fallback'> {
+export async function scanViaServer(cluster: 'mainnet' | 'devnet', id: string): Promise<Result | 'fallback'> {
   const res = await fetch(`/api/scan?cluster=${cluster}&program=${encodeURIComponent(id)}`);
   const body = (await res.json().catch(() => ({}))) as { scan?: ProgramScan; command?: string; error?: string; source?: string };
   if (res.status === 503 || res.status === 429) return 'fallback';
@@ -58,7 +58,7 @@ async function scanViaServer(cluster: 'mainnet' | 'devnet', id: string): Promise
   return { input: id, scan: body.scan, command: body.command, source: body.source };
 }
 
-async function scanInBrowser(rpcUrl: string, cluster: string, id: string): Promise<Result> {
+export async function scanInBrowser(rpcUrl: string, cluster: string, id: string): Promise<Result> {
   try {
     const conn = new Connection(rpcUrl, { commitment: 'confirmed', disableRetryOnRateLimit: true });
     const scan = await scanProgram(connectionRpc(conn), parseProgramId(id), cluster);
@@ -191,6 +191,18 @@ export default function AuthorityScanner() {
     }
     setBusy(false);
   };
+
+  // Deep link from the landing page: /enterprise?cluster=devnet&program=<id>
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    const program = q.get('program')?.trim();
+    if (!program) return;
+    const c: ClusterChoice = q.get('cluster') === 'devnet' ? 'devnet' : 'mainnet';
+    setCluster(c);
+    setInput(program);
+    void run([program], c);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const submit = () => {
     const ids = [...new Set(input.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];

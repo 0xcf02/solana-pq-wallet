@@ -420,7 +420,7 @@ await gov.setAuthority(program, successorWalletPda);      // PQ -> PQ hand-off, 
   governance:devnet`) reproduces the full lifecycle on Devnet: deploy with an Ed25519 key, hand the authority to a
   PQ wallet, enable hybrid mode, stage v2 in a PQ-owned buffer, two attacks rejected on chain, PQ upgrade, the
   program logs v2, PQ hand-off to a successor PQ wallet.
-- The playground (`/playground`, card 6) shows the live governed program's authority read from its ProgramData
+- The playground (`/playground`, Governance tab) shows the live governed program's authority read from its ProgramData
   account, and lets anyone create a loader-v3 buffer owned by their own PQ wallet, then hand its authority over
   or close it, all PQ-signed and relay-sponsored.
 - The LiteSVM suite covers the same flow, including tampered spill accounts and the powerless former authority.

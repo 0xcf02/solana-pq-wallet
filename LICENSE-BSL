@@ -18,6 +18,7 @@ Licensed Work:        Solana PQ Wallet institutional modules, version 0.2.0 and
                         - apps/web/src/app/api/scan/route.ts
                         - apps/web/src/app/enterprise/page.tsx
                         - apps/web/src/components/AuthorityScanner.tsx
+                        - apps/web/src/components/QuickScan.tsx
                         - packages/sdk/src/paymaster.ts
                         - packages/sdk/src/swap-fee.ts
                         - packages/sdk/test/commercial.test.ts

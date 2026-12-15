@@ -80,16 +80,11 @@ export default function SwapFeePreview({ treasury }: { treasury: string | null }
   const { quote, plan } = view;
   const notional = sol * solUsd;
   return (
-    <section id="swap-fee" className="card mt-10 space-y-4">
-      <div>
-        <h2 className="text-xl font-semibold">Swap routing fee: transparent, signed, non-custodial</h2>
-        <p className="mt-1 max-w-3xl text-sm text-mute">
-          A vault swap would be one Jupiter Swap V2 <span className="mono">/build</span> instruction wrapped in a PQ <span className="mono">Execute</span>. The
-          fee is Jupiter&apos;s <span className="mono">platformFeeBps</span> inside the bytes the user signs, paid atomically into a treasury token account. No
-          second fee transfer is added, and the helper refuses a route unless its signed fee equals the tier, it is a single direct pool, and it fits the
-          1,232-byte packet. This preview uses a sample instruction in Jupiter&apos;s exact <span className="mono">route_v2</span> layout; nothing is sent.
-        </p>
-      </div>
+    <div className="space-y-4">
+      <p className="text-sm text-mute">
+        The fee is Jupiter&apos;s <span className="mono">platformFeeBps</span>, signed inside the swap bytes. No second transfer; sample{' '}
+        <span className="mono">route_v2</span> instruction, nothing is sent.
+      </p>
       <div className="grid gap-4 md:grid-cols-4">
         <label className="block">
           <span className="label">Tier</span>
@@ -153,6 +148,6 @@ export default function SwapFeePreview({ treasury }: { treasury: string | null }
           {treasury ? <span className="mono">{treasury}</span> : 'a placeholder owner (set TREASURY_FEE_RECIPIENT to the treasury PQ wallet)'}.
         </div>
       </div>
-    </section>
+    </div>
   );
 }

@@ -1,7 +1,9 @@
+import { Fragment } from 'react';
 import Link from 'next/link';
 import { PAYMASTER_TIER_IDS, PAYMASTER_TIERS } from '@0xcf02/solana-pq/paymaster';
 import { TREASURY_FEE_TIERS } from '@0xcf02/solana-pq/swap-fee';
 import PricingEstimator from '@/components/PricingEstimator';
+import SwapFeePreview from '@/components/SwapFeePreview';
 import { OFFERINGS, STATUS_DISCLOSURE, type Offering, type PlanColumn } from '@/data/pricing';
 
 export const metadata = {
@@ -9,6 +11,13 @@ export const metadata = {
   description:
     'Post-quantum authority, paymaster, cold vault and readiness-migration offerings for Solana, with an interactive cost estimator. Complements Squads: hash-based plus lattice defense in depth.',
 };
+
+/** Treasury owner of the swap fee accounts (server env, read at build time). */
+function treasury(): string | null {
+  const v = process.env.TREASURY_FEE_RECIPIENT?.trim();
+  if (!v || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(v)) return null;
+  return v;
+}
 
 const money = (v: number) => `$${v.toLocaleString('en-US', { maximumFractionDigits: 3 })}`;
 
@@ -139,14 +148,30 @@ export default function PricingPage() {
             </li>
             <li>We never hold a seed, XMSS secret or guardian key.</li>
           </ul>
-          <Link href="/playground#swap-fee" className="btn-ghost mt-4">
+          <a href="#swap-fee" className="btn-ghost mt-4">
             Inspect the swap fee bytes
-          </Link>
+          </a>
         </div>
       </section>
 
       {offerings.map((o) => (
-        <OfferingTable key={o.id} o={o} />
+        <Fragment key={o.id}>
+          <OfferingTable o={o} />
+          {o.id === 'C' && (
+            <details id="swap-fee" className="card group scroll-mt-20">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-3">
+                <span>
+                  <span className="font-semibold">Swap routing fee preview</span>
+                  <span className="ml-2 text-xs text-mute">Vault tiers · Jupiter platformFeeBps · fits-a-PQ-Execute check</span>
+                </span>
+                <span className="text-mute transition group-open:rotate-180">▾</span>
+              </summary>
+              <div className="mt-4">
+                <SwapFeePreview treasury={treasury()} />
+              </div>
+            </details>
+          )}
+        </Fragment>
       ))}
 
       <section>
