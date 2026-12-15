@@ -2,7 +2,8 @@
 //!
 //! Accounts:
 //! 0. `[signer, writable]` payer (any account, pays rent only)
-//! 1. `[writable]`         state PDA(["pq-state", root || pub_seed])
+//! 1. `[writable]`         state PDA(["pq-state", root || pub_seed]) (two id
+//!                         seeds in the n = 24 build)
 //! 2. `[]`                 system program
 //!
 //! Initialization needs no PQ signature: the vault id *is* the first root,
@@ -21,17 +22,18 @@
 
 use crate::{
     error::VaultError,
+    pda_seeds, signer_seeds,
     state::{self, VaultState, STATE_LEN},
     STATE_SEED, WALLET_SEED,
 };
 use pinocchio::{
-    cpi::{Seed, Signer},
+    cpi::Signer,
     error::ProgramError,
     sysvars::{rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
-use pq_xmss::{vault_id, Hash, N};
+use pq_xmss::{vault_id, Hash, N, VAULT_ID_BYTES};
 
 pub fn process(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> ProgramResult {
     let [payer, state_acc, system_program, ..] = accounts else {
@@ -50,18 +52,21 @@ pub fn process(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> P
     let pub_seed: Hash = args[N..].try_into().unwrap();
     let id = vault_id(&root, &pub_seed);
 
-    let (state_pda, state_bump) = Address::find_program_address(&[STATE_SEED, &id], program_id);
+    if root == [0u8; N] {
+        return Err(VaultError::InvalidRotation.into());
+    }
+    let (state_pda, state_bump) = Address::find_program_address(&pda_seeds(STATE_SEED, &id), program_id);
     if state_acc.address() != &state_pda {
         return Err(VaultError::InvalidPda.into());
     }
-    let (_, wallet_bump) = Address::find_program_address(&[WALLET_SEED, &id], program_id);
+    let (_, wallet_bump) = Address::find_program_address(&pda_seeds(WALLET_SEED, &id), program_id);
 
     if state_acc.owned_by(program_id) {
         return Err(VaultError::AlreadyInitialized.into());
     }
 
     let bump = [state_bump];
-    let seeds = [Seed::from(STATE_SEED), Seed::from(&id), Seed::from(&bump)];
+    let seeds = signer_seeds(STATE_SEED, &id, &bump);
     let signer = Signer::from(&seeds);
     let rent = Rent::get()?.try_minimum_balance(STATE_LEN)?;
 
@@ -89,12 +94,13 @@ pub fn process(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> P
     data[state::OFF_VERSION] = state::VERSION;
     data[state::OFF_STATE_BUMP] = state_bump;
     data[state::OFF_WALLET_BUMP] = wallet_bump;
-    data[state::OFF_VAULT_ID..state::OFF_VAULT_ID + 32].copy_from_slice(&id);
+    data[state::OFF_VAULT_ID..state::OFF_VAULT_ID + VAULT_ID_BYTES].copy_from_slice(&id);
     let mut st = VaultState(&mut data);
     st.set_epoch(0);
     st.set_spent(0);
     st.set_actions(0);
     st.set_tree(&root, &pub_seed);
     st.set_guardian(&state::NO_GUARDIAN);
+    st.set_escape_after(0);
     Ok(())
 }

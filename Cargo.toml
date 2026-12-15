@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/pq-xmss", "programs/pq-wallet", "programs/governed-demo", "tests/integration"]
+members = [
+  "crates/pq-xmss",
+  "programs/pq-wallet",
+  "programs/governed-demo",
+  "programs/test-transfer-hook",
+  "tests/integration",
+]
 
 [workspace.package]
 version = "0.1.0"

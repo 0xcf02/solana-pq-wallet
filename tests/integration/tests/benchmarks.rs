@@ -60,16 +60,16 @@ fn benchmarks() {
     svm.airdrop(&dest, 1_000_000_000).unwrap();
     let mut sol = Series::default();
     for leaf in 0..62u32 {
-        let ix = vault.transfer_sol_ix(leaf, 0, &dest, 1_000 + leaf as u64);
+        let ix = vault.transfer_sol_ix(leaf, EXP, &dest, 1_000 + leaf as u64);
         sol.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
     }
     out.push(sol.json("transfer_sol"));
 
     // Rotate with the reserved leaf.
     let mut rot = Series::default();
-    let (ix, next) = vault.rotate_root_ix(63, 0);
-    rot.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
-    vault.keys = next;
+    let (ix, _) = vault.rotate_root_ix(63, 0);
+    let (stage, _) = vault.rotate(&mut svm, &payer, 63, None).unwrap();
+    rot.push(stage, &ix);
 
     // TransferToken over 30 leaves of the second tree.
     let mint = CreateMint::new(&mut svm, &payer).decimals(6).send().unwrap();
@@ -84,15 +84,15 @@ fn benchmarks() {
         .unwrap();
     MintTo::new(&mut svm, &payer, &mint, &source, 1_000_000_000).send().unwrap();
     let mut tok = Series::default();
-    for leaf in 0..30u32 {
-        let ix = vault.transfer_token_ix(leaf, 0, &source, &mint, &destination, 1 + leaf as u64, 6, &TOKEN_PROGRAM);
+    for leaf in 1..31u32 {
+        let ix = vault.transfer_token_ix(leaf, EXP, &source, &mint, &destination, 1 + leaf as u64, 6, &TOKEN_PROGRAM);
         tok.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
     }
     out.push(tok.json("transfer_token"));
 
     // Execute: system transfer CPI over 30 leaves.
     let mut exe = Series::default();
-    for leaf in 30..60u32 {
+    for leaf in 31..61u32 {
         let mut data = 2u32.to_le_bytes().to_vec();
         data.extend_from_slice(&(10_000 + leaf as u64).to_le_bytes());
         let inner = Instruction {
@@ -100,16 +100,16 @@ fn benchmarks() {
             accounts: vec![AccountMeta::new(vault.wallet, true), AccountMeta::new(dest, false)],
             data,
         };
-        let ix = vault.execute_ix(leaf, 0, &inner);
+        let ix = vault.execute_ix(leaf, EXP, &inner);
         exe.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
     }
     out.push(exe.json("execute_system_transfer"));
 
     // More rotations to get several samples.
     for _ in 0..9 {
-        let (ix, next) = vault.rotate_root_ix(63, 0);
-        rot.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
-        vault.keys = next;
+        let (ix, _) = vault.rotate_root_ix(63, 0);
+        let (stage, _) = vault.rotate(&mut svm, &payer, 63, None).unwrap();
+        rot.push(stage, &ix);
     }
     out.push(rot.json("rotate"));
 
@@ -119,29 +119,27 @@ fn benchmarks() {
     svm.airdrop(&hv.wallet, 1_000_000_000_000).unwrap();
     let g = payer.pubkey();
     let mut sg = Series::default();
-    let ix = with_signer(hv.set_guardian_ix(0, 0, g.as_array()), &g);
+    let ix = with_signer(hv.set_guardian_ix(0, EXP, g.as_array()), &g);
     sg.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
     let mut hyb = Series::default();
     for leaf in 1..31u32 {
-        let ix = with_signer(hv.transfer_sol_ix(leaf, 0, &dest, 2_000 + leaf as u64), &g);
+        let ix = with_signer(hv.transfer_sol_ix(leaf, EXP, &dest, 2_000 + leaf as u64), &g);
         hyb.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
     }
     out.push(hyb.json("transfer_sol_hybrid_guardian_is_fee_payer"));
     // Hybrid with a separate guardian key (+1 key, +1 signature).
     let guardian = Keypair::new();
     let gk = guardian.pubkey();
-    let ix = with_signer(with_signer(hv.set_guardian_ix(31, 0, gk.as_array()), &g), &gk);
+    let ix = with_signer(with_signer(hv.set_guardian_ix(31, EXP, gk.as_array()), &g), &gk);
     sg.push(send_with_signers(&mut svm, &payer, &[ix.clone()], &[&guardian]).unwrap(), &ix);
     let mut hyb2 = Series::default();
     for leaf in 32..62u32 {
-        let ix = with_signer(hv.transfer_sol_ix(leaf, 0, &dest, 3_000 + leaf as u64), &gk);
+        let ix = with_signer(hv.transfer_sol_ix(leaf, EXP, &dest, 3_000 + leaf as u64), &gk);
         hyb2.push(send_with_signers(&mut svm, &payer, &[ix.clone()], &[&guardian]).unwrap(), &ix);
     }
     out.push(hyb2.json("transfer_sol_hybrid_separate_guardian"));
     out.push(sg.json("set_guardian"));
-    let (ix, next) = hv.rotate_root_ix(63, 0);
-    send_with_signers(&mut svm, &payer, &[with_signer(ix, &gk)], &[&guardian]).unwrap();
-    hv.keys = next;
+    hv.rotate(&mut svm, &payer, 63, Some(&guardian)).unwrap();
     let _ = hv;
 
     // Governance: PQ wallet as loader-v3 upgrade authority.
@@ -169,14 +167,14 @@ fn benchmarks() {
         )
         .unwrap();
         let inner = loader_v3::upgrade_ix(&program.pubkey(), &buffer, &payer.pubkey(), &gov.wallet);
-        let ix = gov.execute_ix(i as u32, 0, &inner);
+        let ix = gov.execute_ix(i as u32, EXP, &inner);
         upg.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
         let slot = svm.get_sysvar::<solana_clock::Clock>().slot;
         svm.warp_to_slot(slot + 1);
     }
     out.push(upg.json("execute_loader_v3_upgrade"));
     let mut seta = Series::default();
-    let ix = gov.execute_ix(20, 0, &loader_v3::set_authority_ix(&programdata, &gov.wallet, Some(&deployer.pubkey())));
+    let ix = gov.execute_ix(20, EXP, &loader_v3::set_authority_ix(&programdata, &gov.wallet, Some(&deployer.pubkey())));
     seta.push(send(&mut svm, &payer, &[ix.clone()]).unwrap(), &ix);
     out.push(seta.json("execute_loader_v3_set_authority"));
 

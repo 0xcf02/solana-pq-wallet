@@ -34,7 +34,7 @@ fn hybrid_mode_requires_both_signature_families() {
     svm.airdrop(&dest, SOL).unwrap();
 
     // Enabling needs the PQ signature and the new guardian's own signature.
-    let enable = vault.set_guardian_ix(0, 0, g.as_array());
+    let enable = vault.set_guardian_ix(0, EXP, g.as_array());
     assert_custom(send(&mut svm, &payer, &[enable.clone()]), err::GUARDIAN_SIGNATURE_MISSING);
     let landed = send_with_signers(&mut svm, &payer, &[with_signer(enable, &g)], &[&guardian]).unwrap();
     println!("set_guardian: {} CU, {} bytes", landed.compute_units, landed.tx_bytes);
@@ -42,36 +42,38 @@ fn hybrid_mode_requires_both_signature_families() {
 
     // PQ signature alone is no longer enough.
     assert_custom(
-        send(&mut svm, &payer, &[vault.transfer_sol_ix(1, 0, &dest, SOL)]),
+        send(&mut svm, &payer, &[vault.transfer_sol_ix(1, EXP, &dest, SOL)]),
         err::GUARDIAN_SIGNATURE_MISSING,
     );
     // Guardian signature with a forged PQ signature is not enough either.
-    let mut forged = with_signer(vault.transfer_sol_ix(1, 0, &dest, SOL), &g);
+    let mut forged = with_signer(vault.transfer_sol_ix(1, EXP, &dest, SOL), &g);
     forged.data[200] ^= 1;
     assert_custom(send_with_signers(&mut svm, &payer, &[forged], &[&guardian]), err::INVALID_SIGNATURE);
     // A guardian listed but not signing does not count.
-    let mut unsigned = vault.transfer_sol_ix(1, 0, &dest, SOL);
+    let mut unsigned = vault.transfer_sol_ix(1, EXP, &dest, SOL);
     unsigned.accounts.push(AccountMeta::new_readonly(g, false));
     assert_custom(send(&mut svm, &payer, &[unsigned]), err::GUARDIAN_SIGNATURE_MISSING);
     // No leaf was burned by any rejected attempt.
     assert_eq!(read_state(&svm, &vault.state).spent, 0b1);
 
     // Both together: accepted. Guardian as a separate signer (+32 B key, +64 B sig).
-    let l = send_with_signers(&mut svm, &payer, &[with_signer(vault.transfer_sol_ix(1, 0, &dest, SOL), &g)], &[&guardian])
+    let l = send_with_signers(&mut svm, &payer, &[with_signer(vault.transfer_sol_ix(1, EXP, &dest, SOL), &g)], &[&guardian])
         .unwrap();
     println!("hybrid transfer_sol (guardian != fee payer): {} CU, {} bytes", l.compute_units, l.tx_bytes);
     assert!(l.tx_bytes <= 1232);
 
     // Every PQ instruction is covered, including rotation.
-    let (rot, _) = vault.rotate_root_ix(63, 0);
+    let (rot, next) = vault.rotate_root_ix(63, 0);
     assert_custom(send(&mut svm, &payer, &[rot]), err::GUARDIAN_SIGNATURE_MISSING);
+    let confirm = vault.confirm_rotation_ix(&next, 0, 0);
+    assert_custom(send(&mut svm, &payer, &[confirm]), err::INVALID_PENDING_ROTATION);
 
     // Disabling needs the current guardian too.
-    let disable = vault.set_guardian_ix(2, 0, &[0u8; 32]);
+    let disable = vault.set_guardian_ix(2, EXP, &[0u8; 32]);
     assert_custom(send(&mut svm, &payer, &[disable.clone()]), err::GUARDIAN_SIGNATURE_MISSING);
     send_with_signers(&mut svm, &payer, &[with_signer(disable, &g)], &[&guardian]).unwrap();
     assert_eq!(read_state(&svm, &vault.state).guardian, [0u8; 32]);
-    send(&mut svm, &payer, &[vault.transfer_sol_ix(3, 0, &dest, SOL)]).unwrap();
+    send(&mut svm, &payer, &[vault.transfer_sol_ix(3, EXP, &dest, SOL)]).unwrap();
     assert_eq!(svm.get_balance(&dest).unwrap(), 3 * SOL);
 }
 
@@ -83,9 +85,9 @@ fn guardian_as_fee_payer_costs_one_byte() {
     let vault = init_vault(&mut svm, &payer, 102);
     let dest = Keypair::new().pubkey();
     svm.airdrop(&dest, SOL).unwrap();
-    let plain = send(&mut svm, &payer, &[vault.transfer_sol_ix(0, 0, &dest, 1)]).unwrap();
-    send(&mut svm, &payer, &[with_signer(vault.set_guardian_ix(1, 0, payer.pubkey().as_array()), &payer.pubkey())]).unwrap();
-    let hybrid = send(&mut svm, &payer, &[with_signer(vault.transfer_sol_ix(2, 0, &dest, 1), &payer.pubkey())]).unwrap();
+    let plain = send(&mut svm, &payer, &[vault.transfer_sol_ix(0, EXP, &dest, 1)]).unwrap();
+    send(&mut svm, &payer, &[with_signer(vault.set_guardian_ix(1, EXP, payer.pubkey().as_array()), &payer.pubkey())]).unwrap();
+    let hybrid = send(&mut svm, &payer, &[with_signer(vault.transfer_sol_ix(2, EXP, &dest, 1), &payer.pubkey())]).unwrap();
     println!(
         "transfer_sol: PQ-only {} B / {} CU, hybrid (guardian = fee payer) {} B / {} CU",
         plain.tx_bytes, plain.compute_units, hybrid.tx_bytes, hybrid.compute_units
@@ -98,7 +100,7 @@ fn guardian_cannot_be_an_account_that_never_signs() {
     let (mut svm, payer) = setup();
     let vault = init_vault(&mut svm, &payer, 103);
     for (leaf, bad) in [(0u32, vault.wallet), (1, vault.state), (2, PROGRAM_ID)] {
-        let ix = with_signer(vault.set_guardian_ix(leaf, 0, bad.as_array()), &bad);
+        let ix = with_signer(vault.set_guardian_ix(leaf, EXP, bad.as_array()), &bad);
         // The runtime would refuse an outer signature for a PDA; the program
         // must refuse even if the account is only listed.
         let mut ix = ix;
@@ -117,12 +119,12 @@ fn trees_are_bound_to_the_program_deployment() {
     let master = [104u8; 32];
     let foreign = XmssKeypair::from_master_seed(&master, 0, &[0x11; 32]);
     let id = vault_id(&foreign.root(), &foreign.pub_seed);
-    let vault = Vault { master, keys: foreign, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id) };
+    let vault = Vault { master, keys: foreign, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id), pending: pending_pda(&id) };
     send(&mut svm, &payer, &[vault.initialize_ix(&payer.pubkey())]).unwrap();
     svm.airdrop(&vault.wallet, SOL).unwrap();
     let dest = Keypair::new().pubkey();
     assert_custom(
-        send(&mut svm, &payer, &[vault.transfer_sol_ix(0, 0, &dest, 1_000_000)]),
+        send(&mut svm, &payer, &[vault.transfer_sol_ix(0, EXP, &dest, 1_000_000)]),
         err::INVALID_SIGNATURE,
     );
 }
@@ -159,12 +161,12 @@ fn pq_wallet_governs_a_program_upgrade_authority() {
 
     // 4. A relayer cannot redirect the spill (buffer rent refund) of a signed upgrade.
     let upgrade = loader_v3::upgrade_ix(&program.pubkey(), &buffer, &payer.pubkey(), &vault.wallet);
-    let mut tampered = vault.execute_ix(0, 0, &upgrade);
+    let mut tampered = vault.execute_ix(0, EXP, &upgrade);
     tampered.accounts[3 + 3].pubkey = deployer.pubkey();
     assert_custom(send(&mut svm, &payer, &[tampered]), err::INVALID_SIGNATURE);
 
     // 5. PQ-signed upgrade, wrapped by Execute, fits in one packet.
-    let ix = vault.execute_ix(1, 0, &upgrade);
+    let ix = vault.execute_ix(1, EXP, &upgrade);
     let landed = send(&mut svm, &payer, &[ix]).unwrap();
     println!("execute(loader-v3 Upgrade): {} CU, {} bytes", landed.compute_units, landed.tx_bytes);
     assert!(landed.tx_bytes <= 1232);
@@ -176,13 +178,13 @@ fn pq_wallet_governs_a_program_upgrade_authority() {
     // 6. PQ-signed authority transfer to a second PQ wallet (PQ -> PQ handoff).
     let successor = init_vault(&mut svm, &payer, 106);
     let set = loader_v3::set_authority_ix(&programdata, &vault.wallet, Some(&successor.wallet));
-    let landed = send(&mut svm, &payer, &[vault.execute_ix(2, 0, &set)]).unwrap();
+    let landed = send(&mut svm, &payer, &[vault.execute_ix(2, EXP, &set)]).unwrap();
     println!("execute(loader-v3 SetAuthority): {} CU, {} bytes", landed.compute_units, landed.tx_bytes);
     assert_eq!(loader_v3::programdata_authority(&svm, &programdata), Some(successor.wallet));
 
     // 7. The previous PQ wallet has no authority left.
     let back = loader_v3::set_authority_ix(&programdata, &vault.wallet, Some(&vault.wallet));
-    assert!(send(&mut svm, &payer, &[vault.execute_ix(3, 0, &back)]).is_err());
+    assert!(send(&mut svm, &payer, &[vault.execute_ix(3, EXP, &back)]).is_err());
 }
 
 /// Governance with hybrid mode on: the upgrade needs the PQ signature and
@@ -210,15 +212,15 @@ fn hybrid_upgrade_fits_when_guardian_pays_fees() {
     )
     .unwrap();
     let g: Address = payer.pubkey();
-    send(&mut svm, &payer, &[with_signer(vault.set_guardian_ix(0, 0, g.as_array()), &g)]).unwrap();
+    send(&mut svm, &payer, &[with_signer(vault.set_guardian_ix(0, EXP, g.as_array()), &g)]).unwrap();
 
     // Spill to a non-signing treasury: if the guardian's key appeared in the
     // account list anyway (e.g. as spill), its transaction signature would
     // count, which is the intended semantics.
     let treasury = Keypair::new().pubkey();
     let upgrade = loader_v3::upgrade_ix(&program.pubkey(), &buffer, &treasury, &vault.wallet);
-    assert_custom(send(&mut svm, &payer, &[vault.execute_ix(1, 0, &upgrade)]), err::GUARDIAN_SIGNATURE_MISSING);
-    let landed = send(&mut svm, &payer, &[with_signer(vault.execute_ix(1, 0, &upgrade), &g)]).unwrap();
+    assert_custom(send(&mut svm, &payer, &[vault.execute_ix(1, EXP, &upgrade)]), err::GUARDIAN_SIGNATURE_MISSING);
+    let landed = send(&mut svm, &payer, &[with_signer(vault.execute_ix(1, EXP, &upgrade), &g)]).unwrap();
     println!("hybrid execute(loader-v3 Upgrade): {} CU, {} bytes", landed.compute_units, landed.tx_bytes);
     assert!(landed.tx_bytes <= 1232);
 }

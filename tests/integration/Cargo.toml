@@ -18,3 +18,5 @@ solana-transaction = { version = "4.1", features = ["wincode"] }
 solana-message = { version = "4", features = ["wincode"] }
 solana-clock = "3"
 spl-token-interface = "3.0"
+solana-account = "4"
+proptest = "1"

@@ -38,6 +38,25 @@ pub enum VaultError {
     GuardianSignatureMissing = 14,
     /// The guardian may not be the wallet PDA, the state PDA or the program.
     InvalidGuardian = 15,
+    /// Only `RotateRoot`, `ConfirmRotation` and `RevokeLeaves` may be signed
+    /// without an expiry slot (protocol v3, SR-10).
+    ExpiryRequired = 16,
+    /// The expiry slot is more than `MAX_EXPIRY_HORIZON_SLOTS` ahead.
+    ExpiryTooFar = 17,
+    /// A revocation mask is empty or includes the rotation leaf.
+    InvalidRevocation = 18,
+    /// The pending-rotation account is missing, malformed or stale.
+    InvalidPendingRotation = 19,
+    /// A rotation would install the current tree, or an all-zero root.
+    InvalidRotation = 20,
+    /// `GuardianEscape` on a wallet without a guardian.
+    NoGuardian = 21,
+    /// `GuardianEscape` before the escape delay has passed.
+    EscapeNotReady = 22,
+    /// The state account has a version this program cannot read.
+    UnsupportedStateVersion = 23,
+    /// `TransferToken` lists more transfer-hook accounts than supported.
+    TooManyHookAccounts = 24,
 }
 
 impl From<VaultError> for ProgramError {

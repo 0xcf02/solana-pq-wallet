@@ -9,13 +9,9 @@
 //!
 //! Signed body: `destination (32) || lamports (u64 le)`.
 
-use super::{authorize, check_wallet, split_auth};
-use crate::{error::VaultError, tag, WALLET_SEED};
-use pinocchio::{
-    cpi::{Seed, Signer},
-    error::ProgramError,
-    AccountView, Address, ProgramResult,
-};
+use super::{authorize, check_wallet, split_auth, Tree};
+use crate::{error::VaultError, signer_seeds, tag, WALLET_SEED};
+use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
 use pinocchio_system::instructions::Transfer;
 
 pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
@@ -32,10 +28,10 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     let lamports = u64::from_le_bytes(args.try_into().unwrap());
 
     let body: [&[u8]; 2] = [destination.address().as_array(), args];
-    let ok = authorize(program_id, accounts, state, tag::TRANSFER_SOL, &auth, &body)?;
+    let ok = authorize(program_id, accounts, state, tag::TRANSFER_SOL, &auth, &body, Tree::Current)?;
     check_wallet(wallet, &ok)?;
 
     let bump = [ok.wallet_bump];
-    let seeds = [Seed::from(WALLET_SEED), Seed::from(&ok.vault_id), Seed::from(&bump)];
+    let seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &bump);
     Transfer { from: wallet, to: destination, lamports }.invoke_signed(&[Signer::from(&seeds)])
 }

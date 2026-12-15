@@ -15,10 +15,13 @@
 //!
 //! The guardian may be any account that can sign: an institution's Ed25519
 //! key, a hardware-backed key, or a multisig PDA that invokes this program
-//! through CPI with `invoke_signed`.
+//! through CPI with `invoke_signed` (for example a Squads v4 vault, tested in
+//! `tests/integration/tests/squads.rs`). Any successful `SetGuardian` clears
+//! a pending `GuardianEscape` timer.
 
-use super::{authorize, has_signer, split_auth};
+use super::{authorize, has_signer, split_auth, Tree};
 use crate::{
+    emit,
     error::VaultError,
     state::{VaultState, NO_GUARDIAN},
     tag,
@@ -35,7 +38,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     }
     let new_guardian: [u8; 32] = args.try_into().unwrap();
     let body: [&[u8]; 1] = [args];
-    let ok = authorize(program_id, accounts, state, tag::SET_GUARDIAN, &auth, &body)?;
+    let ok = authorize(program_id, accounts, state, tag::SET_GUARDIAN, &auth, &body, Tree::Current)?;
 
     if new_guardian != NO_GUARDIAN {
         // The wallet PDA can only sign through this program (and self-CPI is
@@ -54,6 +57,11 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
 
     let mut state_view = *state;
     let mut data = state_view.try_borrow_mut()?;
-    VaultState(&mut data).set_guardian(&new_guardian);
+    let mut st = VaultState(&mut data);
+    st.set_guardian(&new_guardian);
+    // A guardian change (or removal) by owner and guardian together ends any
+    // pending escape.
+    st.set_escape_after(0);
+    emit(&[b"pq:guardian-set", &new_guardian]);
     Ok(())
 }
