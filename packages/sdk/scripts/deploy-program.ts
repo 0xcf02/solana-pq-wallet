@@ -182,6 +182,29 @@ async function main() {
     sig = await sendAndConfirmTransaction(conn, tx, [payer, programKp]);
     console.log(`deployed ${programId.toBase58()} (max data len ${maxDataLen})\ntx       ${sig}`);
   } else {
+    // A larger ELF needs a larger ProgramData account first (loader-v3
+    // ExtendProgram, tag 6; SIMD-0431 asks for at least 10,240 bytes).
+    const pd = await conn.getAccountInfo(programData);
+    const need = PROGRAMDATA_META + elf.length - (pd?.data.length ?? 0);
+    if (need > 0) {
+      const additional = Math.max(need, 10_240);
+      const ext = new Transaction().add(
+        priority(),
+        new TransactionInstruction({
+          programId: LOADER,
+          keys: [
+            { pubkey: programData, isSigner: false, isWritable: true },
+            { pubkey: programId, isSigner: false, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+            { pubkey: payer.publicKey, isSigner: true, isWritable: true },
+          ],
+          data: Buffer.concat([u32(6), u32(additional)]),
+        }),
+      );
+      const extSig = await sendAndConfirmTransaction(conn, ext, [payer]);
+      console.log(`extended ProgramData by ${additional} bytes
+tx       ${extSig}`);
+    }
     const tx = new Transaction().add(
       priority(),
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),

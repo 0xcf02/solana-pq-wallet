@@ -3,9 +3,16 @@
   "programId": "PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp",
   "programData": "2oHwFUbfnC4GWPMqLgw8vqqtWBkZ2LKms4R2HLmjmHux",
   "upgradeAuthority": "EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB",
-  "elfBytes": 34584,
-  "elfSha256": "54c04daa117769a9e4d3a292a91079333ac83661f06e825dc6a6d51f10ca3bf1",
+  "elfBytes": 46800,
+  "elfSha256": "c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5",
   "sbpfVersion": "v3",
-  "deployTx": "5ZDAxJab1NafheH9xofvqBjjTQgJTr346qUvZzZkcU86aeRahVsPv5xVkP2gG2dE9Eu4PXU8ufLY6NkPZujfqmHJ",
-  "deployedAt": "2026-12-15T01:18:09.076Z"
+  "deployTx": "qTdn47EHKjPRk6TerdrUUwbA7Q1QndQGDpxANzfy4zW6yWy7SbFyv2mmxzGRDwUv1KA9DgE8LfqmCqNQfAHHimp",
+  "deployedAt": "2026-12-15T21:44:23.944Z",
+  "extendTx": "5zrcKeDEXZMRWjBpwQ1NRvRmX7MTnLL4LB5xmZSEPTS4T16FdE6V6YXPGmSvomzXcMSeerHWPru5e7Ve8PoejY1J",
+  "extendBytes": 12216,
+  "previousBuild": {
+    "elfSha256": "54c04daa117769a9e4d3a292a91079333ac83661f06e825dc6a6d51f10ca3bf1",
+    "elfBytes": 34584,
+    "deployTx": "5ZDAxJab1NafheH9xofvqBjjTQgJTr346qUvZzZkcU86aeRahVsPv5xVkP2gG2dE9Eu4PXU8ufLY6NkPZujfqmHJ"
+  }
 }

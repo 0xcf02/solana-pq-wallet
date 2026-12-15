@@ -10,9 +10,9 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 |---|---|
 | **Live hub + playground** | **https://solana-pq-wallet.vercel.app** (try it with no wallet: fees sponsored by `/api/relay`) |
 | **Whitepaper** | **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)**: formal construction, security analysis, runtime mechanics, verified benchmarks and Devnet evidence, ecosystem comparison, threat model and limitations, open-core model |
-| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (still the v0.3.1 build, protocol v2, 34,584 bytes; the v0.4.0 protocol v3 build, `c6f4c2d5…`, 46,800 bytes, is v2-state-compatible and awaits a Devnet deploy) |
+| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (protocol v3 build `c6f4c2d5…`, 46,800 bytes, SBPFv3, Pinocchio; upgraded in place on 2026-12-15, v2 wallets keep working) |
 | PQ-governed program | [`BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr`](https://explorer.solana.com/address/BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr?cluster=devnet): its upgrade authority is a PQ wallet PDA, upgraded on Devnet by a PQ signature |
-| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 36 real transactions (core wallet, hybrid mode, gas relayer, governance) including 5 attacks rejected on chain |
+| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 42 real transactions on the protocol v3 build (core wallet, two-phase rotation, revocation of a leaked signature, a v1 transfer, hybrid mode, gas relayer, governance) including 6 attacks rejected on chain |
 | Web hub + playground + relayer | [`apps/web`](apps/web) (Next.js 16, `/api/relay` Devnet paymaster, deploys on Vercel) |
 | SDK | [`packages/sdk`](packages/sdk) (`@0xcf02/solana-pq`; commercial subpaths `/governance`, `/paymaster`, `/swap-fee`) |
 | Pricing and enterprise | [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) (4 offerings, cost estimator) and [`/enterprise`](https://solana-pq-wallet.vercel.app/enterprise) (live upgrade-authority exposure scanner) |
@@ -43,8 +43,8 @@ firm** (assurance: structured Solana Audit Skill reviews, see [section 5](#5-thr
 | Upgrades | v2 state is read and relabeled (no stranding); `sol_log_data` events on key transitions | `protocol_v3.rs` |
 | Assurance | CI, deterministic benchmarks, fuzzing, PoCs for every Medium finding, verifiable build | `docs/assurance`, `scripts/verify-build.sh` |
 
-Not done in this release (approval needed): the Devnet deploy of the v3 build and the hand-off of this program's
-upgrade authority. Commands: [docs/GOVERNANCE.md](docs/GOVERNANCE.md) and the release notes.
+Deployed to Devnet on 2026-12-15 with fresh evidence ([docs/DEVNET.md](docs/DEVNET.md)). Not done (approval needed):
+the hand-off of this program's upgrade authority to PQ governance ([docs/GOVERNANCE.md](docs/GOVERNANCE.md)).
 
 ---
 
@@ -113,7 +113,7 @@ an optional classical co-signer.
 
 | Project | Scheme and cost | Status | Difference from Solana PQ Wallet |
 |---|---|---|---|
-| **Solana PQ Wallet** (this repo) | WOTS+ / XMSS, SHA-256 via `sol_sha256`; 684-byte authorization header (693 B instruction data for a SOL transfer); 42,180 CU mean for a full PQ transfer (v0.4.0 build) | Devnet runs the v0.3.1 build (36 Devnet transactions); v0.4.0 tested in LiteSVM; not third-party audited | On-chain bitmask and revocation, two-phase rotation, hybrid co-signing (Ed25519 or a Squads vault), loader-v3 governance, M-of-N through Squads |
+| **Solana PQ Wallet** (this repo) | WOTS+ / XMSS, SHA-256 via `sol_sha256`; 684-byte authorization header (693 B instruction data for a SOL transfer); 42,180 CU mean for a full PQ transfer (v0.4.0 build) | Devnet runs the v0.4.0 build (42 Devnet transactions); not third-party audited | On-chain bitmask and revocation, two-phase rotation, hybrid co-signing (Ed25519 or a Squads vault), loader-v3 governance, M-of-N through Squads |
 | **PQ Key Registry** (`solana-program/pq-key-registry`) | Commits ML-DSA / FN-DSA / SLH-DSA keys; post-Q-day spend 1.8-8.1 KB | Demo; no program id; not audited | Protects every Ed25519 account in place, after a halt; 1-of-n per wallet; PDAs cannot register |
 | **Squads / Altitude** | Falcon-512 signing on mainnet; ML-DSA being added; "lattice-based and hash-based" target | Broader rollout "early Q1 2027" | Native PQ multisig signers; this wallet can be a Squads member or a Squads-guarded account |
 | **Blueshift Vector** | Winternitz 849 B at 36.2k CU; XMSS (256 signatures per key) 1,037 B at 37.8k CU; Keccak-256 (verify + advance only) | Not deployed, audit not complete | Same PDA + hash-based pattern; rotation does not track spent keys or require a new key; no upgrade-authority governance |
@@ -355,7 +355,7 @@ structured Solana Audit Skill reviews (`auditor-skill` methodology), with findin
 this repository; the v0.2.1 P1-P4 hardening (section 2) is the first published round. Institutional trust rests on
 (a) hybrid defense in depth: `SetGuardian` keeps the customer's existing Squads or HSM key a mandatory co-signer;
 (b) a minimal, reproducible Apache-2.0 core: a 34,584-byte Pinocchio program and Rust / TypeScript parity vectors;
-(c) 36 live Devnet transactions and the v0.2.1 hardening. A third-party firm audit is optional, client-funded or
+(c) 42 live Devnet transactions on the protocol v3 build and the v0.2.1 hardening. A third-party firm audit is optional, client-funded or
 Foundation-grant-sponsored.
 
 The latest round is the **[Solana Audit Skill security review](docs/SECURITY_REVIEW.md)** of commit `921c1ad`
@@ -552,29 +552,34 @@ byte-identical; CI regenerates and compares the files.
 ## 11. Devnet evidence
 
 All transactions below are real and linked in [docs/DEVNET.md](docs/DEVNET.md) (raw data:
-[devnet-evidence.json](docs/devnet-evidence.json), [governance-evidence.json](docs/governance-evidence.json)).
-Program upgrade to v2:
-[`5ZDAxJab...`](https://explorer.solana.com/tx/5ZDAxJab1NafheH9xofvqBjjTQgJTr346qUvZzZkcU86aeRahVsPv5xVkP2gG2dE9Eu4PXU8ufLY6NkPZujfqmHJ?cluster=devnet);
-the on-chain ProgramData bytes hash to `54c04daa...3bf1`, the same as `target/deploy/pq_wallet.so`.
+[devnet-evidence.json](docs/devnet-evidence.json), [governance-evidence.json](docs/governance-evidence.json)),
+recorded on 2026-12-15 against the protocol v3 build. Program upgrade to v3:
+`ExtendProgram` [`5zrcKeDE...`](https://explorer.solana.com/tx/5zrcKeDEXZMRWjBpwQ1NRvRmX7MTnLL4LB5xmZSEPTS4T16FdE6V6YXPGmSvomzXcMSeerHWPru5e7Ve8PoejY1J?cluster=devnet), `Upgrade`
+[`qTdn47EH...`](https://explorer.solana.com/tx/qTdn47EHKjPRk6TerdrUUwbA7Q1QndQGDpxANzfy4zW6yWy7SbFyv2mmxzGRDwUv1KA9DgE8LfqmCqNQfAHHimp?cluster=devnet); the on-chain ProgramData
+bytes hash to `c6f4c2d5...`, the same as `target/deploy/pq_wallet.so` (`scripts/onchain-program-hash.mjs`).
 
 | Step | Result | Bytes | CU | Tx |
 |---|---|---:|---:|---|
-| PQ SOL transfer | success | 995 | 38,355 | [53FEuLCS...](https://explorer.solana.com/tx/53FEuLCSgSRsQ44hQfjeefhCWq894sk6YbP9TX8cBPuY9oKcCyNJmPEo63KtBUVYk7XRp2C447qn3j8Re8UbXMnP?cluster=devnet) |
-| **Replay** of that transfer | rejected `LeafAlreadySpent` | 995 | | [5kmTfPr5...](https://explorer.solana.com/tx/5kmTfPr5x98BWgb9CY6982feWm7kV4eeBX9apqXsuuKXq7scni36b7vDWcBErXFZAzXrWSui9tZco4MHWTpNaDee?cluster=devnet) |
-| **Tampered** leaf + amount | rejected `InvalidSignature` | 995 | | [4TE127GR...](https://explorer.solana.com/tx/4TE127GRVYtnmp4P8dYKG3kZHq18Y2cPi5fpEbxrG3kVyVg4wndcV8GfUKeNYdhv1R6p76KGPMRGEeYBNhCTKGcf?cluster=devnet) |
-| PQ SPL transfer (+ recipient ATA) | success | 1,168 | 57,487 | [uck9qXL9...](https://explorer.solana.com/tx/uck9qXL9cMZYj5fVvWweuoiZcrrPPcJU4nZ8Yyd2KiuFwHHsFUjRbKnbTZ7napysSwyfBGSqpGnq6GxUoA8Fs4H?cluster=devnet) |
-| `rotate_root` epoch 0 -> 1 | success | 920 | 39,077 | [5QUjpEK8...](https://explorer.solana.com/tx/5QUjpEK8RaQXAva1Voyfvbw4enQXAnTCeEdynYbRyLumLsSYfGqKCk7nTUmb6ihUX5HbhtCxHzoUk2BiVmLeb2Ba?cluster=devnet) |
-| `SetGuardian`: hybrid mode on | success | 1,017 | 37,113 | [4TV7Lvi6...](https://explorer.solana.com/tx/4TV7Lvi61VV5rqBqbHQHpaUyvUrc1yt99ChZfenEvEQGCXjLFSKW4EeqBa8oDMLLWRNfjMPMb6EkdzTEMmEgePCV?cluster=devnet) |
-| Hybrid transfer (XMSS + guardian) | success | 1,092 | 36,416 | [4t8rXcxR...](https://explorer.solana.com/tx/4t8rXcxRjU7MENHuSiJaNFZynmV3ybHgP4jjeP6gdUeuiVNipgY7VsdWVmKcDB2m5acNnPQo3VJVExyaucrzEtyn?cluster=devnet) |
-| **PQ signature without the guardian** | rejected `GuardianSignatureMissing` | 995 | | [3BS3coa6...](https://explorer.solana.com/tx/3BS3coa6W2o8eLo8A5w5z5dnTqy4kScnLRkmDj96ktxmbeNXQBfV8GEwDzFB2qkD29WxHABGGqL8VzKDLpyr3w98?cluster=devnet) |
-| Relay-sponsored `Initialize` (no user Ed25519 key) | success | 269 | 7,530 | [2Lc3DMD7...](https://explorer.solana.com/tx/2Lc3DMD7hFxQ5nHT9rkVV6MCYDbKAVYDwDu4LTmty3ZxmWeUNPtfR3TR98YN6AowqTjtFqdcEbosczcCeX3N7j3q?cluster=devnet) |
-| Relay-sponsored PQ transfer | success | 995 | 46,340 | [2dtz3xeM...](https://explorer.solana.com/tx/2dtz3xeMhzLpsepiR2KjzrRtyYPmP99QVAd5UWE2mtwyc9kGPXXLZNbXjdCkJp6VixwG7xXBMcDdKUkwBe7gyDAZ?cluster=devnet) |
-| Upgrade authority -> PQ wallet PDA (last Ed25519 act) | success | 240 | 2,370 | [2YNipY6U...](https://explorer.solana.com/tx/2YNipY6UK5EJ68aHCToW3h2ABvXSU2aGgJqYyzB1TYsJ9UHE5krNScXbQX7d3BnG1wKcuFA5FbcZSbWkW72mq4b9?cluster=devnet) |
-| **Former Ed25519 authority tries to upgrade** | rejected `IncorrectAuthority` | 340 | 2,370 | [5vNK2rYo...](https://explorer.solana.com/tx/5vNK2rYo2MezHSocz3mkQ981G7TVvV1SUFQundr2AaHBhBhkTKs8RNaML79AnWthmjZcxXmSXpMDnnsfA247Z1Jn?cluster=devnet) |
-| **PQ upgrade without the guardian** | rejected `GuardianSignatureMissing` | 1,135 | 778 | [3h4a6QKa...](https://explorer.solana.com/tx/3h4a6QKaNR1fgrEgdiv3xG3d2cTqKqUBLqFUHLVHGFndcmeyZRJX9zyH1TrebCUqkB7Pu7tiufq8esgefCDze8VM?cluster=devnet) |
-| **PQ-signed program upgrade v1 -> v2** (hybrid) | success | 1,136 | 43,815 | [5Wmxp7vB...](https://explorer.solana.com/tx/5Wmxp7vBWewERnQA4GgDMytR6pJvU7FsTdriEtuCg1fvD9ky9KJnjpE9xyWUXwaDaZXKJpeqEvD7YTKhbV73BrHF?cluster=devnet) |
-| Program now logs v2 | success | 169 | 107 | [3kLYqrzG...](https://explorer.solana.com/tx/3kLYqrzGJcJBaRxNrq6p2JZG48DDVtzwgR7h6fQMjTPoXjzo4U9EsKfkbnzfMUY3zKKcmHahoPaYmLienRsmSXLY?cluster=devnet) |
-| PQ-signed authority hand-off to a successor PQ wallet | success | 1,032 | 45,249 | [5EqZz6ka...](https://explorer.solana.com/tx/5EqZz6ka6zYVHSibz1oCXePGnzEfk7iyuTmsrpnmhH3uN7qpSPyEvR5UdJhjn77mE35Xabmwq4UhmQZab2Kckpgf?cluster=devnet) |
+| PQ SOL transfer | success | 995 | 46,395 | [4FN3NFFH...](https://explorer.solana.com/tx/4FN3NFFHZ5MLF3nAKEkMqYzEP7WkUNQnoFYgJvEJNru1EJLpDmQrDErLfmhqMgbUf4zU6Qqo5DiAdB67AewRawFR?cluster=devnet) |
+| **Replay** of that transfer | rejected `LeafAlreadySpent` | 995 |  | [7Ga9MFeH...](https://explorer.solana.com/tx/7Ga9MFeHXVMD8JP3Q77AMmdgxHVy2i4upZN1CX8PmrB4JHbWMUhMdTuekWL1serJ2Wo8DnhqjVrfzSM5KwPD9ie?cluster=devnet) |
+| **Tampered** leaf + amount | rejected `InvalidSignature` | 995 |  | [kCSDme4b...](https://explorer.solana.com/tx/kCSDme4bkL3xUiNKAZoD3Ub2tYyYhFnzS4Ws7CnTfsMKegdX1oC5wmQ4jV5cYzj8zNvbMPMRtTspAkHL3rQPKm4?cluster=devnet) |
+| PQ SPL transfer (+ recipient ATA) | success | 1,168 | 54,272 | [2V9UK2E6...](https://explorer.solana.com/tx/2V9UK2E6HLheGkBg86tdRxNhYWi2kJbAFseS23jmwh9B6ZkRcPjG4YZtkqJZdDXxrWJGJdD9JeQ3XPnY9sGeXjYz?cluster=devnet) |
+| `RotateRoot`: stage tree 1 | success | 1,019 | 42,524 | [5ao3os5C...](https://explorer.solana.com/tx/5ao3os5CW8NnQSDiFsKPqtZm4BhLbQqBJKy2tLe5EiQEuDyHdg2HGjGiDzsDufKX9o6QXkor86gMQoUdUTpXGFeL?cluster=devnet) |
+| `ConfirmRotation`: epoch 0 -> 1, signed by the new tree | success | 954 | 41,176 | [4YtqMmEX...](https://explorer.solana.com/tx/4YtqMmEXqtYAHF4SB843C12A9JoaWQKZ1nsBdZwDKqDoVBSuySJt4pY9VzkwuQwwrJMrfHpH4PhsULKXBkbxPBN5?cluster=devnet) |
+| Transfer that fails (leaf 2 public, not spent) | failed as intended | 995 |  | [5UrwABr7...](https://explorer.solana.com/tx/5UrwABr7yb5QDq8WfgXPTuPDbVNapNp49SqZSKEBEXzskRhN4LhC6sFNiLbuEAaoiTjJiyH9KmoVcFAQyiGKuQ9V?cluster=devnet) |
+| `RevokeLeaves`: burn leaf 2 | success | 896 | 45,289 | [5X9EyAPf...](https://explorer.solana.com/tx/5X9EyAPfgAo6ekCNSgiUJBrBuseFxabFjrFa8bsRx9mPouwWsPcdbBV9Yq1xW7t8ZArwrdNecbfUqqDpJykTKUQt?cluster=devnet) |
+| **Replay of the leaked, revoked signature** | rejected `LeafAlreadySpent` | 995 |  | [4E4a1ufD...](https://explorer.solana.com/tx/4E4a1ufDpx1FXyMdAtKue4Duxx5qjqWrawCZb9TvCUDJz9Q4APMEGutHGqXHkAMmNPEhMLcFmSyuwwFwtMfjkeKa?cluster=devnet) |
+| PQ transfer in a **v1** transaction | success | 1,007 | 42,401 | [4d8H9gY3...](https://explorer.solana.com/tx/4d8H9gY32mod52Q3AXdyQMK9SVcEBTMyh7WT84Es9BWhfFNThA2MyxwCzYUWbdWzG2fDACXuApDsN9GUrw6qiGdz?cluster=devnet) |
+| `SetGuardian`: hybrid mode on | success | 1,017 | 37,555 | [4rt7mA2X...](https://explorer.solana.com/tx/4rt7mA2X5yCTcJtZ6XGo7CkgpCdcUFBaSVpRJAVNyCyEez27H2bYSEorHvcAhdcW2NVVgSNC5nVwvMfSk3omV76g?cluster=devnet) |
+| Hybrid transfer (XMSS + guardian) | success | 1,092 | 46,475 | [2xVtvSpS...](https://explorer.solana.com/tx/2xVtvSpS1ZfG5JiEMVqhC9EAGFQXvgvXCi87SqrtM8zkLKvH98jaTvUMLmj9hZbRtL4jVEAc7umz1hcGtR7pQzQ5?cluster=devnet) |
+| **PQ signature without the guardian** | rejected `GuardianSignatureMissing` | 995 |  | [4vDebgHg...](https://explorer.solana.com/tx/4vDebgHgdX7o6gxVjnrxBdAD3unxoKv2VAWAHLfsSVXJzco47HPeysaykQhdXhq1WrpdjciRm7fDhh6E81AmmNwN?cluster=devnet) |
+| Relay-sponsored `Initialize` (no user Ed25519 key) | success | 269 | 6,039 | [5nr7Dd2h...](https://explorer.solana.com/tx/5nr7Dd2h5Y5PLjToB7f6X2dM7MoHzz9Wnj2Fzf13jp6Ucr9DQVKUf4B2EdS7HCLBXjhFtmZLp8tGYjv7MC8Fcb4X?cluster=devnet) |
+| Relay-sponsored PQ transfer | success | 995 | 40,405 | [3CS4SWLA...](https://explorer.solana.com/tx/3CS4SWLA4tdzjKTPkgQkozjLkEptve3rjL9itKStF8X8Q2vUWPDuU69VhtwpA3UkCeJPXEJ128973NBG6dKWksjt?cluster=devnet) |
+| Upgrade authority -> PQ wallet PDA (last Ed25519 act) | success | 240 | 2,370 | [3VrPt5Rg...](https://explorer.solana.com/tx/3VrPt5Rg4HkEVexEZkzeQVSvACrgHBA3xsGgaWgRiBRtEE9Zr19rFYGDH73Q7aieNkJ6EbLULX8mZhsVKgtxXXJz?cluster=devnet) |
+| **Former Ed25519 authority tries to upgrade** | rejected `IncorrectAuthority` | 340 |  | [GchQZtd7...](https://explorer.solana.com/tx/GchQZtd7W4Dj3CYasiFTKnzFicH41Nc23fySoFpKWdTyB562m9QY78c8iq729rVBwcSBSt3CW149FsHKAwK1VJS?cluster=devnet) |
+| **PQ-signed program upgrade v1 -> v2** (hybrid) | success | 1,136 | 51,871 | [wrJjPxPA...](https://explorer.solana.com/tx/wrJjPxPALRc2awZDi13aJ8TyJx5A72Q5gwQG63Rp7YBEhxBfvXinB5BbBF23M1fxc9ywpoM8PRetocQUuUG7Mut?cluster=devnet) |
+| Program now logs v2 | success | 169 | 107 | [51dbEnw7...](https://explorer.solana.com/tx/51dbEnw7S2XafkYJfqqiiJd956XJzNAJad6GWJr7oZ2zR75wyFXDbYzh5dGZkV7jaCNA5yLcD6UctJHoqDkQY61p?cluster=devnet) |
+| PQ-signed authority hand-off to a successor PQ wallet | success | 1,032 | 39,330 | [GgFnbm2i...](https://explorer.solana.com/tx/GgFnbm2iF5JsLbHwazkm6AcfVsWZtPcbuUeuxyPqw51BV6zbT4FCeg4NmZHqBZB6wxrP3DoShdkWUCvYp5PreTn?cluster=devnet) |
 
 ## 12. Browser extension: install guide
 

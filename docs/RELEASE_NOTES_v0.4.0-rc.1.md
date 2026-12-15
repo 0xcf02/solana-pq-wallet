@@ -1,7 +1,8 @@
 # Release notes: v0.4.0-rc.1 (protocol v3)
 
-Release candidate on branch `release/v0.4.0`. **Not deployed.** Devnet still runs the v0.3.1 build
-(`54c04daa…`). Nothing in this release touches mainnet.
+Release candidate on branch `release/v0.4.0`. **Deployed to Devnet on 2026-12-15** (approved): ExtendProgram
+`5zrcKeDE…`, Upgrade `qTdn47EH…`; on-chain ProgramData hashes to `c6f4c2d5…`. Evidence regenerated (42
+transactions, `docs/DEVNET.md`). Nothing in this release touches mainnet.
 
 ## Builds
 
@@ -18,10 +19,12 @@ Rebuild and check: `scripts/verify-build.sh v0.4.0-rc.1 c6f4c2d5758b89e3cc2c6417
   in-place upgrade keeps every Devnet wallet usable.
 - **Signatures:** the hash construction and digest are unchanged; v2 trees stay valid. Non-rotation intents now
   need a nonzero expiry at most 1,512,000 slots ahead, and `RotateRoot` takes three more accounts.
-- **Clients:** SDK, web hub and extension must move together with the program. Do not merge to `main` (which
-  auto-deploys the hub) before the Devnet program is upgraded.
+- **Clients:** SDK, web hub and extension move together with the program. The Devnet program is upgraded, so
+  merging to `main` (which auto-deploys the hub) is now safe for the hub; it is the maintainer's call.
 
-## Devnet commands that need approval
+## Devnet commands
+
+Steps 1-4 were run on 2026-12-15. Step 5 still needs approval.
 
 All spend Devnet SOL from `~/.config/solana/id.json` (the current upgrade authority). Run from WSL for the build,
 from the repository root for the rest.
@@ -32,8 +35,9 @@ bash scripts/build-program.sh
 sha256sum target/deploy/pq_wallet.so   # must be c6f4c2d5...
 
 # 2. Upgrade the Devnet program in place to protocol v3
-PAYER_KEYPAIR=~/.config/solana/id.json PROGRAM_ID=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp \
-  PROGRAM_SO=target/deploy/pq_wallet.so npm run deploy:devnet
+# (the script extends ProgramData first when the new ELF is larger; PROGRAM_SO defaults to
+#  target/deploy/pq_wallet.so and a relative override resolves inside packages/sdk)
+PAYER_KEYPAIR=~/.config/solana/id.json PROGRAM_ID=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp npm run deploy:devnet
 
 # 3. Verify the deployed bytes against this tag (read-only)
 PROGRAM_ID=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp RPC_URL=https://api.devnet.solana.com \
@@ -49,8 +53,7 @@ npm run self-governance:devnet -- setup
 CONFIRM_HANDOFF=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp npm run self-governance:devnet -- handoff
 ```
 
-After step 4, regenerate `docs/DEVNET.md` from the evidence files, update `docs/deployment.json`, and replace
-Section 12.5 and the Devnet rows of Appendix A of the whitepaper. After step 5, no Ed25519 key can upgrade the
+After step 5, no Ed25519 key can upgrade the
 program; later upgrades go through `propose-upgrade`, `approve` and `execute` with a 24-hour time lock.
 
 ## Decisions for the maintainer
