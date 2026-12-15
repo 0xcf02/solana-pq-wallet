@@ -46,6 +46,7 @@ fn initialize_creates_state_bound_to_first_root() {
     assert_eq!(st.root, vault.keys.root());
     assert_eq!(st.pub_seed, vault.keys.pub_seed);
     assert_eq!(st.vault_id, vault.vault_id);
+    assert_eq!(st.guardian, [0u8; 32], "hybrid mode is off after initialization");
     println!("initialize: {} CU, {} bytes", landed.compute_units, landed.tx_bytes);
 
     // A second initialization of the same vault id must fail.
@@ -62,7 +63,7 @@ fn initialize_survives_prefunded_state_griefing() {
     svm.airdrop(&vault.state, griefing).unwrap();
     send(&mut svm, &payer, &[vault.initialize_ix(&payer.pubkey())]).unwrap();
     assert_eq!(read_state(&svm, &vault.state).root, vault.keys.root());
-    assert_eq!(svm.get_balance(&vault.state).unwrap(), svm.minimum_balance_for_rent_exemption(88));
+    assert_eq!(svm.get_balance(&vault.state).unwrap(), svm.minimum_balance_for_rent_exemption(STATE_LEN));
 }
 
 #[test]
@@ -147,7 +148,12 @@ fn tampered_intents_fail_signature_verification() {
 
     // One flipped bit in the Merkle path.
     let mut ix = vault.transfer_sol_ix(0, 0, &dest, SOL);
-    ix.data[13 + 560 + 5] ^= 1;
+    ix.data[13 + 16 + 560 + 5] ^= 1;
+    assert_custom(send(&mut svm, &payer, &[ix]), err::INVALID_SIGNATURE);
+
+    // One flipped bit in the message randomizer R.
+    let mut ix = vault.transfer_sol_ix(0, 0, &dest, SOL);
+    ix.data[13 + 3] ^= 1;
     assert_custom(send(&mut svm, &payer, &[ix]), err::INVALID_SIGNATURE);
 
     // A signature from another vault's tree.
@@ -299,8 +305,8 @@ fn execute_arbitrary_cpi_token_approve_and_revoke() {
     // A relayer escalates a read-only account to writable: also covered.
     let mut tampered = vault.execute_ix(1, 0, &approve);
     tampered.accounts[3 + 1].is_writable = true;
-    // Layout: tag(1) leaf(4) expiry(8) sig(560) path(96) | n(1) | flags(n) ...
-    let delegate_flag_at = 669 + 1 + 1;
+    // Layout: tag(1) leaf(4) expiry(8) R(16) sig(560) path(96) | n(1) | flags(n) ...
+    let delegate_flag_at = 685 + 1 + 1;
     tampered.data[delegate_flag_at] = 0b01;
     assert_custom(send(&mut svm, &payer, &[tampered]), err::INVALID_SIGNATURE);
 
