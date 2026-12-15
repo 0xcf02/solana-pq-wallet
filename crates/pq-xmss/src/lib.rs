@@ -52,16 +52,29 @@
 #[cfg(feature = "signer")]
 pub mod signer;
 
-/// Security parameter: bytes per hash value.
+/// Security parameter: bytes per hash value. 16 (NIST category 1) by
+/// default; 24 (category 3) with the `n24` feature, which is a separate
+/// program build (Section "Parameter sets" of the whitepaper).
+#[cfg(not(feature = "n24"))]
 pub const N: usize = 16;
+/// Security parameter: bytes per hash value (category 3 build).
+#[cfg(feature = "n24")]
+pub const N: usize = 24;
 /// Bits per Winternitz digit.
 pub const LOG_W: usize = 4;
 /// Winternitz parameter.
 pub const W: usize = 1 << LOG_W;
-/// Number of message digits (8 * N / LOG_W).
-pub const LEN1: usize = 32;
+/// Number of message digits (8 * N / LOG_W): 32 for n = 16, 48 for n = 24.
+pub const LEN1: usize = 8 * N / LOG_W;
 /// Number of checksum digits: floor(log2(LEN1 * (W - 1)) / LOG_W) + 1.
+/// 3 for both parameter sets (max checksum 480 and 720, both < 16^3).
 pub const LEN2: usize = 3;
+/// Parameter-set identifier carried by tooling and benchmarks.
+#[cfg(not(feature = "n24"))]
+pub const PARAM_SET: &str = "wots16-n16-h6";
+/// Parameter-set identifier carried by tooling and benchmarks.
+#[cfg(feature = "n24")]
+pub const PARAM_SET: &str = "wots16-n24-h6";
 /// Total number of hash chains per one-time key.
 pub const LEN: usize = LEN1 + LEN2;
 /// Merkle tree height.
@@ -76,6 +89,8 @@ pub const AUTH_PATH_BYTES: usize = HEIGHT * N;
 pub const ADRS_BYTES: usize = 16;
 /// Size of the per-signature message randomizer `R` in bytes.
 pub const RANDOMIZER_BYTES: usize = N;
+/// Size of a wallet identifier: the first tree's `root || pub_seed`.
+pub const VAULT_ID_BYTES: usize = 2 * N;
 
 /// Domain separator mixed into every signed wallet intent.
 pub const MESSAGE_DOMAIN: &[u8] = b"SOLANA-PQ-WALLET-v2";
@@ -211,7 +226,7 @@ pub fn base_w_with_checksum(digest: &Hash) -> [u8; LEN] {
         csum += (W as u32 - 1 - hi as u32) + (W as u32 - 1 - lo as u32);
         i += 1;
     }
-    // csum <= 32 * 15 = 480 < 16^3: three digits, most significant first.
+    // csum <= LEN1 * 15 (480 or 720) < 16^3: three digits, most significant first.
     d[LEN1] = ((csum >> 8) & 0x0f) as u8;
     d[LEN1 + 1] = ((csum >> 4) & 0x0f) as u8;
     d[LEN1 + 2] = (csum & 0x0f) as u8;
@@ -303,15 +318,15 @@ fn constant_time_eq(a: &Hash, b: &Hash) -> bool {
 
 /// Wallet identifier: the first tree's `root || pub_seed`. It is the seed of
 /// both wallet PDAs, so the address never changes across key rotations.
-pub fn vault_id(root: &Hash, pub_seed: &Hash) -> [u8; 32] {
-    let mut id = [0u8; 32];
+pub fn vault_id(root: &Hash, pub_seed: &Hash) -> [u8; VAULT_ID_BYTES] {
+    let mut id = [0u8; VAULT_ID_BYTES];
     id[..N].copy_from_slice(root);
     id[N..].copy_from_slice(pub_seed);
     id
 }
 
 /// The genesis public seed stored in the second half of a wallet id.
-pub fn genesis_pub_seed(vault_id: &[u8; 32]) -> Hash {
+pub fn genesis_pub_seed(vault_id: &[u8; VAULT_ID_BYTES]) -> Hash {
     let mut s = [0u8; N];
     s.copy_from_slice(&vault_id[N..]);
     s
@@ -389,8 +404,15 @@ mod tests {
         // floor(log2(LEN1 * (W - 1)) / LOG_W) + 1
         let max_csum = (LEN1 * (W - 1)) as f64;
         assert_eq!(LEN2, (max_csum.log2() / LOG_W as f64).floor() as usize + 1);
-        assert_eq!(SIG_BYTES, 560);
-        assert_eq!(AUTH_PATH_BYTES, 96);
+        assert_eq!(LEN1 * (W - 1) < W * W * W, true, "checksum fits LEN2 digits");
+        #[cfg(not(feature = "n24"))]
+        {
+            assert_eq!((LEN1, SIG_BYTES, AUTH_PATH_BYTES), (32, 560, 96));
+        }
+        #[cfg(feature = "n24")]
+        {
+            assert_eq!((LEN1, SIG_BYTES, AUTH_PATH_BYTES), (48, 1224, 144));
+        }
         assert_eq!(LEAVES, 64);
     }
 
@@ -398,8 +420,9 @@ mod tests {
     fn checksum_bounds() {
         let zero = [0u8; N];
         let d = base_w_with_checksum(&zero);
-        // csum = 32 * 15 = 480 = 0x1E0
-        assert_eq!(&d[LEN1..], &[0x1, 0xE, 0x0]);
+        // csum = LEN1 * 15: 480 = 0x1E0 (n = 16) or 720 = 0x2D0 (n = 24)
+        let max = (LEN1 * 15) as u32;
+        assert_eq!(&d[LEN1..], &[(max >> 8) as u8, ((max >> 4) & 0xf) as u8, (max & 0xf) as u8]);
         let ff = [0xffu8; N];
         let d = base_w_with_checksum(&ff);
         assert_eq!(&d[LEN1..], &[0, 0, 0]);

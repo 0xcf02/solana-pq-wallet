@@ -11,6 +11,8 @@ default = []
 # Key generation and signing. Never enabled for the on-chain program.
 signer = ["std"]
 std = []
+# NIST category 3 parameter set (n = 24). A separate program build.
+n24 = []
 
 [target.'cfg(target_os = "solana")'.dependencies]
 solana-define-syscall = "5"
