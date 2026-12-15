@@ -49,6 +49,18 @@ test('sponsors PQ wallet actions, initialize rent and bounded compute budget', (
   );
 });
 
+test('protocol v3: RotateRoot, ConfirmRotation, RevokeLeaves and GuardianEscape are sponsored', () => {
+  const rot = wallet.rotateRoot({ epoch: 0, expirySlot: 1_000n });
+  ok(tx(rot.instruction));
+  ok(tx(wallet.confirmRotation({ epoch: 0, expirySlot: 1_000n }).instruction));
+  ok(tx(wallet.revokeLeaves({ epoch: 0, expirySlot: 0n, leaf: 4, leaves: [5, 6] }).instruction));
+  ok(tx(wallet.guardianEscape({ epoch: 0, expirySlot: 1_000n, leaf: 7, currentGuardian: dest }).instruction));
+  // A tag past the protocol is still refused.
+  const unknown = wallet.initializeInstruction(relayer);
+  unknown.data = Buffer.from([9]);
+  denied(tx(unknown), /unknown PQ wallet instruction/);
+});
+
 test('refuses the relayer anywhere it could be spent', () => {
   // A PQ-signed Execute whose inner instruction spends the relayer (its
   // signature would extend to the CPI).

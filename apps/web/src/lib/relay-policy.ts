@@ -53,7 +53,12 @@ export const LIMITS = {
   maxComputeUnitPriceMicroLamports: 1_000,
   /** Largest account the relayer may create (an empty loader-v3 buffer is 37 bytes). */
   maxCreatedAccountSpace: 64,
-  pqWalletTags: [0, 1, 2, 3, 4, 5],
+  /**
+   * Every protocol v3 instruction: 0-5, plus RevokeLeaves (6), ConfirmRotation
+   * (7, the second half of a two-phase rotation) and GuardianEscape (8). None of
+   * them lists the relayer; the outflow cap and simulation still apply.
+   */
+  pqWalletTags: [0, 1, 2, 3, 4, 5, 6, 7, 8],
   /** Most lamports one sponsored transaction may take from the relayer (fees and rent together). */
   maxRelayerOutflowLamports: 10_000_000,
 };
