@@ -16,7 +16,8 @@ const FEATURES = [
 
 export default function Home() {
   const results = ((benchmarks as { results?: Bench[] }).results ?? []) as Bench[];
-  const maxTx = results.reduce((m, r) => Math.max(m, r.txBytes), 0);
+  // Largest legacy (1,232-byte) transaction; v1 rows are sized against 4,096.
+  const maxTx = results.filter((r) => (r as { format?: string }).format !== 'v1').reduce((m, r) => Math.max(m, r.txBytes), 0);
   const meanCu = results.find((r) => r.action === 'transfer_sol')?.cuMean;
   const proofs =
     ((evidence as { evidence?: unknown[] }).evidence?.length ?? 0) +

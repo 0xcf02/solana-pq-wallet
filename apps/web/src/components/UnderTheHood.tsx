@@ -6,17 +6,25 @@ import deployment from '@/data/deployment.json';
 import evidence from '@/data/devnet-evidence.json';
 import governance from '@/data/governance-evidence.json';
 
-type Bench = { action: string; samples: number; cuMin: number; cuMean: number; cuMax: number; ixDataBytes: number; txBytes: number };
+type Bench = { action: string; format?: 'legacy' | 'v1'; samples: number; cuMin: number; cuMean: number; cuMax: number; ixDataBytes: number; txBytes: number };
 type Ev = { step: string; signature: string; explorer: string; txBytes?: number; computeUnits?: number | null; error?: string; section?: string };
 type TabId = 'bench' | 'proofs' | 'specs' | 'downloads';
 
-const LIMIT = 1232;
+const LIMITS = { legacy: 1232, v1: 4096 } as const;
+const limitOf = (r: Bench) => LIMITS[r.format ?? 'legacy'];
 const ACTION_LABEL: Record<string, string> = {
   initialize: 'Initialize (no PQ signature)',
   transfer_sol: 'PQ SOL transfer',
   transfer_token: 'PQ SPL transfer',
   execute_system_transfer: 'PQ arbitrary CPI (Execute)',
   rotate: 'Rotate root',
+  rotate_root_stage: 'Rotate root: stage next tree',
+  confirm_rotation: 'Rotate root: confirm (proof of possession)',
+  revoke_leaves: 'Revoke leaked leaves',
+  guardian_escape_start: 'Guardian escape: start timer',
+  guardian_escape_complete: 'Guardian escape: complete',
+  rotation_stage_and_confirm_one_tx: 'Rotation, both steps in one tx',
+  transfer_token_with_transfer_hook: 'PQ Token-2022 transfer (hook)',
   transfer_sol_hybrid_guardian_is_fee_payer: 'Hybrid transfer (guardian pays)',
   transfer_sol_hybrid_separate_guardian: 'Hybrid transfer (separate guardian)',
   set_guardian: 'SetGuardian',
@@ -63,19 +71,22 @@ function Benchmarks() {
               <th className="pb-2 font-normal">Action</th>
               <th className="pb-2 text-right font-normal">CU mean</th>
               <th className="pb-2 text-right font-normal">CU range</th>
-              <th className="w-[38%] pb-2 pl-6 font-normal">Tx bytes / {LIMIT.toLocaleString()}</th>
+              <th className="w-[38%] pb-2 pl-6 font-normal">Tx bytes / limit (1,232 legacy, 4,096 v1)</th>
             </tr>
           </thead>
           <tbody className="mono">
             {results.map((r) => (
-              <tr key={r.action} className="border-t border-edge/50">
-                <td className="py-2 pr-3 font-sans">{ACTION_LABEL[r.action] ?? r.action}</td>
+              <tr key={`${r.action}-${r.format ?? 'legacy'}`} className="border-t border-edge/50">
+                <td className="py-2 pr-3 font-sans">
+                  {ACTION_LABEL[r.action] ?? r.action}
+                  {r.format === 'v1' ? ' (v1 tx)' : ''}
+                </td>
                 <td className="py-2 text-right text-pq">{r.cuMean.toLocaleString()}</td>
                 <td className="py-2 text-right text-xs text-mute">{(r.cuMin / 1000).toFixed(1)}k–{(r.cuMax / 1000).toFixed(1)}k</td>
                 <td className="py-2 pl-6">
                   <div className="flex items-center gap-2">
                     <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-ink">
-                      <div className="h-full rounded-full bg-pq/70" style={{ width: `${(r.txBytes / LIMIT) * 100}%` }} />
+                      <div className="h-full rounded-full bg-pq/70" style={{ width: `${(r.txBytes / limitOf(r)) * 100}%` }} />
                     </div>
                     <span className="w-12 text-right text-xs">{r.txBytes.toLocaleString()}</span>
                   </div>
