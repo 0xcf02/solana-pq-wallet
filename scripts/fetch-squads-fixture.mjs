@@ -67,11 +67,9 @@ const pd = await account(programData);
 const elf = pd.bytes.subarray(45);
 const authority = pd.bytes[12] === 1 ? encode58(pd.bytes.subarray(13, 45)) : null;
 
-const { PublicKey } = await import("@solana/web3.js");
-const [config] = PublicKey.findProgramAddressSync(
-  [Buffer.from("multisig"), Buffer.from("program_config")],
-  new PublicKey(PROGRAM),
-);
+// PDA(["multisig", "program_config"], SQDS4...): fixed, so no dependency is
+// needed to derive it (squadsProgramConfigPda in packages/sdk/src/squads.ts).
+const config = { toBase58: () => "BSTq9w3kZwNwpBXJEvTZz2G9ZTNyKBvoSeXMvwb4cNZr" };
 const cfg = await account(config.toBase58());
 
 mkdirSync(out, { recursive: true });
