@@ -1,0 +1,18 @@
+# The web hub builds from the monorepo root (Root Directory = apps/web): ship
+# the TypeScript workspaces and docs/*.json, never build output or secrets.
+target/
+**/target/
+**/*-keypair.json
+keys/
+.env
+.env.*
+**/.env
+**/.env.*
+.claude/
+.vercel/
+apps/mobile/
+apps/extension/dist/
+apps/extension/dist-zip/
+packages/sdk/dist/
+**/node_modules/
+**/.next/

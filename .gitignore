@@ -31,3 +31,4 @@ Thumbs.db
 apps/extension/dist-zip/
 apps/mobile/dist/
 next-env.d.ts
+.vercel/
