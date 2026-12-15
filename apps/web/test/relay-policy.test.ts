@@ -6,7 +6,7 @@ import { ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, T
 import { createAssociatedTokenAccountIdempotentInstruction, createTransferInstruction } from '@solana/spl-token';
 import { Buffer } from 'buffer';
 import { PqWallet, PROGRAM_ID } from '@0xcf02/solana-pq';
-import { checkPolicy, isVersioned, LOADER_V3, PolicyError } from '../src/lib/relay-policy';
+import { checkPolicy, initializeCount, isVersioned, LIMITS, LOADER_V3, PolicyError, walletStates } from '../src/lib/relay-policy';
 
 const relayer = Keypair.generate().publicKey;
 const wallet = PqWallet.fromMasterSeed(new Uint8Array(32).fill(5));
@@ -89,4 +89,23 @@ test('versioned transactions are detected', () => {
   const v0 = Uint8Array.from(legacy);
   v0[1 + 64] = 0x80;
   assert.equal(isVersioned(v0), true);
+});
+
+test('priority fees are capped low so on-chain reverts cost the relayer little', () => {
+  const init = wallet.initializeInstruction(relayer);
+  ok(tx(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: LIMITS.maxComputeUnitPriceMicroLamports }), init));
+  denied(tx(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: LIMITS.maxComputeUnitPriceMicroLamports + 1 }), init), /price/);
+  const maxPriorityLamports = (LIMITS.maxComputeUnitPriceMicroLamports * LIMITS.maxComputeUnitLimit) / 1e6;
+  assert.ok(maxPriorityLamports <= 500, `priority fee cap ${maxPriorityLamports} lamports`);
+});
+
+test('per-wallet budgets key on the state PDA of every PQ instruction', () => {
+  const other = PqWallet.fromMasterSeed(new Uint8Array(32).fill(6));
+  const state = wallet.state.toBase58();
+  assert.deepEqual(walletStates(tx(wallet.initializeInstruction(relayer)), PROGRAM_ID), [state]);
+  assert.deepEqual(walletStates(tx(wallet.transferSol({ epoch: 0, leaf: 0, destination: dest, lamports: 1n }).instruction), PROGRAM_ID), [state]);
+  assert.deepEqual(walletStates(tx(other.rotateRoot({ epoch: 0 }).instruction), PROGRAM_ID), [other.state.toBase58()]);
+  assert.deepEqual(walletStates(tx(ComputeBudgetProgram.setComputeUnitLimit({ units: 1 })), PROGRAM_ID), []);
+  assert.equal(initializeCount(tx(wallet.initializeInstruction(relayer), other.initializeInstruction(relayer)), PROGRAM_ID), 2);
+  assert.equal(initializeCount(tx(wallet.transferSol({ epoch: 0, leaf: 0, destination: dest, lamports: 1n }).instruction), PROGRAM_ID), 0);
 });

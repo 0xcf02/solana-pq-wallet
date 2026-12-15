@@ -21,7 +21,7 @@
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, VersionedTransaction } from '@solana/web3.js';
 import { bs58, createConnection, decodeState, findWalletPda, PROGRAM_ID } from '@0xcf02/solana-pq';
 import { Buffer } from 'buffer';
-import { checkPolicy, isVersioned, PolicyError, POLICY_SUMMARY } from '@/lib/relay-policy';
+import { CAPS, checkPolicy, initializeCount, isVersioned, PolicyError, POLICY_SUMMARY, walletStates } from '@/lib/relay-policy';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -46,17 +46,33 @@ function loadRelayer(): Keypair | null {
 }
 const relayer = loadRelayer();
 
-/** Best-effort per-IP rate limit (per server instance). */
+/**
+ * Best-effort fixed-window counters (per server instance, in memory). The
+ * Vercel Firewall adds a platform-wide per-IP limit on top.
+ */
 const buckets = new Map<string, { n: number; reset: number }>();
-function limited(key: string, max: number, windowMs: number): boolean {
-  const now = Date.now();
+type Cap = { max: number; windowMs: number };
+
+function live(key: string, now: number) {
   const b = buckets.get(key);
-  if (!b || b.reset < now) {
-    buckets.set(key, { n: 1, reset: now + windowMs });
-    return false;
-  }
-  b.n += 1;
-  return b.n > max;
+  return b && b.reset >= now ? b : undefined;
+}
+/** True when `key` has already used its budget (does not count). */
+function over(key: string, cap: Cap): boolean {
+  return (live(key, Date.now())?.n ?? 0) >= cap.max;
+}
+/** Count one use of `key`. */
+function hit(key: string, cap: Cap, uses = 1): void {
+  const now = Date.now();
+  if (buckets.size > 50_000) for (const [k, b] of buckets) if (b.reset < now) buckets.delete(k);
+  const b = live(key, now);
+  if (b) b.n += uses;
+  else buckets.set(key, { n: uses, reset: now + cap.windowMs });
+}
+/** Count one use and report whether the budget is now exceeded. */
+function limited(key: string, max: number, windowMs: number): boolean {
+  hit(key, { max, windowMs });
+  return (live(key, Date.now())?.n ?? 0) > max;
 }
 
 const rentCache = new Map<number, number>();
@@ -101,7 +117,9 @@ export async function POST(req: Request) {
   if (typeof body.transaction !== 'string' || body.transaction.length > 2_000) {
     return json({ error: 'expected { transaction: base64 }' }, 400);
   }
-  if (limited(`tx:${ip}`, 40, 10 * 60_000)) return json({ error: 'rate limited: 40 transactions per 10 minutes' }, 429);
+  if (limited(`tx:${ip}`, CAPS.txPerIp.max, CAPS.txPerIp.windowMs)) {
+    return json({ error: 'rate limited: 40 transactions per 10 minutes' }, 429);
+  }
 
   const wire = Uint8Array.from(Buffer.from(body.transaction, 'base64'));
   if (wire.length === 0 || wire.length > 1232) return json({ error: 'transaction must be 1 to 1,232 bytes' }, 400);
@@ -126,6 +144,18 @@ export async function POST(req: Request) {
     throw e;
   }
 
+  // Budgets are checked here but only charged once simulation passes, so
+  // transactions with bogus signatures cannot exhaust another wallet's budget.
+  const wallets = walletStates(tx, PROGRAM_ID);
+  const inits = initializeCount(tx, PROGRAM_ID);
+  if (wallets.some((w) => over(`wallet:${w}`, CAPS.txPerWallet))) {
+    return json({ error: 'rate limited: 20 sponsored transactions per wallet per 10 minutes' }, 429);
+  }
+  if (inits > 0 && (over(`init:${ip}`, CAPS.initializePerIp) || over('init:global', CAPS.initializeGlobal))) {
+    return json({ error: 'rate limited: sponsored wallet creation budget used, pay the rent with your own key or retry later' }, 429);
+  }
+  if (over('tx:global', CAPS.txGlobal)) return json({ error: 'relayer budget exhausted, retry later' }, 429);
+
   tx.partialSign(relayer);
   if (!tx.verifySignatures(true)) return json({ error: 'missing or invalid signatures' }, 400);
   const signed = tx.serialize();
@@ -137,6 +167,12 @@ export async function POST(req: Request) {
   if (sim.value.err) {
     return json({ error: `simulation failed: ${JSON.stringify(sim.value.err)}`, logs: sim.value.logs ?? [] }, 422);
   }
+  for (const w of wallets) hit(`wallet:${w}`, CAPS.txPerWallet);
+  if (inits > 0) {
+    hit(`init:${ip}`, CAPS.initializePerIp, inits);
+    hit('init:global', CAPS.initializeGlobal, inits);
+  }
+  hit('tx:global', CAPS.txGlobal);
   const signature = await connection.sendRawTransaction(signed, { skipPreflight: true, maxRetries: 5 });
   return json({ signature, transaction: Buffer.from(signed).toString('base64') });
 }

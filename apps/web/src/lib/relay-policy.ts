@@ -24,20 +24,41 @@ export const LIMITS = {
   maxSignatures: 3,
   maxInstructions: 6,
   maxComputeUnitLimit: 400_000,
-  maxComputeUnitPriceMicroLamports: 50_000,
+  /**
+   * Priority fee cap: 1,000 micro-lamports per CU, at most 400 lamports at
+   * the 400k CU limit, below a tenth of the 5,000-lamport base fee. A
+   * transaction that passes simulation and then reverts on chain therefore
+   * costs the relayer little more than its base fee.
+   */
+  maxComputeUnitPriceMicroLamports: 1_000,
   /** Largest account the relayer may create (an empty loader-v3 buffer is 37 bytes). */
   maxCreatedAccountSpace: 64,
   pqWalletTags: [0, 1, 2, 3, 4, 5],
 };
 
+/** Sponsorship budgets enforced by the route (per server instance, in memory). */
+export const CAPS = {
+  /** Any transaction, per client IP. */
+  txPerIp: { max: 40, windowMs: 10 * 60_000 },
+  /** Sponsored (simulation-passing) transactions per PQ wallet. */
+  txPerWallet: { max: 20, windowMs: 10 * 60_000 },
+  /** Sponsored `Initialize` (relayer pays about 0.0018 SOL of rent) per client IP. */
+  initializePerIp: { max: 3, windowMs: 60 * 60_000 },
+  /** Sponsored `Initialize`, all clients together. */
+  initializeGlobal: { max: 60, windowMs: 60 * 60_000 },
+  /** Sponsored transactions, all clients together. */
+  txGlobal: { max: 600, windowMs: 60 * 60_000 },
+};
+
 export const POLICY_SUMMARY = [
   'Fee payer must be the relayer; legacy transactions only; at most 3 signatures and 6 instructions.',
   'Solana PQ Wallet instructions: the relayer may only appear as the rent payer of Initialize.',
-  'Compute Budget: unit limit <= 400,000, unit price <= 50,000 micro-lamports.',
+  'Compute Budget: unit limit <= 400,000, unit price <= 1,000 micro-lamports (priority fee <= 400 lamports).',
   'System CreateAccount: only loader-v3 buffers of <= 64 bytes, rent-exempt minimum only.',
   'Loader-v3: InitializeBuffer only (the PQ wallet becomes the buffer authority).',
   'Associated Token Account: Create / CreateIdempotent with the relayer as rent payer only.',
   'Every sponsored transaction is simulated with signature verification before broadcast.',
+  'Budgets: 40 transactions per IP per 10 min, 20 sponsored transactions per PQ wallet per 10 min, 3 sponsored Initialize per IP per hour.',
 ];
 
 export class PolicyError extends Error {}
@@ -133,4 +154,24 @@ export function checkPolicy(
   if (!hasPqInstruction && !tx.instructions.some((ix) => ix.programId.equals(LOADER_V3))) {
     fail('only Solana PQ Wallet transactions (or governance buffers) are sponsored');
   }
+}
+
+/**
+ * PQ wallets a transaction acts on, identified by their state PDA (one
+ * state PDA per wallet PDA, both derived from the same vault id). The state
+ * PDA is account 1 of `Initialize` and account 0 of every PQ-signed action.
+ */
+export function walletStates(tx: Transaction, pqProgram: PublicKey): string[] {
+  const out = new Set<string>();
+  for (const ix of tx.instructions) {
+    if (!ix.programId.equals(pqProgram)) continue;
+    const state = ix.keys[ix.data[0] === 0 ? 1 : 0]?.pubkey;
+    if (state) out.add(state.toBase58());
+  }
+  return [...out];
+}
+
+/** Number of PQ wallet `Initialize` instructions (each costs the relayer rent). */
+export function initializeCount(tx: Transaction, pqProgram: PublicKey): number {
+  return tx.instructions.filter((ix) => ix.programId.equals(pqProgram) && ix.data[0] === 0).length;
 }
