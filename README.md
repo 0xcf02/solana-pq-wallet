@@ -10,9 +10,9 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 |---|---|
 | **Live hub + playground** | **https://solana-pq-wallet.vercel.app** (try it with no wallet: fees sponsored by `/api/relay`) |
 | **Whitepaper** | **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)**: formal construction, security analysis, runtime mechanics, verified benchmarks and Devnet evidence, ecosystem comparison, threat model and limitations, open-core model |
-| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (protocol v3 build `c6f4c2d5…`, 46,800 bytes, SBPFv3, Pinocchio; upgraded in place on 2026-12-15, v2 wallets keep working) |
+| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (protocol v3 build `c6f4c2d5…`, 46,800 bytes, SBPFv3, Pinocchio; upgraded in place on 2026-12-15, v2 wallets keep working). **Self-governed:** its upgrade authority is the PQ + Guardian wallet [`E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj`](https://explorer.solana.com/address/E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj?cluster=devnet) of the program itself (state `Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS`, guardian `EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB`, hand-off [`3tTUu9ft…`](https://explorer.solana.com/tx/3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y?cluster=devnet)) |
 | PQ-governed program | [`BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr`](https://explorer.solana.com/address/BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr?cluster=devnet): its upgrade authority is a PQ wallet PDA, upgraded on Devnet by a PQ signature |
-| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 42 real transactions on the protocol v3 build (core wallet, two-phase rotation, revocation of a leaked signature, a v1 transfer, hybrid mode, gas relayer, governance) including 6 attacks rejected on chain |
+| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 59 real transactions on the protocol v3 build (core wallet, two-phase rotation, revocation of a leaked signature, a v1 transfer, hybrid mode, gas relayer, governance, the program's own PQ + Guardian hand-off and self-upgrade) including 10 attacks rejected on chain |
 | Web hub + playground + relayer | [`apps/web`](apps/web) (Next.js 16, `/api/relay` Devnet paymaster, deploys on Vercel) |
 | SDK | [`packages/sdk`](packages/sdk) (`@0xcf02/solana-pq`; commercial subpaths `/governance`, `/paymaster`, `/swap-fee`) |
 | Pricing and enterprise | [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) (4 offerings, cost estimator) and [`/enterprise`](https://solana-pq-wallet.vercel.app/enterprise) (live upgrade-authority exposure scanner) |
@@ -23,13 +23,13 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1; v0.4.0 addendum re-rates and closes SR-09, 10, 11, 14, 16, 21, 24, 26 and adds SR-56 |
 | Assurance artifacts | [docs/assurance](docs/assurance): fuzzing, mutation and proof-of-concept checks, forgery-cost derivation; CI in [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | HSM study | [docs/LMS_HSS_FEASIBILITY.md](docs/LMS_HSS_FEASIBILITY.md): HSS/LMS (SHA-256/192) verifier prototype and measured on-chain cost |
-| Program governance | [docs/GOVERNANCE.md](docs/GOVERNANCE.md): moving this program's upgrade authority to a 2-of-3 Squads multisig of PQ wallets with a time lock, then freezing |
+| Program governance | [docs/GOVERNANCE.md](docs/GOVERNANCE.md): this program's upgrade authority is a PQ + Guardian wallet since v0.4.0; next, a 2-of-3 Squads multisig of PQ wallets with a time lock, then freezing |
 | Ecosystem references | [docs/REFERENCES.md](docs/REFERENCES.md): verified notes on SIMD-0385, SIMD-0461, SIMD-0579, Blueshift, Anza PoKoS and Quantumglow |
 
 Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, Devnet only, not audited by a third-party
 firm** (assurance: structured Solana Audit Skill reviews, see [section 5](#5-threat-model-and-security-model)).
 
-### Release v0.4.0-rc.1 (protocol v3)
+### Release v0.4.0 (protocol v3)
 
 | Area | Change | Evidence |
 |---|---|---|
@@ -42,9 +42,12 @@ firm** (assurance: structured Solana Audit Skill reviews, see [section 5](#5-thr
 | HSM path | HSS/LMS verifier prototype: 72,522 CU at SHA-256/192, W = 4 | `docs/LMS_HSS_FEASIBILITY.md` |
 | Upgrades | v2 state is read and relabeled (no stranding); `sol_log_data` events on key transitions | `protocol_v3.rs` |
 | Assurance | CI, deterministic benchmarks, fuzzing, PoCs for every Medium finding, verifiable build | `docs/assurance`, `scripts/verify-build.sh` |
+| Self-governance (SR-06) | The Devnet program's upgrade authority moved from one Ed25519 key to a PQ + Guardian wallet of the program; Ed25519-only and PQ-without-guardian upgrades refused on chain; PQ + guardian self-upgrade landed (same ELF); rehearsed first on a copy | `docs/DEVNET.md`, `packages/sdk/scripts/pq-governance-devnet.ts` |
+| Relayer and clients | `/api/relay` sponsors every v3 instruction (`ConfirmRotation`, `RevokeLeaves`, `GuardianEscape`); Playground **Revoke leaves**; extension rebuilt for v3 | `apps/web/test/relay-policy.test.ts` |
 
-Deployed to Devnet on 2026-12-15 with fresh evidence ([docs/DEVNET.md](docs/DEVNET.md)). Not done (approval needed):
-the hand-off of this program's upgrade authority to PQ governance ([docs/GOVERNANCE.md](docs/GOVERNANCE.md)).
+Deployed to Devnet on 2026-12-15 with fresh evidence ([docs/DEVNET.md](docs/DEVNET.md)), and the program's
+upgrade authority handed to PQ + Guardian governance the same day. Still open: a threshold with a time lock, then a
+freeze ([docs/GOVERNANCE.md](docs/GOVERNANCE.md)).
 
 ---
 
@@ -113,7 +116,7 @@ an optional classical co-signer.
 
 | Project | Scheme and cost | Status | Difference from Solana PQ Wallet |
 |---|---|---|---|
-| **Solana PQ Wallet** (this repo) | WOTS+ / XMSS, SHA-256 via `sol_sha256`; 684-byte authorization header (693 B instruction data for a SOL transfer); 42,180 CU mean for a full PQ transfer (v0.4.0 build) | Devnet runs the v0.4.0 build (42 Devnet transactions); not third-party audited | On-chain bitmask and revocation, two-phase rotation, hybrid co-signing (Ed25519 or a Squads vault), loader-v3 governance, M-of-N through Squads |
+| **Solana PQ Wallet** (this repo) | WOTS+ / XMSS, SHA-256 via `sol_sha256`; 684-byte authorization header (693 B instruction data for a SOL transfer); 42,180 CU mean for a full PQ transfer (v0.4.0 build) | Devnet runs the v0.4.0 build (59 Devnet transactions; the program is PQ + Guardian governed); not third-party audited | On-chain bitmask and revocation, two-phase rotation, hybrid co-signing (Ed25519 or a Squads vault), loader-v3 governance, M-of-N through Squads |
 | **PQ Key Registry** (`solana-program/pq-key-registry`) | Commits ML-DSA / FN-DSA / SLH-DSA keys; post-Q-day spend 1.8-8.1 KB | Demo; no program id; not audited | Protects every Ed25519 account in place, after a halt; 1-of-n per wallet; PDAs cannot register |
 | **Squads / Altitude** | Falcon-512 signing on mainnet; ML-DSA being added; "lattice-based and hash-based" target | Broader rollout "early Q1 2027" | Native PQ multisig signers; this wallet can be a Squads member or a Squads-guarded account |
 | **Blueshift Vector** | Winternitz 849 B at 36.2k CU; XMSS (256 signatures per key) 1,037 B at 37.8k CU; Keccak-256 (verify + advance only) | Not deployed, audit not complete | Same PDA + hash-based pattern; rotation does not track spent keys or require a new key; no upgrade-authority governance |
@@ -458,6 +461,11 @@ await gov.setAuthority(program, successorWalletPda);      // PQ -> PQ hand-off, 
   governance:devnet`) reproduces the full lifecycle on Devnet: deploy with an Ed25519 key, hand the authority to a
   PQ wallet, enable hybrid mode, stage v2 in a PQ-owned buffer, two attacks rejected on chain, PQ upgrade, the
   program logs v2, PQ hand-off to a successor PQ wallet.
+- [`packages/sdk/scripts/pq-governance-devnet.ts`](packages/sdk/scripts/pq-governance-devnet.ts) (`npm run
+  pq-governance:devnet`) applies the same flow to this program itself. `rehearse` runs it on a throwaway copy of
+  the exact ELF, then hands the authority back and closes the copy. `handoff` does it on the live program and
+  proves the path with a PQ + guardian self-upgrade to the identical ELF. Both ran on 2026-12-15
+  ([docs/DEVNET.md](docs/DEVNET.md)).
 - The playground (`/playground`, Governance tab) shows the live governed program's authority read from its ProgramData
   account, and lets anyone create a loader-v3 buffer owned by their own PQ wallet, then hand its authority over
   or close it, all PQ-signed and relay-sponsored.
@@ -713,9 +721,10 @@ resumes interrupted uploads, skips chunks already on chain, and records `docs/de
 - **The Devnet relayer** is a single server. Its budgets are reserved atomically and shared across instances only
   when a Redis REST store is configured (`GET /api/relay` reports `sharedRateLimits`); transactions that pass
   simulation can still revert on chain at a bounded fee cost.
-- **The pq-wallet program's own upgrade authority** on Devnet is still the deployer's Ed25519 key, so the program
-  can iterate during the hackathon. The governance flow in section 8 is exactly how it should be handed to a PQ
-  wallet before any production use.
+- **The pq-wallet program's own upgrade authority** on Devnet is a PQ + Guardian wallet of the program since
+  v0.4.0 (the section 8 flow, applied to the program itself). One maintainer holds both the PQ seed and the guardian
+  key, and there is no time lock yet: a Squads threshold of PQ wallets with a time lock, then a freeze, come before
+  any production use.
 
 ## 17. Institutional production roadmap
 

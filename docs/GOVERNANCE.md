@@ -1,9 +1,41 @@
 # Governance of the Solana PQ Wallet program itself (SR-06, gap 4)
 
-Status on 2026-12-15: **designed, tested in LiteSVM, scripted, not yet executed on Devnet.** The Devnet
-program `PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp` is still upgradeable by one Ed25519 key
-(`EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB`, `docs/deployment.json`). Running the steps below
-spends Devnet SOL and moves the authority for good, so it waits for the operator's approval.
+Status on 2026-12-15: **stage 1 executed on Devnet; stage 2 designed, tested in LiteSVM and scripted.**
+
+## 0. Stage 1 (done): PQ + Guardian
+
+The upgrade authority of `PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp` is no longer the Ed25519 key
+`EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB`. It is the PQ wallet PDA
+`E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj` (state `Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS`) of the program
+itself, in hybrid mode with that former deployer key as guardian. The hand-off is
+`3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y`. Every step, the two
+attacks refused on chain and the PQ + guardian self-upgrade to the identical ELF are in `docs/DEVNET.md`. The flow was
+first rehearsed on a throwaway copy of the same ELF, which also showed the emergency path (PQ + guardian hand the
+authority back to an Ed25519 key) and that `ExtendProgram` stays permissionless.
+
+```bash
+# Devnet only. The governance master seed goes to SEEDS_FILE (mode 600, outside the repository); never commit it.
+export PAYER_KEYPAIR=~/.config/solana/id.json SEEDS_FILE=~/keys/solana-pq-vault/pq-governance.json \
+       ELF_PATH=pq_wallet.so EXPECTED_SHA256=<sha256 of the live ELF>
+npm run pq-governance:devnet -- rehearse                    # full flow on a throwaway copy, then closed
+CONFIRM_HANDOFF=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp \
+  npm run pq-governance:devnet -- handoff                   # live program: Initialize, SetGuardian, SetAuthority, self-upgrade
+```
+
+What it gives: neither the Ed25519 key alone (stolen, or recovered by a CRQC) nor the PQ seed alone can change the
+program. What it does not: one maintainer holds both factors and there is no time lock. Stage 2 adds both.
+
+Later upgrades from stage 1: write the build to a buffer, set the buffer's authority to `E4tpG1EZ…`, then
+`PqUpgradeAuthority.upgrade(program, buffer, spill, { expectedSha256 })` with a client that has the governance seed and
+the guardian as fee payer. A build larger than the current 46,800-byte ProgramData needs a (permissionless)
+`ExtendProgram` first.
+
+## Stage 2 (designed): threshold and time lock
+
+Moving from stage 1 to stage 2 is a PQ + guardian-signed `SetAuthority` to the Squads vault
+(`PqUpgradeAuthority.setAuthority(program, vault)`), not the Ed25519 `handoff` command below, which assumes the
+authority is still an Ed25519 key. Running it spends Devnet SOL and changes the authority again, so it waits for the
+operator's approval.
 
 ## 1. Target state
 

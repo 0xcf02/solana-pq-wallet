@@ -4,10 +4,10 @@
 
 | | |
 |---|---|
-| Document version | 2.0, December 15, 2026 (supersedes 1.0 of the same day; changes in Appendix B) |
-| Software release | `v0.4.0-rc.1` (protocol v3), repository [`0xcf02/solana-pq-wallet`](https://github.com/0xcf02/solana-pq-wallet) |
+| Document version | 2.1, December 15, 2026 (2.1 records the program's self-governance hand-off; changes in Appendix B) |
+| Software release | `v0.4.0` (protocol v3), repository [`0xcf02/solana-pq-wallet`](https://github.com/0xcf02/solana-pq-wallet) |
 | Program build measured here | Pinocchio 0.12, SBPFv3, 46,800-byte ELF, SHA-256 `c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5` (n = 16); category 3 build 47,656 B, `d64caf24…4f95e47` (n = 24) [R1][R11] |
-| Devnet | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) runs this protocol v3 build since 2026-12-15 21:44 UTC (upgrade `qTdn47EH…`); the on-chain ProgramData hashes to `c6f4c2d5…` [R10]. Its upgrade authority is still one Ed25519 key (Section 9.3) |
+| Devnet | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) runs this protocol v3 build since 2026-12-15 21:44 UTC (upgrade `qTdn47EH…`); the on-chain ProgramData hashes to `c6f4c2d5…` [R10]. Since 22:25 UTC its upgrade authority is the PQ + Guardian wallet `E4tpG1EZ…HQoj` of the program itself (hand-off `3tTUu9ft…`, Section 9.3) |
 | Licensing | Open core: Apache-2.0 (cryptographic core, program, SDK core including every pre-signing safety check, clients) and Business Source License 1.1 (paymaster, metering, relayer policy, governance workflow and enterprise-onboarding modules) |
 | Assurance status | **Experimental. Devnet only. Not audited by a third-party security firm.** |
 
@@ -35,7 +35,7 @@ use on chain. The wallet's persistent PDA can hold program upgrade authorities, 
 or be co-signed by a Squads vault, which gives M-of-N post-quantum thresholds with time locks.
 
 A SOL transfer costs 42,180 compute units (CU) on average in a 995-byte legacy transaction; a category 3 variant
-($n = 24$) costs 64,095 CU in a 1,727-byte v1 transaction [R1][R11]. Forty-two Devnet transactions, six of them rejected attacks, exercise the deployed v3 build [R5]. We report
+($n = 24$) costs 64,095 CU in a 1,727-byte v1 transaction [R1][R11]. Fifty-nine Devnet transactions, ten of them rejected attacks, exercise the deployed v3 build, including the hand-off of the program's own upgrade authority to a PQ + Guardian wallet [R5]. We report
 deterministic benchmarks over 568 samples, property tests, fuzzing, mutation testing of every new protection, a feasibility study of HSM-held
 LMS/HSS keys (72,522 CU per verification at SHA-256/192, W = 4) [R13], and composition with the real Squads v4
 program [R14]. We also state where other designs are better.
@@ -128,7 +128,7 @@ Where others are better:
 - **Standards.** Our WOTS+ construction is not FIPS 205 or SP 800-208 conformant (Section 5.8). LMS/HSS, which
   is, is studied in Section 10.3 but not integrated.
 
-### 1.4 Contributions of release v0.4.0-rc.1
+### 1.4 Contributions of release v0.4.0
 
 1. A stateful hash-based authorization program with on-chain one-time-key safety: bitmask, **revocation** of
    leaked leaves, **mandatory bounded expiry**, and **two-phase rotation with proof of possession** (Section 6).
@@ -141,6 +141,8 @@ Where others are better:
    feasibility study [R13].
 6. Deterministic benchmarks, property and model tests, fuzzing, mutation and proof-of-concept checks, and CI that
    regenerates every committed measurement (Section 14).
+7. Self-governance on Devnet: the program's own upgrade authority is a PQ + Guardian wallet of the program, and a
+   self-upgrade through `Execute` has landed on chain (Section 9.3).
 
 ### 1.5 Non-claims
 
@@ -550,10 +552,27 @@ unaudited code to the trust anchor.
 
 ### 9.3 Governance of this program (SR-06)
 
-The Devnet program is still upgradeable by one Ed25519 key. `docs/GOVERNANCE.md` [R17] specifies the target: a
-2-of-3 Squads multisig of PQ wallets with a 24-hour time lock as upgrade authority, scripted in
-`self-governance-devnet.ts`, then a freeze after review and bake-in. It also states the circular dependency (the
-members sign through the program they govern) and its mitigations. The build is verifiable: `scripts/verify-build.sh`
+Since December 15, 2026, 22:25 UTC, the Devnet program's upgrade authority is no longer an Ed25519 key. It is
+`E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj`, a PQ wallet PDA of the program itself (state
+`Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS`) in hybrid mode, with the former deployer key
+`EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB` as guardian. The order was `Initialize`, `SetGuardian`, then the
+deployer's loader-v3 `SetAuthority` (`3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y`),
+so the PDA never held the authority without the guardian [R5].
+
+An upgrade now needs a Merkle-Winternitz signature and the guardian's co-signature. On chain, an upgrade signed
+by the former Ed25519 authority failed (`IncorrectAuthority`), and so did a valid PQ signature without the
+guardian (`GuardianSignatureMissing`). A PQ + guardian `Execute` of loader-v3 `Upgrade` then redeployed the identical
+ELF (40,194 CU, 1,104 B); the hash is still `c6f4c2d5…`. A wallet governing the program that verifies its
+signatures had not been tested before, so the whole sequence first ran on a throwaway copy of the same ELF. That run
+also showed that `ExtendProgram` stays permissionless after the hand-off and that PQ + guardian can hand the
+authority back to an Ed25519 key, the emergency path if a future build must be rolled back by hand. The copy was
+closed afterwards [R5].
+
+What this does and does not give. A stolen Ed25519 key, or a CRQC that recovers it, can no longer change the
+program, because the PQ signature is required. One maintainer still holds both factors, and there is no time lock.
+`docs/GOVERNANCE.md` [R17] keeps the next step: a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock,
+scripted in `self-governance-devnet.ts`, then a freeze after review and bake-in. It also states the circular
+dependency (the members sign through the program they govern) and its mitigations. The build is verifiable: `scripts/verify-build.sh`
 rebuilds any tag from a clean archive with the pinned toolchain; v0.3.1 rebuilds to the hash Devnet serves, and CI
 rebuilds the release on a clean runner [R17].
 
@@ -669,7 +688,8 @@ See Sections 9.2 [R14] and 10.3 [R13].
 On December 15, 2026 the Devnet program was upgraded in place to the build measured here: `ExtendProgram` by
 12,216 bytes (`5zrcKeDE…`), then `Upgrade` (`qTdn47EH…`). The on-chain ProgramData hashes to `c6f4c2d5…`
 [R10]. Wallets created under protocol v2 keep working (Section 6.2). `npm run e2e:devnet` and
-`npm run governance:devnet` then recorded 40 transactions [R5]:
+`npm run governance:devnet` then recorded 40 transactions, and `npm run pq-governance:devnet` 17 more for the
+program's self-governance (Section 9.3) [R5]:
 
 | Lifecycle | Transactions | Rejected attacks |
 |---|---:|---:|
@@ -679,7 +699,9 @@ On December 15, 2026 the Devnet program was upgraded in place to the build measu
 | Hybrid Ed25519 + XMSS | 5 | 1 |
 | Gas relayer (`/api/relay`, local instance with the Devnet relayer key) | 4 | 0 |
 | Program governance (PQ upgrade authority of a demo program) | 13 | 2 |
-| **Total** | **42** | **6** |
+| Self-governance rehearsal (copy of the same ELF, closed afterwards) | 11 | 2 |
+| Self-governance of `PqV5…` (PQ + Guardian hand-off, self-upgrade) | 6 | 2 |
+| **Total** | **59** | **10** |
 
 The protocol v3 section contains one deliberate failure besides the attacks: a transfer for more than the wallet
 holds, which publishes leaf 2's signature without landing. `RevokeLeaves` then burned leaf 2 (896 B, 45,289 CU),
@@ -709,7 +731,7 @@ build; those rest on LiteSVM evidence.
 
 ### 13.1 Comparison (sources read December 15, 2026)
 
-| | **Solana PQ Wallet v0.4.0-rc.1** | PQ Key Registry [5][6] | Squads / Altitude [12][4][14] | Blueshift Vector [R4] | Blueshift `solana-falcon512` [R4] | Anza Quantumglow [9] |
+| | **Solana PQ Wallet v0.4.0** | PQ Key Registry [5][6] | Squads / Altitude [12][4][14] | Blueshift Vector [R4] | Blueshift `solana-falcon512` [R4] | Anza Quantumglow [9] |
 |---|---|---|---|---|---|---|
 | Purpose | PQ smart wallet + authority governance | pre-commit PQ keys for every Ed25519 wallet | PQ signers for multisig smart accounts | PDA accounts with offline signing, per-scheme verifiers | Falcon-512 verifier crate | PQ consensus |
 | Family | hash-based (WOTS+/Merkle, SHA-256) | ML-DSA, FN-DSA-R3, SLH-DSA (key set chosen by the wallet) | Falcon-512 on mainnet; ML-DSA being added; target "lattice-based and hash-based" | Winternitz, XMSS (Keccak), ML-DSA-44 | lattice | hash-based "Ax" |
@@ -760,14 +782,14 @@ release (details in `docs/SECURITY_REVIEW.md`, v0.4.0 addendum):
 | SR-16 reservation not atomic across hosts | Low 3 | Medium 6: same consequence | fixed with `compareAndSet`; bounded by revocation |
 | SR-09 relayer counters per instance | Low 4 | Low 4 | fixed |
 | SR-21, SR-24, SR-26, SR-45, SR-47, SR-50 | Low / Info | unchanged | fixed |
-| SR-06 single Ed25519 program authority | Low 4 (acknowledged) | Medium 6 on Devnet; Critical on mainnet | scripted, not executed (Section 9.3) |
+| SR-06 single Ed25519 program authority | Low 4 (acknowledged) | Medium 6 on Devnet; Critical on mainnet | mitigated on Devnet: PQ + Guardian authority, self-upgrade proven; no time lock yet (Section 9.3) |
 
 ### 14.2 Tests and checks
 
 | Check | Count / result | Artifact |
 |---|---|---|
 | Rust: crypto unit tests (both $n$), LMS RFC vectors, policy unit and property tests, LiteSVM integration and model tests | 67 distinct tests, all passing | `cargo test` (CI) |
-| TypeScript: SDK and web | 70 + 35 = 105, all passing | `npm test` (CI) |
+| TypeScript: SDK and web | 70 + 36 = 106, all passing | `npm test` (CI) |
 | Property tests of the policy | 6 properties × 4,096 cases | `programs/pq-wallet/tests/policy_props.rs` |
 | Stateful model test against the program | 64 random sequences in CI | `tests/integration/tests/bitmask_model.rs` |
 | Fuzzing (parsers + policy; verify differential) | 43.5 M and 464 k executions, no finding | [R15] `docs/assurance/fuzz.txt` |
@@ -801,7 +823,8 @@ release (details in `docs/SECURITY_REVIEW.md`, v0.4.0 addendum):
 - **Fee payers** remain Ed25519 until SIMD-0759 or similar lands.
 - **Single action per transaction** (684-byte header) in legacy; v1 fits two.
 - **`Execute` is a general CPI**: hostile-instruction protection is client-side.
-- **Program authority** is still a single Ed25519 key on Devnet (SR-06).
+- **Program authority** on Devnet is a PQ + Guardian wallet (SR-06 mitigated), but one maintainer holds both
+  factors and there is no time lock or threshold yet.
 - **Squads dependence** for thresholds: Squads v4 is audited and immutable, but its members' PQ property comes from
   this program, which governs itself through the same members (Section 9.3).
 - **Assurance**: Devnet only; no third-party audit. Squads composition, guardian escape, transfer hooks and $n = 24$
@@ -829,7 +852,8 @@ never billed by the metering layer.
 | Item | Status | Tracking |
 |---|---|---|
 | Deploy protocol v3 to Devnet and regenerate Devnet evidence | **done** 2026-12-15 (Section 12.5) | `docs/DEVNET.md` |
-| Program self-governance (2-of-3 PQ Squads, 24 h lock), then freeze | scripted; awaits approval | `docs/GOVERNANCE.md` |
+| Program self-governance by a PQ + Guardian wallet of the program | **done** 2026-12-15 (Section 9.3) | `docs/DEVNET.md` |
+| Threshold and time lock (2-of-3 PQ Squads, 24 h), then freeze | scripted; next step | `docs/GOVERNANCE.md` |
 | Independent PQ path for program governance (non-circular member, e.g. Squads lattice signer) | deferred: no lattice signer program to test against | roadmap |
 | LMS/HSS authorization with an on-chain monotone $q$ (HSM custody) | designed and measured; not integrated | `docs/LMS_HSS_FEASIBILITY.md` |
 | SDK and clients for $n = 24$ (TypeScript signer) | deferred: Rust signer and program exist; no deployment | roadmap |
@@ -854,8 +878,9 @@ never billed by the metering layer.
 
 ### 17.3 Devnet commands awaiting approval
 
-The program upgrade and the evidence runs were approved and executed on 2026-12-15. The self-governance setup
-and the hand-off of this program's upgrade authority (`docs/GOVERNANCE.md`) still await approval.
+The program upgrade, the evidence runs and the PQ + Guardian hand-off of this program's upgrade authority were
+approved and executed on 2026-12-15. The Squads threshold and time lock (`docs/GOVERNANCE.md`) and the freeze
+still await approval.
 
 ---
 
@@ -869,7 +894,7 @@ node scripts/fetch-squads-fixture.mjs    # Squads v4 ELF for squads.rs (read-onl
 npm ci && npm run build:sdk && npm test && npm run typecheck
 bash scripts/fuzz.sh 120 ; bash scripts/mutation-check.sh ; node scripts/poc-check.mjs
 python3 scripts/forgery-after-reuse.py 20000 20261215
-scripts/verify-build.sh v0.4.0-rc.1 c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5
+scripts/verify-build.sh v0.4.0 c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5
 ```
 
 ---
@@ -885,7 +910,7 @@ Access date for every external source: December 15, 2026.
 - **[R3]** `programs/pq-wallet/src`: handlers, `policy.rs`, state, errors.
 - **[R4]** `docs/REFERENCES.md`: notes on SIMD-0385, SIMD-0461, SIMD-0759, Blueshift Vector and Falcon-512, PoKoS,
   Quantumglow.
-- **[R5]** `docs/DEVNET.md`, `docs/devnet-evidence.json`, `docs/governance-evidence.json`: Devnet evidence of the
+- **[R5]** `docs/DEVNET.md`, `docs/devnet-evidence.json`, `docs/governance-evidence.json`, `docs/pq-governance-evidence.json`: Devnet evidence of the
   protocol v3 build (2026-12-15).
 - **[R7]** `docs/SECURITY_REVIEW.md`, with the v0.4.0 addendum.
 - **[R10]** `docs/deployment.json`: program id, ELF size and SHA-256, extend and upgrade transactions; check with
@@ -898,7 +923,8 @@ Access date for every external source: December 15, 2026.
 - **[R15]** `programs/pq-wallet/tests/policy_props.rs`, `tests/integration/tests/{protocol_v3,bitmask_model,transfer_hook}.rs`,
   `fuzz/`, `docs/assurance/{fuzz,mutants,pocs}.txt`.
 - **[R16]** `scripts/forgery-after-reuse.py`, `docs/assurance/forgery-after-reuse.json`.
-- **[R17]** `docs/GOVERNANCE.md`, `scripts/verify-build.sh`, `packages/sdk/scripts/self-governance-devnet.ts`.
+- **[R17]** `docs/GOVERNANCE.md`, `scripts/verify-build.sh`, `packages/sdk/scripts/self-governance-devnet.ts`,
+  `packages/sdk/scripts/pq-governance-devnet.ts`.
 
 ### Solana Foundation, Anza and ecosystem (primary sources)
 
@@ -961,6 +987,7 @@ relied on.
 |---|---|---|
 | Program ELF (n = 16 / 24) | 46,800 B `c6f4c2d5…` / 47,656 B `d64caf24…` | [R1] `programSha256`, [R11] |
 | Devnet program build | protocol v3, `c6f4c2d5…` (since 21:44 UTC; before: v0.3.1 `54c04daa…`) | [R10]; `scripts/onchain-program-hash.mjs` |
+| Devnet upgrade authority | PQ + Guardian wallet `E4tpG1EZ…`, guardian `EHdhi7ST…`, hand-off `3tTUu9ft…`, self-upgrade `3mCpiXEY…` | [R5] `docs/pq-governance-evidence.json` |
 | Parameters, sizes (560 / 96 / 684; 1,224 / 144 / 1,020) | as stated | [R2] `parameters_are_consistent` |
 | State 128 B v2-compatible; pending 40 B | as stated | [R3] `state.rs` |
 | Instruction sizes and mean CU (Section 6.3, 12.2) | as stated | [R1] |
@@ -985,7 +1012,7 @@ relied on.
 | SP 800-208 §8.1 requirements | quoted | [18] |
 | Thales Luna 7.13.0 LMS/HSS | quoted | [20] |
 | Seed storage per client | as stated | source files in Section 10.1 |
-| Test counts | 67 Rust, 70 SDK, 35 web | CI; runs of 2026-12-15 |
+| Test counts | 67 Rust, 70 SDK, 36 web | CI; runs of 2026-12-15 |
 | Fuzz executions | 43,467,297 / 464,541 | [R15] `fuzz.txt` |
 | Mutants / PoCs killed | 6 / 6, 6 / 6 | [R15] |
 | Devnet transactions (v3 build) | 42, 6 rejected attacks | [R5] (40 recorded steps) + [R10] (extend, upgrade) |
@@ -1001,3 +1028,7 @@ relied on.
 - **Added:** protocol v3 (revocation, expiry rules, two-phase rotation, guardian escape, transfer hooks, version
   dispatch, events), Squads composition, n = 24, transaction formats, HSS/LMS study, custody section, hybrid
   value after a break, SP 800-208 comparison, derivations and assurance artifacts.
+
+**Version 2.1 (same day).** Records the PQ + Guardian hand-off of the Devnet program's upgrade authority, its
+rehearsal and the on-chain self-upgrade (Sections 9.3, 12.5, 17), and moves the release to `v0.4.0`. Nothing
+measured in 2.0 changed.
