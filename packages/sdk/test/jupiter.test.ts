@@ -66,7 +66,7 @@ test('execute budget equals the real signed transaction size', () => {
   const w = PqWallet.fromMasterSeed(new Uint8Array(32).fill(9));
   const feePayer = Keypair.generate().publicKey;
   const inner = SystemProgram.transfer({ fromPubkey: w.address, toPubkey: Keypair.generate().publicKey, lamports: 5 });
-  const action = w.execute({ epoch: 0, leaf: 3, instruction: inner });
+  const action = w.execute({ epoch: 0, expirySlot: 1_000n, leaf: 3, instruction: inner });
   const real = new Transaction({ feePayer, blockhash: PublicKey.default.toBase58(), lastValidBlockHeight: 0 }).add(action.instruction);
   const b = estimateExecuteTransactionBytes({ instruction: inner, wallet: w.address, state: w.state, feePayer });
   assert.equal(b.txBytes, wireSize(real));

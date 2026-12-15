@@ -9,7 +9,8 @@
  * Metering is bookkeeping only. The relayer still signs as fee payer and
  * nothing else: no fee is ever moved on chain by the paymaster, and a tier
  * never relaxes the anti-drain policy. A metered event is priced as
- * `action fee + network cost x (1 + gas admin %)`, with `RotateRoot` free.
+ * `action fee + network cost x (1 + gas admin %)`, with key rotation
+ * (`RotateRoot` and `ConfirmRotation`) free.
  *
  * Exported at `@0xcf02/solana-pq/paymaster`.
  */
@@ -108,11 +109,17 @@ export const PQ_ACTION_NAMES: Readonly<Record<number, string>> = {
   [Tag.TransferToken]: 'TransferToken',
   [Tag.Execute]: 'Execute',
   [Tag.RotateRoot]: 'RotateRoot',
+  [Tag.ConfirmRotation]: 'ConfirmRotation',
+  [Tag.RevokeLeaves]: 'RevokeLeaves',
+  [Tag.GuardianEscape]: 'GuardianEscape',
   [Tag.SetGuardian]: 'SetGuardian',
 };
 
-/** PQ actions that are metered at a $0 action fee (root rotations, one per tree). */
-export const FREE_PQ_ACTIONS: ReadonlySet<number> = new Set([Tag.RotateRoot]);
+/**
+ * PQ actions metered at a $0 action fee: key rotation, both protocol v3
+ * steps (stage and confirm), once per tree.
+ */
+export const FREE_PQ_ACTIONS: ReadonlySet<number> = new Set([Tag.RotateRoot, Tag.ConfirmRotation]);
 
 export interface MeteredActions {
   /** Names of the PQ actions in the transaction, in order. */

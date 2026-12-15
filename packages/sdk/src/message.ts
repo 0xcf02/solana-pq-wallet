@@ -15,7 +15,7 @@
  * expiry slot and made single-use by its leaf.
  */
 import type { PublicKey, TransactionInstruction } from '@solana/web3.js';
-import { MAX_EXEC_ACCOUNTS, MESSAGE_DOMAIN, N, Tag } from './constants.js';
+import { MAX_EXEC_ACCOUNTS, MAX_HOOK_ACCOUNTS, MESSAGE_DOMAIN, N, Tag } from './constants.js';
 import { concat, sha256v, u16le, u32le, u64le } from './bytes.js';
 
 export function messageDigest(
@@ -91,6 +91,45 @@ export function executeArgsAndBody(inner: TransactionInstruction): { args: Uint8
 /** `new_root || new_pub_seed` */
 export function rotateRootBody(newRoot: Uint8Array, newPubSeed: Uint8Array): Uint8Array {
   return concat(newRoot, newPubSeed);
+}
+
+/**
+ * `TransferToken` arguments and signed body with Token-2022 transfer-hook
+ * accounts: `args = amount || decimals [|| n || flags]`, body =
+ * `token_program || source || mint || destination || args || hook keys`.
+ * Without hooks it is byte-identical to `transferTokenBody` (protocol v2).
+ */
+export function transferTokenArgsAndBody(
+  tokenProgram: PublicKey,
+  source: PublicKey,
+  mint: PublicKey,
+  destination: PublicKey,
+  amount: bigint,
+  decimals: number,
+  hooks: { pubkey: PublicKey; isWritable: boolean }[] = [],
+): { args: Uint8Array; body: Uint8Array } {
+  if (hooks.length > MAX_HOOK_ACCOUNTS) throw new Error(`at most ${MAX_HOOK_ACCOUNTS} transfer-hook accounts`);
+  const base = concat(u64le(amount), Uint8Array.of(decimals));
+  const args = hooks.length
+    ? concat(base, Uint8Array.of(hooks.length), Uint8Array.from(hooks.map((h) => (h.isWritable ? 1 : 0))))
+    : base;
+  const body = concat(tokenProgram.toBytes(), source.toBytes(), mint.toBytes(), destination.toBytes(), args, ...hooks.map((h) => h.pubkey.toBytes()));
+  return { args, body };
+}
+
+/** `mask_le64` (RevokeLeaves). */
+export function revokeLeavesBody(mask: bigint): Uint8Array {
+  return u64le(mask);
+}
+
+/** `current_root || current_pub_seed` (ConfirmRotation, signed by the staged tree). */
+export function confirmRotationBody(currentRoot: Uint8Array, currentPubSeed: Uint8Array): Uint8Array {
+  return concat(currentRoot, currentPubSeed);
+}
+
+/** `current_guardian` (GuardianEscape). */
+export function guardianEscapeBody(guardian: PublicKey): Uint8Array {
+  return guardian.toBytes();
 }
 
 /** `new_guardian` (32 zero bytes disables hybrid mode). */

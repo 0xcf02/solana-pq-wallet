@@ -172,6 +172,32 @@ export class MemoryLeafTracker implements LeafTracker {
 export interface KeyValueStore {
   getItem(key: string): Promise<string | null> | string | null;
   setItem(key: string, value: string): Promise<void> | void;
+  /**
+   * Atomic compare-and-set: write `next` only if the stored value is still
+   * `expected` (null = absent), and report whether it did. With it, leaf
+   * reservation is safe across processes and hosts that share the store
+   * (security review SR-16). Without it, a `StorageLeafTracker` is safe only
+   * within one runtime (in-process lock) or one browser origin (Web Locks):
+   * use one host per seed, and rely on the on-chain `RevokeLeaves` for any
+   * leaf whose signature may have leaked.
+   */
+  compareAndSet?(key: string, expected: string | null, next: string): Promise<boolean> | boolean;
+}
+
+/** In-memory `KeyValueStore` with `compareAndSet` (reference and tests). */
+export class MemoryKeyValueStore implements KeyValueStore {
+  private readonly map = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.map.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.map.set(key, value);
+  }
+  compareAndSet(key: string, expected: string | null, next: string): boolean {
+    if ((this.map.get(key) ?? null) !== expected) return false;
+    this.map.set(key, next);
+    return true;
+  }
 }
 
 export class StorageLeafTracker implements LeafTracker {
@@ -193,7 +219,10 @@ export class StorageLeafTracker implements LeafTracker {
   }
 
   private async read(stateKey: string, epoch: number): Promise<number[]> {
-    const raw = await this.store.getItem(this.leavesKey(stateKey, epoch));
+    return this.parse(await this.store.getItem(this.leavesKey(stateKey, epoch)));
+  }
+
+  private parse(raw: string | null): number[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed) || !parsed.every((n) => Number.isInteger(n))) {
@@ -210,28 +239,36 @@ export class StorageLeafTracker implements LeafTracker {
     }
   }
 
-  private async add(stateKey: string, epoch: number, cur: number[], leaf: number): Promise<void> {
-    const next = [...new Set([...cur, leaf])].sort((a, b) => a - b);
-    await this.writeVerified(this.leavesKey(stateKey, epoch), JSON.stringify(next));
-  }
-
   async attempted(stateKey: string, epoch: number): Promise<number[]> {
     return this.read(stateKey, epoch);
   }
 
   async markAttempted(stateKey: string, epoch: number, leaf: number): Promise<void> {
-    await withLeafLock(lockName(stateKey), async () => {
-      const cur = await this.read(stateKey, epoch);
-      if (!cur.includes(leaf)) await this.add(stateKey, epoch, cur, leaf);
-    });
+    await this.reserve(stateKey, epoch, () => leaf);
   }
 
+  /**
+   * Pick and record a leaf in one step. With `compareAndSet` the record is
+   * re-read and the pick repeated until an atomic write succeeds, so two
+   * hosts can never both reserve the same leaf; otherwise the lock covers
+   * one runtime and the write is read back.
+   */
   async reserve(stateKey: string, epoch: number, pick: (attempted: number[]) => number | null): Promise<number | null> {
+    const key = this.leavesKey(stateKey, epoch);
     return withLeafLock(lockName(stateKey), async () => {
-      const cur = await this.read(stateKey, epoch);
-      const leaf = pick(cur);
-      if (leaf !== null && !cur.includes(leaf)) await this.add(stateKey, epoch, cur, leaf);
-      return leaf;
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const raw = await this.store.getItem(key);
+        const cur = this.parse(raw);
+        const leaf = pick(cur);
+        if (leaf === null || cur.includes(leaf)) return leaf;
+        const next = JSON.stringify([...new Set([...cur, leaf])].sort((a, b) => a - b));
+        if (!this.store.compareAndSet) {
+          await this.writeVerified(key, next);
+          return leaf;
+        }
+        if (await this.store.compareAndSet(key, raw, next)) return leaf;
+      }
+      throw new LeafStateError('leaf tracker: concurrent writers kept changing the leaf record; refusing to sign');
     });
   }
 

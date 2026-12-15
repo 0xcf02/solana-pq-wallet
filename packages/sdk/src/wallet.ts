@@ -11,6 +11,10 @@ import {
 import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { Buffer } from 'buffer';
 import {
+  CONFIRM_LEAF,
+  MAX_EXPIRY_HORIZON_SLOTS,
+  NO_EXPIRY_TAGS,
+  PENDING_SEED,
   PROGRAM_ID,
   ROTATION_LEAF,
   STATE_SEED,
@@ -19,12 +23,15 @@ import {
 } from './constants.js';
 import { concat, u32le, u64le } from './bytes.js';
 import {
+  confirmRotationBody,
   executeArgsAndBody,
+  guardianEscapeBody,
   messageDigest,
+  revokeLeavesBody,
   rotateRootBody,
   setGuardianBody,
   transferSolBody,
-  transferTokenBody,
+  transferTokenArgsAndBody,
 } from './message.js';
 import { vaultId as computeVaultId, XmssKeypair } from './xmss.js';
 
@@ -48,7 +55,12 @@ export interface AuthParams {
   epoch: number;
   /** One-time key to burn. */
   leaf: number;
-  /** Last slot at which the intent is valid; 0n = never expires. */
+  /**
+   * Last slot at which the intent is valid. Protocol v3 requires a nonzero
+   * expiry at most 1,512,000 slots ahead for every action except
+   * `RotateRoot`, `ConfirmRotation` and `RevokeLeaves` (SR-10); a missing
+   * or zero expiry on any other action throws before anything is signed.
+   */
   expirySlot?: bigint;
   /**
    * Hybrid mode: the Ed25519 guardian stored on chain. It is appended as a
@@ -66,6 +78,28 @@ export function findWalletPda(vaultId: Uint8Array, programId: PublicKey = PROGRA
   return PublicKey.findProgramAddressSync([WALLET_SEED, vaultId], programId);
 }
 
+/** Pending-rotation PDA (exists between `RotateRoot` and `ConfirmRotation`). */
+export function findPendingPda(vaultId: Uint8Array, programId: PublicKey = PROGRAM_ID): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([PENDING_SEED, vaultId], programId);
+}
+
+/** Program-side expiry rule (mirror of `policy::check_expiry`), checked before signing. */
+export function checkExpiryPolicy(tag: Tag, expirySlot: bigint): void {
+  if (expirySlot === 0n) {
+    if (!NO_EXPIRY_TAGS.includes(tag)) {
+      throw new Error('expirySlot is required: protocol v3 rejects expiry 0 except for rotation and revocation (SR-10)');
+    }
+    return;
+  }
+  if (expirySlot < 0n || expirySlot > 0xffffffffffffffffn) throw new Error('expirySlot out of range');
+}
+
+/** Expiry slot `slots` ahead of `currentSlot`, capped at the program's horizon. */
+export function expiryFrom(currentSlot: number | bigint, slots: number): bigint {
+  const ahead = Math.min(Math.max(1, slots), MAX_EXPIRY_HORIZON_SLOTS);
+  return BigInt(currentSlot) + BigInt(ahead);
+}
+
 export class PqWallet {
   readonly programId: PublicKey;
   readonly vaultId: Uint8Array;
@@ -73,6 +107,8 @@ export class PqWallet {
   readonly state: PublicKey;
   /** Persistent, system-owned wallet PDA: the user's address. */
   readonly address: PublicKey;
+  /** Pending-rotation PDA (protocol v3 two-phase rotation). */
+  readonly pending: PublicKey;
   private readonly masterSeed: Uint8Array;
   private readonly cache = new Map<number, XmssKeypair>();
 
@@ -83,6 +119,7 @@ export class PqWallet {
     this.vaultId = computeVaultId(first.root, first.pubSeed);
     this.state = findStatePda(this.vaultId, programId)[0];
     this.address = findWalletPda(this.vaultId, programId)[0];
+    this.pending = findPendingPda(this.vaultId, programId)[0];
   }
 
   static fromMasterSeed(masterSeed: Uint8Array, programId: PublicKey = PROGRAM_ID): PqWallet {
@@ -126,6 +163,7 @@ export class PqWallet {
     keys: AccountMeta[],
   ): SignedAction {
     const expirySlot = p.expirySlot ?? 0n;
+    checkExpiryPolicy(tag, expirySlot);
     const kp = this.keys(p.epoch);
     const randomizer = kp.randomizer(
       p.leaf,
@@ -176,12 +214,19 @@ export class PqWallet {
       decimals: number;
       source?: PublicKey;
       tokenProgram?: PublicKey;
+      /**
+       * Token-2022 transfer-hook accounts in the order `TransferChecked`
+       * expects them (the extra accounts the hook's validation account
+       * lists, the hook program, the validation account). Each account and
+       * its writability is signed.
+       */
+      hookAccounts?: { pubkey: PublicKey; isWritable: boolean }[];
     },
   ): SignedAction {
     const tokenProgram = p.tokenProgram ?? TOKEN_PROGRAM_ID;
     const source = p.source ?? this.tokenAccount(p.mint, tokenProgram);
-    const body = transferTokenBody(tokenProgram, source, p.mint, p.destination, p.amount, p.decimals);
-    const args = concat(u64le(p.amount), Uint8Array.of(p.decimals));
+    const hooks = p.hookAccounts ?? [];
+    const { args, body } = transferTokenArgsAndBody(tokenProgram, source, p.mint, p.destination, p.amount, p.decimals, hooks);
     return this.authorized(Tag.TransferToken, p, body, args, [
       { pubkey: this.state, isSigner: false, isWritable: true },
       { pubkey: this.address, isSigner: false, isWritable: false },
@@ -189,6 +234,7 @@ export class PqWallet {
       { pubkey: p.mint, isSigner: false, isWritable: false },
       { pubkey: p.destination, isSigner: false, isWritable: true },
       { pubkey: tokenProgram, isSigner: false, isWritable: false },
+      ...hooks.map((h) => ({ pubkey: h.pubkey, isSigner: false, isWritable: h.isWritable })),
     ]);
   }
 
@@ -217,21 +263,69 @@ export class PqWallet {
   }
 
   /**
-   * Replace the Merkle root with the next tree generation (`epoch + 1`).
-   * Uses the reserved rotation leaf by default; the wallet address is unchanged.
+   * Stage the next tree generation (`epoch + 1`): step 1 of the protocol v3
+   * rotation. The pending account's rent (about 0.0012 SOL) comes from the
+   * wallet PDA and returns to it on confirmation. Uses the reserved rotation
+   * leaf by default; the wallet address is unchanged.
    */
   rotateRoot(p: Omit<AuthParams, 'leaf'> & { leaf?: number }): SignedAction & { nextEpoch: number } {
     const nextEpoch = p.epoch + 1;
     const next = this.keys(nextEpoch);
     const body = rotateRootBody(next.root, next.pubSeed);
-    const action = this.authorized(
-      Tag.RotateRoot,
-      { ...p, leaf: p.leaf ?? ROTATION_LEAF },
-      body,
-      body,
-      [{ pubkey: this.state, isSigner: false, isWritable: true }],
-    );
+    const action = this.authorized(Tag.RotateRoot, { ...p, leaf: p.leaf ?? ROTATION_LEAF }, body, body, [
+      { pubkey: this.state, isSigner: false, isWritable: true },
+      { pubkey: this.pending, isSigner: false, isWritable: true },
+      { pubkey: this.address, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ]);
     return { ...action, nextEpoch };
+  }
+
+  /**
+   * Install the staged tree: step 2 of the rotation (SR-11). Signed by
+   * `leaf` (default 0) of tree `epoch + 1` over the current tree's
+   * `root || pub_seed`, so it proves the owner can sign under the new tree.
+   * `epoch` is the tree installed now. Expiry 0 keeps retries byte-identical.
+   */
+  confirmRotation(p: Omit<AuthParams, 'leaf'> & { leaf?: number }): SignedAction & { nextEpoch: number } {
+    const current = this.keys(p.epoch);
+    const nextEpoch = p.epoch + 1;
+    const body = confirmRotationBody(current.root, current.pubSeed);
+    const action = this.authorized(Tag.ConfirmRotation, { ...p, epoch: nextEpoch, leaf: p.leaf ?? CONFIRM_LEAF }, body, new Uint8Array(0), [
+      { pubkey: this.state, isSigner: false, isWritable: true },
+      { pubkey: this.pending, isSigner: false, isWritable: true },
+      { pubkey: this.address, isSigner: false, isWritable: true },
+    ]);
+    return { ...action, nextEpoch };
+  }
+
+  /**
+   * Burn the leaves in `leaves` (gap 9): signatures that became public
+   * without landing can then never land, on any device. Leaf 63 cannot be
+   * revoked. The signing leaf is burned too.
+   */
+  revokeLeaves(p: AuthParams & { leaves: number[] }): SignedAction {
+    let mask = 0n;
+    for (const l of p.leaves) {
+      if (!Number.isInteger(l) || l < 0 || l >= ROTATION_LEAF) throw new Error(`cannot revoke leaf ${l}`);
+      mask |= 1n << BigInt(l);
+    }
+    if (mask === 0n) throw new Error('nothing to revoke');
+    const body = revokeLeavesBody(mask);
+    return this.authorized(Tag.RevokeLeaves, p, body, body, [{ pubkey: this.state, isSigner: false, isWritable: true }]);
+  }
+
+  /**
+   * Guardian escape (gap 10): PQ-only. The first call starts a 1,512,000-slot
+   * timer, a second call (another leaf) after it removes the guardian. Any
+   * action the guardian co-signs in between cancels it. `currentGuardian` is
+   * the guardian on chain; the guardian does not sign.
+   */
+  guardianEscape(p: Omit<AuthParams, 'guardian'> & { currentGuardian: PublicKey }): SignedAction {
+    const body = guardianEscapeBody(p.currentGuardian);
+    return this.authorized(Tag.GuardianEscape, { ...p, guardian: null }, body, new Uint8Array(0), [
+      { pubkey: this.state, isSigner: false, isWritable: true },
+    ]);
   }
 
   /**

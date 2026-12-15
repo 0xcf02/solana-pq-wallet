@@ -150,60 +150,72 @@ test('instruction layouts and transaction sizes fit one packet', () => {
     return tx.serialize().length;
   };
 
-  const sol = wallet.transferSol({ epoch: 0, leaf: 0, expirySlot: 123n, destination: dest, lamports: 1n });
+  const sol = wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 0, expirySlot: 123n, destination: dest, lamports: 1n });
   assert.equal(sol.instructionDataBytes, AUTH_HEADER_BYTES + 8);
   assert.equal(size(sol.instruction), 995);
 
   const destAta = getAssociatedTokenAddressSync(mint, dest, true);
-  const tok = wallet.transferToken({ epoch: 0, leaf: 1, mint, destination: destAta, amount: 5n, decimals: 6 });
+  const tok = wallet.transferToken({ epoch: 0, expirySlot: 1_000n, leaf: 1, mint, destination: destAta, amount: 5n, decimals: 6 });
   assert.equal(tok.instructionDataBytes, AUTH_HEADER_BYTES + 9);
   assert.equal(size(tok.instruction), 1062);
   assert.ok(tok.instruction.keys[2]!.pubkey.equals(getAssociatedTokenAddressSync(mint, wallet.address, true, TOKEN_PROGRAM_ID)));
 
   const inner = SystemProgram.transfer({ fromPubkey: wallet.address, toPubkey: dest, lamports: 1 });
-  const exe = wallet.execute({ epoch: 0, leaf: 2, instruction: inner });
+  const exe = wallet.execute({ epoch: 0, expirySlot: 1_000n, leaf: 2, instruction: inner });
   assert.equal(size(exe.instruction), 1005);
   assert.equal(exe.instruction.keys.filter((k) => k.isSigner).length, 0, 'wallet PDA never signs outside');
 
+  // Protocol v3 two-phase rotation; sizes match docs/benchmarks.json.
   const rot = wallet.rotateRoot({ epoch: 0 });
   assert.equal(rot.leaf, ROTATION_LEAF);
   assert.equal(rot.nextEpoch, 1);
-  assert.equal(size(rot.instruction), 920);
+  assert.equal(size(rot.instruction), 1019, 'stage: + pending, wallet and system accounts');
+  const conf = wallet.confirmRotation({ epoch: 0 });
+  assert.equal(conf.leaf, 0);
+  assert.equal(conf.epoch, 1, 'signed by the staged tree');
+  assert.equal(size(conf.instruction), 954);
+  const rev = wallet.revokeLeaves({ epoch: 0, leaf: 8, leaves: [9, 10] });
+  assert.equal(size(rev.instruction), 896);
+  assert.throws(() => wallet.revokeLeaves({ epoch: 0, leaf: 8, leaves: [63] }), /cannot revoke leaf 63/);
+  const esc = wallet.guardianEscape({ epoch: 0, leaf: 9, expirySlot: 1_000n, currentGuardian: payer.publicKey });
+  assert.equal(size(esc.instruction), 888);
+  // SR-10: non-rotation actions refuse expiry 0 before signing.
+  assert.throws(() => wallet.transferSol({ epoch: 0, leaf: 11, destination: dest, lamports: 1n }), /expirySlot is required/);
 
   // Hybrid mode: guardian = fee payer costs one account-index byte...
-  const hyb = wallet.transferSol({ epoch: 0, leaf: 4, destination: dest, lamports: 1n, guardian: payer.publicKey });
+  const hyb = wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 4, destination: dest, lamports: 1n, guardian: payer.publicKey });
   assert.equal(size(hyb.instruction), 996);
   assert.ok(hyb.instruction.keys.at(-1)!.isSigner);
   // ...a separate guardian costs one key and one signature.
   const guardian = Keypair.generate();
-  const hyb2 = wallet.transferSol({ epoch: 0, leaf: 5, destination: dest, lamports: 1n, guardian: guardian.publicKey });
+  const hyb2 = wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 5, destination: dest, lamports: 1n, guardian: guardian.publicKey });
   const tx2 = new Transaction({ feePayer: payer.publicKey, blockhash, lastValidBlockHeight: 1 }).add(hyb2.instruction);
   tx2.sign(payer, guardian);
   assert.equal(tx2.serialize().length, 1092);
 
-  const sg = wallet.setGuardian({ epoch: 0, leaf: 6, newGuardian: payer.publicKey });
+  const sg = wallet.setGuardian({ epoch: 0, expirySlot: 1_000n, leaf: 6, newGuardian: payer.publicKey });
   assert.equal(sg.instructionDataBytes, AUTH_HEADER_BYTES + 32);
   assert.equal(size(sg.instruction), 921, "guardian = fee payer");
-  assert.throws(() => wallet.setGuardian({ epoch: 0, leaf: 7, newGuardian: wallet.address }));
+  assert.throws(() => wallet.setGuardian({ epoch: 0, expirySlot: 1_000n, leaf: 7, newGuardian: wallet.address }));
 
   // Unsigned (relay) transactions are sized with empty signature slots.
   const unsigned = new Transaction({ feePayer: payer.publicKey, blockhash, lastValidBlockHeight: 1 }).add(sol.instruction);
   assert.equal(wireSize(unsigned), 995);
 
-  for (const s of [995, 1062, 1005, 920, 996, 1092, 921]) assert.ok(s < TX_PACKET_LIMIT);
-  assert.throws(() => wallet.execute({ epoch: 0, leaf: 3, instruction: new TransactionInstruction({ programId: wallet.programId, keys: [], data: Buffer.alloc(0) }) }));
+  for (const s of [995, 1062, 1005, 1019, 954, 896, 888, 996, 1092, 921]) assert.ok(s < TX_PACKET_LIMIT);
+  assert.throws(() => wallet.execute({ epoch: 0, expirySlot: 1_000n, leaf: 3, instruction: new TransactionInstruction({ programId: wallet.programId, keys: [], data: Buffer.alloc(0) }) }));
 });
 
 test('signatures produced by PqWallet verify against the on-chain root', () => {
   const wallet = PqWallet.fromMasterSeed(new Uint8Array(32).fill(2));
   const dest = Keypair.generate().publicKey;
-  const a = wallet.transferSol({ epoch: 0, leaf: 5, destination: dest, lamports: 42n });
+  const a = wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 5, destination: dest, lamports: 42n });
   const kp = wallet.keys(0);
   assert.ok(verify(kp.root, kp.ctx, 5, a.digest, a.signature, a.authPath));
   // The digest commits to the wallet PDA.
   assert.equal(
     toHex(a.digest),
-    toHex(messageDigest(a.randomizer, wallet.programId, wallet.state, wallet.address, 0, 5, 0n, 1, concatBody(dest, 42n))),
+    toHex(messageDigest(a.randomizer, wallet.programId, wallet.state, wallet.address, 0, 5, 1_000n, 1, concatBody(dest, 42n))),
   );
   // The wallet address is derived from epoch-0 keys and never changes.
   const again = PqWallet.fromMasterSeed(new Uint8Array(32).fill(2));
@@ -269,7 +281,7 @@ test('governance: loader-v3 instruction layouts and account decoding', async () 
 
   // PQ-wrapped upgrade fits in one packet with a local fee payer.
   const payer = Keypair.generate();
-  const exe = wallet.execute({ epoch: 0, leaf: 0, instruction: up });
+  const exe = wallet.execute({ epoch: 0, expirySlot: 1_000n, leaf: 0, instruction: up });
   const tx = new Transaction({ feePayer: payer.publicKey, blockhash: bs58.encode(new Uint8Array(32).fill(7)), lastValidBlockHeight: 1 }).add(exe.instruction);
   tx.sign(payer);
   assert.ok(tx.serialize().length <= TX_PACKET_LIMIT, `${tx.serialize().length} bytes`);

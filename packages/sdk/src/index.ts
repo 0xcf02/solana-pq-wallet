@@ -21,4 +21,5 @@ export * from './jupiter.js';
 export * from './budget.js';
 export * from './fee-payer.js';
 export * from './connection.js';
+export * from './tx-format.js';
 export { default as bs58 } from './bs58.js';
