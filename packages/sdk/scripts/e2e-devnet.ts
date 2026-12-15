@@ -15,6 +15,7 @@
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { selfGovernanceSection } from './devnet-md.js';
 import { fileURLToPath } from 'node:url';
 import {
   Connection,
@@ -359,7 +360,8 @@ ${
 ${table(gov.evidence)}
 `
     : ''
-}`;
+}
+${selfGovernanceSection(docs)}`;
   writeFileSync(resolve(here, '../../../docs/DEVNET.md'), md);
   console.log('wrote docs/devnet-evidence.json and docs/DEVNET.md');
 }

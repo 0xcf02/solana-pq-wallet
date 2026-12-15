@@ -18,7 +18,8 @@
     "deploy:devnet": "npm run deploy:devnet -w packages/sdk",
     "e2e:devnet": "npm run e2e:devnet -w packages/sdk",
     "governance:devnet": "npm run governance:devnet -w packages/sdk",
-    "self-governance:devnet": "npm run self-governance:devnet -w packages/sdk --"
+    "self-governance:devnet": "npm run self-governance:devnet -w packages/sdk --",
+    "pq-governance:devnet": "npm run pq-governance:devnet -w packages/sdk --"
   },
   "engines": {
     "node": ">=20"

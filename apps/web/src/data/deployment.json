@@ -2,7 +2,7 @@
   "cluster": "devnet",
   "programId": "PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp",
   "programData": "2oHwFUbfnC4GWPMqLgw8vqqtWBkZ2LKms4R2HLmjmHux",
-  "upgradeAuthority": "EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB",
+  "upgradeAuthority": "E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj",
   "elfBytes": 46800,
   "elfSha256": "c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5",
   "sbpfVersion": "v3",
@@ -14,5 +14,16 @@
     "elfSha256": "54c04daa117769a9e4d3a292a91079333ac83661f06e825dc6a6d51f10ca3bf1",
     "elfBytes": 34584,
     "deployTx": "5ZDAxJab1NafheH9xofvqBjjTQgJTr346qUvZzZkcU86aeRahVsPv5xVkP2gG2dE9Eu4PXU8ufLY6NkPZujfqmHJ"
+  },
+  "governance": {
+    "model": "PQ + Guardian hybrid wallet of this program (SR-06)",
+    "wallet": "E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj",
+    "state": "Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS",
+    "guardian": "EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB",
+    "previousAuthority": "EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB",
+    "setAuthorityTx": "3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y",
+    "selfUpgradeTx": "3mCpiXEYaPQZCyCJnroDMkzzZUkyNdh3tTLGG1So3L4m3BLXMcKfXbcmdQXiSApuVTkmjU9cj18TY2q1xwuqEzo9",
+    "lastDeploySlot": "533491615",
+    "handedOffAt": "2026-12-15T22:25:49.907Z"
   }
 }
