@@ -1,6 +1,6 @@
 {
   "name": "@solana-pq-wallet/extension",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Solana PQ Wallet: Chromium Manifest V3 browser extension implementing the Solana Wallet Standard",
   "type": "module",
