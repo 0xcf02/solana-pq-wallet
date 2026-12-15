@@ -25,19 +25,27 @@ export const ROTATION_LEAF = LEAVES - 1;
 export const SIG_BYTES = LEN * N;
 /** Merkle authentication path size in bytes. */
 export const AUTH_PATH_BYTES = HEIGHT * N;
-/** `tag || leaf || expiry || signature || auth_path`. */
-export const AUTH_HEADER_BYTES = 1 + 4 + 8 + SIG_BYTES + AUTH_PATH_BYTES;
+/** Per-signature message randomizer R (SLH-DSA style). */
+export const RANDOMIZER_BYTES = N;
+/** `tag || leaf || expiry || R || signature || auth_path`. */
+export const AUTH_HEADER_BYTES = 1 + 4 + 8 + RANDOMIZER_BYTES + SIG_BYTES + AUTH_PATH_BYTES;
 /** Solana transaction packet limit (IPv6 MTU minus headers). */
 export const TX_PACKET_LIMIT = 1232;
 /** Maximum accounts of an inner instruction wrapped by `Execute`. */
 export const MAX_EXEC_ACCOUNTS = 16;
-/** Size of the on-chain state account. */
-export const STATE_LEN = 88;
+/** Size of the on-chain state account (v2). */
+export const STATE_LEN = 128;
+/** On-chain state layout version. */
+export const STATE_VERSION = 2;
+/** Size of the hash address (tweak). */
+export const ADRS_BYTES = 16;
 
 const enc = new TextEncoder();
-export const MESSAGE_DOMAIN = enc.encode('SOLANA-PQ-WALLET-v1');
-export const SK_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/sk-seed');
-export const PUB_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/pub-seed');
+export const MESSAGE_DOMAIN = enc.encode('SOLANA-PQ-WALLET-v2');
+export const TWEAK_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/tweak');
+export const SK_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/sk-seed');
+export const PUB_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/pub-seed');
+export const RANDOMIZER_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/msg-rand');
 export const STATE_SEED = enc.encode('pq-state');
 export const WALLET_SEED = enc.encode('pq-wallet');
 
@@ -47,6 +55,7 @@ export const Tag = {
   TransferToken: 2,
   Execute: 3,
   RotateRoot: 4,
+  SetGuardian: 5,
 } as const;
 export type Tag = (typeof Tag)[keyof typeof Tag];
 
@@ -74,4 +83,6 @@ export const PROGRAM_ERRORS: Record<number, { name: string; message: string }> =
   11: { name: 'AlreadyInitialized', message: 'Wallet already initialized' },
   12: { name: 'InvalidPda', message: 'PDA does not match its seeds' },
   13: { name: 'InvalidAccountFlags', message: 'Unknown account flag bits' },
+  14: { name: 'GuardianSignatureMissing', message: 'Hybrid mode: the Ed25519 guardian must co-sign' },
+  15: { name: 'InvalidGuardian', message: 'The guardian cannot be the wallet PDA, the state PDA or the program' },
 };

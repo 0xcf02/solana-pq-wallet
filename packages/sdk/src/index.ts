@@ -13,6 +13,7 @@ export * from './wallet.js';
 export * from './state.js';
 export * from './leaf-tracker.js';
 export * from './client.js';
+export * from './relay.js';
 export * from './fee-payer.js';
 export * from './connection.js';
 export { default as bs58 } from './bs58.js';

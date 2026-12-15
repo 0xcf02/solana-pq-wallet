@@ -1,9 +1,11 @@
 /**
  * Network client: builds, sizes, sends and measures PQ wallet transactions.
  *
- * The outer Ed25519 signature is only a fee payer ("gas burner"): it has no
- * authority over the wallet. All funds move exclusively through
- * Merkle-Winternitz signatures verified on chain.
+ * The outer Ed25519 signature is only a fee payer: a local "gas burner" key
+ * or a remote relayer / paymaster (see `RelayFeePayer`). It has no authority
+ * over the wallet. All funds move exclusively through Merkle-Winternitz
+ * signatures verified on chain, plus, in hybrid mode, the co-signature of
+ * the wallet's Ed25519 guardian.
  */
 import {
   Connection,
@@ -23,6 +25,14 @@ import { PROGRAM_ERRORS, ROTATION_LEAF, TX_PACKET_LIMIT } from './constants.js';
 import { MemoryLeafTracker, pickNextLeaf, type LeafTracker } from './leaf-tracker.js';
 import { decodeState, isLeafSpent, type WalletState } from './state.js';
 import type { PqWallet, SignedAction } from './wallet.js';
+import type { TransactionSubmitter } from './relay.js';
+
+/** A local Ed25519 fee payer, or a remote submitter that adds the fee-payer signature. */
+export type FeePayer = Signer | TransactionSubmitter;
+
+function isLocalSigner(p: FeePayer): p is Signer {
+  return 'secretKey' in p;
+}
 
 export type Cluster = 'devnet' | 'testnet' | 'mainnet-beta' | 'localnet';
 
@@ -32,6 +42,12 @@ export interface ClientOptions {
   cluster?: Cluster;
   /** Signed intents expire this many slots after signing (default 300, about 2 minutes). */
   expirySlots?: number;
+  /**
+   * Hybrid mode: the Ed25519 guardian key that co-signs every PQ action.
+   * Required once the on-chain state has a guardian (unless the guardian is
+   * the local fee payer itself).
+   */
+  guardian?: Signer;
 }
 
 export interface SendResult {
@@ -89,17 +105,32 @@ export class PqWalletClient {
   readonly commitment: Commitment;
   readonly cluster: Cluster;
   readonly expirySlots: number;
+  guardian: Signer | undefined;
 
   constructor(
     readonly connection: Connection,
     readonly wallet: PqWallet,
-    readonly feePayer: Signer,
+    readonly feePayer: FeePayer,
     opts: ClientOptions = {},
   ) {
     this.tracker = opts.tracker ?? new MemoryLeafTracker();
     this.commitment = opts.commitment ?? 'confirmed';
     this.cluster = opts.cluster ?? 'devnet';
     this.expirySlots = opts.expirySlots ?? 300;
+    this.guardian = opts.guardian;
+  }
+
+  /** Signers needed for hybrid mode, given the on-chain guardian. */
+  private guardianSigners(guardian: PublicKey | null): Signer[] {
+    if (!guardian) return [];
+    if (isLocalSigner(this.feePayer) && this.feePayer.publicKey.equals(guardian)) return [];
+    if (!this.guardian || !this.guardian.publicKey.equals(guardian)) {
+      throw new PqWalletError(
+        `hybrid mode: guardian ${guardian.toBase58()} must co-sign, but its key is not configured`,
+        null,
+      );
+    }
+    return [this.guardian];
   }
 
   async fetchState(): Promise<WalletState | null> {
@@ -143,8 +174,8 @@ export class PqWalletClient {
 
   async transferSol(destination: PublicKey, lamports: bigint): Promise<SendResult> {
     const { state, leaf, expirySlot } = await this.nextAuth();
-    const action = this.wallet.transferSol({ epoch: state.epoch, leaf, expirySlot, destination, lamports });
-    return this.sendAction(action);
+    const action = this.wallet.transferSol({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian, destination, lamports });
+    return this.sendAction(action, [], this.guardianSigners(state.guardian));
   }
 
   /**
@@ -173,59 +204,108 @@ export class PqWalletClient {
       epoch: state.epoch,
       leaf,
       expirySlot,
+      guardian: state.guardian,
       mint: p.mint,
       destination,
       amount: p.amount,
       decimals,
       tokenProgram,
     });
+    const signers = this.guardianSigners(state.guardian);
     // Bundle the ATA creation when it fits in one packet, otherwise send it first.
-    const bundled = await this.buildTx([createAta, action.instruction]);
-    if (bundled.serialize().length <= TX_PACKET_LIMIT) return this.sendAction(action, [createAta]);
+    const bundled = await this.buildTx([createAta, action.instruction], signers);
+    if (wireSize(bundled) <= TX_PACKET_LIMIT) return this.sendAction(action, [createAta], signers);
     await this.send([createAta]);
-    return this.sendAction(action);
+    return this.sendAction(action, [], signers);
   }
 
   /** Wrap any instruction so it runs with the wallet PDA as signer. */
   async execute(instruction: TransactionInstruction): Promise<SendResult> {
     const { state, leaf, expirySlot } = await this.nextAuth();
-    return this.sendAction(this.wallet.execute({ epoch: state.epoch, leaf, expirySlot, instruction }));
+    return this.sendAction(
+      this.wallet.execute({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian, instruction }),
+      [],
+      this.guardianSigners(state.guardian),
+    );
   }
 
   /** Replenish keys: move to the next 64-leaf tree, same wallet address. */
   async rotateRoot(): Promise<SendResult & { nextEpoch: number }> {
     const { state, leaf, expirySlot } = await this.nextAuth({ rotation: true });
-    const action = this.wallet.rotateRoot({ epoch: state.epoch, leaf, expirySlot });
-    const res = await this.sendAction(action);
+    const action = this.wallet.rotateRoot({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian });
+    const res = await this.sendAction(action, [], this.guardianSigners(state.guardian));
     return { ...res, nextEpoch: action.nextEpoch };
   }
 
+  /**
+   * Enable hybrid mode with `newGuardian` (which must sign), change it, or
+   * disable it with `null`. The current guardian, if any, co-signs as well.
+   */
+  async setGuardian(newGuardian: Signer | null): Promise<SendResult> {
+    const { state, leaf, expirySlot } = await this.nextAuth();
+    const action = this.wallet.setGuardian({
+      epoch: state.epoch,
+      leaf,
+      expirySlot,
+      guardian: state.guardian,
+      newGuardian: newGuardian?.publicKey ?? null,
+    });
+    const signers = this.guardianSigners(state.guardian);
+    if (newGuardian && !signers.some((s) => s.publicKey.equals(newGuardian.publicKey))) {
+      const isFeePayer = isLocalSigner(this.feePayer) && this.feePayer.publicKey.equals(newGuardian.publicKey);
+      if (!isFeePayer) signers.push(newGuardian);
+    }
+    const res = await this.sendAction(action, [], signers);
+    if (newGuardian) this.guardian = newGuardian;
+    return res;
+  }
+
   /** Burn the leaf locally *before* broadcasting, then send. */
-  async sendAction(action: SignedAction, pre: TransactionInstruction[] = []): Promise<SendResult> {
+  async sendAction(action: SignedAction, pre: TransactionInstruction[] = [], signers: Signer[] = []): Promise<SendResult> {
     await this.tracker.markAttempted(this.wallet.state.toBase58(), action.epoch, action.leaf);
-    const res = await this.send([...pre, action.instruction]);
+    const res = await this.send([...pre, action.instruction], signers);
     return { ...res, action };
   }
 
+  /**
+   * Build a transaction with the fee payer and sign it with every local key
+   * (the local fee payer, if any, and `extraSigners`). A remote fee payer
+   * adds its signature in `submit`.
+   */
   async buildTx(ixs: TransactionInstruction[], extraSigners: Signer[] = []): Promise<Transaction> {
     const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash(this.commitment);
     const tx = new Transaction({ feePayer: this.feePayer.publicKey, blockhash, lastValidBlockHeight });
     tx.add(...ixs);
-    tx.sign(this.feePayer, ...extraSigners);
+    const seen = new Set<string>();
+    const signers = [...(isLocalSigner(this.feePayer) ? [this.feePayer] : []), ...extraSigners].filter((s) => {
+      const k = s.publicKey.toBase58();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    if (isLocalSigner(this.feePayer)) tx.sign(...signers);
+    else if (signers.length > 0) tx.partialSign(...signers);
     return tx;
   }
 
-  /** Sign with the fee payer (plus optional extra Ed25519 signers, e.g. new accounts), send and confirm. */
+  /** Sign (fee payer plus optional extra Ed25519 signers: new accounts, guardian), send and confirm. */
   async send(ixs: TransactionInstruction[], extraSigners: Signer[] = []): Promise<SendResult> {
     const tx = await this.buildTx(ixs, extraSigners);
-    const raw = tx.serialize();
-    if (raw.length > TX_PACKET_LIMIT) {
-      throw new PqWalletError(`transaction is ${raw.length} bytes, above the ${TX_PACKET_LIMIT}-byte limit`, null);
+    const size = wireSize(tx);
+    if (size > TX_PACKET_LIMIT) {
+      throw new PqWalletError(`transaction is ${size} bytes, above the ${TX_PACKET_LIMIT}-byte limit`, null);
     }
     let signature: string;
+    let raw: Uint8Array;
     try {
-      signature = await this.connection.sendRawTransaction(raw, { preflightCommitment: this.commitment });
+      if (isLocalSigner(this.feePayer)) {
+        raw = tx.serialize();
+        signature = await this.connection.sendRawTransaction(raw, { preflightCommitment: this.commitment });
+      } else {
+        ({ signature, raw } = await this.feePayer.submit(tx));
+      }
     } catch (e) {
+      if (e instanceof PqWalletError) throw e;
       const err = e as { message?: string; logs?: string[]; getLogs?: () => Promise<string[]> };
       const logs = err.logs ?? [];
       const text = `${err.message ?? String(e)}\n${logs.join('\n')}`;
@@ -271,7 +351,7 @@ export class PqWalletClient {
     txBytes: number;
   }> {
     const tx = await this.buildTx(ixs);
-    const txBytes = tx.serialize().length;
+    const txBytes = wireSize(tx);
     const sim = await this.connection.simulateTransaction(tx);
     const logs = sim.value.logs ?? [];
     const text = `${JSON.stringify(sim.value.err)}\n${logs.join('\n')}`;
@@ -295,4 +375,9 @@ export class PqWalletClient {
     }
     return { computeUnits: null, slot: null };
   }
+}
+
+/** Serialized size on the wire, whether or not every signature is present yet. */
+export function wireSize(tx: Transaction): number {
+  return tx.serialize({ requireAllSignatures: false, verifySignatures: false }).length;
 }

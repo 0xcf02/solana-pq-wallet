@@ -1,8 +1,8 @@
 {
   "name": "@0xcf02/solana-pq",
-  "version": "0.1.0",
-  "description": "TypeScript SDK for Solana PQ Wallet: Merkle-Winternitz (XMSS-style WOTS+) key derivation, signing, Merkle proofs and transaction builders",
-  "license": "Apache-2.0",
+  "version": "0.2.0",
+  "description": "TypeScript SDK for Solana PQ Wallet: domain-separated Merkle-Winternitz (XMSS-style WOTS+) keys, signing, hybrid Ed25519 guardian, relayer client and PQ program governance",
+  "license": "(Apache-2.0 AND BUSL-1.1)",
   "repository": {
     "type": "git",
     "url": "https://github.com/0xcf02/solana-pq-wallet.git",
@@ -16,6 +16,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./governance": {
+      "types": "./dist/governance.d.ts",
+      "import": "./dist/governance.js",
+      "default": "./dist/governance.js"
     }
   },
   "files": [
@@ -28,7 +33,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test test/*.test.ts",
     "deploy:devnet": "tsx scripts/deploy-program.ts",
-    "e2e:devnet": "tsx scripts/e2e-devnet.ts"
+    "e2e:devnet": "tsx scripts/e2e-devnet.ts",
+    "governance:devnet": "tsx scripts/governance-devnet.ts"
   },
   "dependencies": {
     "@noble/hashes": "^1.8.0",

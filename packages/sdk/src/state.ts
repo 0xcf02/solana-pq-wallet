@@ -1,6 +1,7 @@
-import { LEAVES, ROTATION_LEAF, STATE_LEN } from './constants.js';
+import { PublicKey } from '@solana/web3.js';
+import { LEAVES, ROTATION_LEAF, STATE_LEN, STATE_VERSION } from './constants.js';
 
-/** Decoded 88-byte state account. */
+/** Decoded 128-byte (v2) state account. */
 export interface WalletState {
   version: number;
   stateBump: number;
@@ -14,11 +15,15 @@ export interface WalletState {
   vaultId: Uint8Array;
   root: Uint8Array;
   pubSeed: Uint8Array;
+  /** Hybrid mode: Ed25519 co-signer required on every PQ action, or null. */
+  guardian: PublicKey | null;
 }
 
 export function decodeState(data: Uint8Array): WalletState {
   if (data.length !== STATE_LEN) throw new Error(`state account must be ${STATE_LEN} bytes`);
   if (data[0] !== 0x50) throw new Error('not a PQ wallet state account');
+  if (data[1] !== STATE_VERSION) throw new Error(`unsupported state version ${data[1]}`);
+  const guardian = data.slice(88, 120);
   const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
   return {
     version: data[1]!,
@@ -30,6 +35,7 @@ export function decodeState(data: Uint8Array): WalletState {
     vaultId: data.slice(24, 56),
     root: data.slice(56, 72),
     pubSeed: data.slice(72, 88),
+    guardian: guardian.every((b) => b === 0) ? null : new PublicKey(guardian),
   };
 }
 

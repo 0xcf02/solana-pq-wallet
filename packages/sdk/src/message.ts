@@ -2,27 +2,40 @@
  * Signed message layout (mirror of `pq_xmss::message_digest` and of each
  * instruction handler's signed body).
  *
- *   digest = Trunc16(SHA-256("SOLANA-PQ-WALLET-v1" || program_id || state_pda
- *                            || epoch_le32 || leaf_le32 || expiry_slot_le64
- *                            || tag || body))
+ *   digest = Trunc16(SHA-256("SOLANA-PQ-WALLET-v2" || R || program_id || state_pda
+ *                            || wallet_pda || epoch_le32 || leaf_le32
+ *                            || expiry_slot_le64 || tag || body))
+ *
+ * R is the 16-byte per-signature randomizer sent with the signature: it
+ * turns an offline 2^64 digest-collision search by whoever composes the
+ * action into a 2^128 second-preimage problem (see pq_xmss::message_digest).
+ *
+ * The Solana blockhash is not part of the digest: an intent can be signed on
+ * an air-gapped machine and submitted later by any relayer, bounded by its
+ * expiry slot and made single-use by its leaf.
  */
 import type { PublicKey, TransactionInstruction } from '@solana/web3.js';
 import { MAX_EXEC_ACCOUNTS, MESSAGE_DOMAIN, N, Tag } from './constants.js';
 import { concat, sha256v, u16le, u32le, u64le } from './bytes.js';
 
 export function messageDigest(
+  randomizer: Uint8Array,
   programId: PublicKey,
   state: PublicKey,
+  wallet: PublicKey,
   epoch: number,
   leaf: number,
   expirySlot: bigint,
   tag: Tag,
   body: Uint8Array,
 ): Uint8Array {
+  if (randomizer.length !== N) throw new Error('randomizer must be 16 bytes');
   return sha256v(
     MESSAGE_DOMAIN,
+    randomizer,
     programId.toBytes(),
     state.toBytes(),
+    wallet.toBytes(),
     u32le(epoch),
     u32le(leaf),
     u64le(expirySlot),
@@ -78,4 +91,9 @@ export function executeArgsAndBody(inner: TransactionInstruction): { args: Uint8
 /** `new_root || new_pub_seed` */
 export function rotateRootBody(newRoot: Uint8Array, newPubSeed: Uint8Array): Uint8Array {
   return concat(newRoot, newPubSeed);
+}
+
+/** `new_guardian` (32 zero bytes disables hybrid mode). */
+export function setGuardianBody(newGuardian: PublicKey | null): Uint8Array {
+  return newGuardian ? newGuardian.toBytes() : new Uint8Array(32);
 }

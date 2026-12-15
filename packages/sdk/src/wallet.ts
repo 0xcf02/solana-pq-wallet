@@ -22,6 +22,7 @@ import {
   executeArgsAndBody,
   messageDigest,
   rotateRootBody,
+  setGuardianBody,
   transferSolBody,
   transferTokenBody,
 } from './message.js';
@@ -34,6 +35,8 @@ export interface SignedAction {
   leaf: number;
   expirySlot: bigint;
   digest: Uint8Array;
+  /** Per-signature message randomizer R (16 bytes, sent in the instruction). */
+  randomizer: Uint8Array;
   signature: Uint8Array;
   authPath: Uint8Array;
   /** Bytes of instruction data (auth header + action arguments). */
@@ -47,6 +50,12 @@ export interface AuthParams {
   leaf: number;
   /** Last slot at which the intent is valid; 0n = never expires. */
   expirySlot?: bigint;
+  /**
+   * Hybrid mode: the Ed25519 guardian stored on chain. It is appended as a
+   * read-only signer account (no instruction data); the transaction must
+   * carry its signature. If it is the fee payer this costs one byte.
+   */
+  guardian?: PublicKey | null;
 }
 
 export function findStatePda(vaultId: Uint8Array, programId: PublicKey = PROGRAM_ID): [PublicKey, number] {
@@ -85,7 +94,7 @@ export class PqWallet {
   keys(epoch: number): XmssKeypair {
     let kp = this.cache.get(epoch);
     if (!kp) {
-      kp = XmssKeypair.fromMasterSeed(this.masterSeed, epoch);
+      kp = XmssKeypair.fromMasterSeed(this.masterSeed, epoch, this.programId.toBytes());
       this.cache.set(epoch, kp);
     }
     return kp;
@@ -118,10 +127,20 @@ export class PqWallet {
   ): SignedAction {
     const expirySlot = p.expirySlot ?? 0n;
     const kp = this.keys(p.epoch);
-    const digest = messageDigest(this.programId, this.state, p.epoch, p.leaf, expirySlot, tag, body);
+    const randomizer = kp.randomizer(
+      p.leaf,
+      this.programId.toBytes(),
+      this.state.toBytes(),
+      this.address.toBytes(),
+      u64le(expirySlot),
+      Uint8Array.of(tag),
+      body,
+    );
+    const digest = messageDigest(randomizer, this.programId, this.state, this.address, p.epoch, p.leaf, expirySlot, tag, body);
     const signature = kp.sign(p.leaf, digest);
     const authPath = kp.authPath(p.leaf);
-    const data = concat(Uint8Array.of(tag), u32le(p.leaf), u64le(expirySlot), signature, authPath, args);
+    const data = concat(Uint8Array.of(tag), u32le(p.leaf), u64le(expirySlot), randomizer, signature, authPath, args);
+    if (p.guardian) keys = [...keys, { pubkey: p.guardian, isSigner: true, isWritable: false }];
     return {
       instruction: new TransactionInstruction({ programId: this.programId, keys, data: Buffer.from(data) }),
       tag,
@@ -129,6 +148,7 @@ export class PqWallet {
       leaf: p.leaf,
       expirySlot,
       digest,
+      randomizer,
       signature,
       authPath,
       instructionDataBytes: data.length,
@@ -212,5 +232,22 @@ export class PqWallet {
       [{ pubkey: this.state, isSigner: false, isWritable: true }],
     );
     return { ...action, nextEpoch };
+  }
+
+  /**
+   * Enable, change or disable (`newGuardian = null`) hybrid mode. The new
+   * guardian must co-sign (proof of possession); the current guardian, if
+   * any, is passed as `guardian` and must co-sign too.
+   */
+  setGuardian(p: AuthParams & { newGuardian: PublicKey | null }): SignedAction {
+    if (p.newGuardian && (p.newGuardian.equals(this.address) || p.newGuardian.equals(this.state))) {
+      throw new Error('the guardian cannot be the wallet or state PDA');
+    }
+    const body = setGuardianBody(p.newGuardian);
+    const keys: AccountMeta[] = [{ pubkey: this.state, isSigner: false, isWritable: true }];
+    if (p.newGuardian && !p.guardian?.equals(p.newGuardian)) {
+      keys.push({ pubkey: p.newGuardian, isSigner: true, isWritable: false });
+    }
+    return this.authorized(Tag.SetGuardian, p, body, body, keys);
   }
 }
