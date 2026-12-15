@@ -44,7 +44,8 @@
     "test": "tsx --test test/*.test.ts",
     "deploy:devnet": "tsx scripts/deploy-program.ts",
     "e2e:devnet": "tsx scripts/e2e-devnet.ts",
-    "governance:devnet": "tsx scripts/governance-devnet.ts"
+    "governance:devnet": "tsx scripts/governance-devnet.ts",
+    "self-governance:devnet": "tsx scripts/self-governance-devnet.ts"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",

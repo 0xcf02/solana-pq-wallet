@@ -203,8 +203,27 @@ async function main() {
 
   const before = await client.requireState();
   const rot = await client.rotateRoot();
-  record(`rotate_root: epoch ${before.epoch} -> ${rot.nextEpoch} (same address)`, rot);
+  if (rot.staged) record(`RotateRoot: stage tree ${rot.nextEpoch} (leaf 63 of tree ${before.epoch})`, rot.staged);
+  record(`ConfirmRotation: epoch ${before.epoch} -> ${rot.nextEpoch}, proof of possession by leaf 0 of the new tree (same address)`, rot);
   record('PQ transfer from tree #1 after rotation', await client.transferSol(recipient, 100_000n));
+
+  // Protocol v3: a signature that failed on chain is public; revoke its leaf.
+  section = 'Protocol v3';
+  {
+    const { state, leaf, expirySlot } = await client.nextAuth();
+    const leaked = wallet.transferSol({ epoch: state.epoch, leaf, expirySlot, destination: recipient, lamports: 1_000n * BigInt(LAMPORTS_PER_SOL) });
+    const tx = await client.buildTx([leaked.instruction]);
+    const raw = tx.serialize();
+    const sig = await conn.sendRawTransaction(raw, { skipPreflight: true });
+    const failed = await client.confirmWithRebroadcast(sig, raw, tx.lastValidBlockHeight!).then(() => false, () => true);
+    log({ step: `Transfer that fails on chain (insufficient funds): leaf ${leaf} is public but not spent`, signature: sig, explorer: explorerTxUrl(sig), ok: failed, txBytes: raw.length, note: 'expected failure' });
+    record(`RevokeLeaves: burn leaf ${leaf} on chain`, await client.revokeLeaves([leaf]));
+    await sendExpectFailure('Replay of the leaked, revoked signature (expected LeafAlreadySpent)', leaked.instruction);
+  }
+  {
+    const v1 = new PqWalletClient(conn, wallet, burner, { tracker: client.tracker, txFormat: 'v1' });
+    record('PQ transfer in a v1 transaction (SIMD-0385)', await v1.transferSol(recipient, 100_000n));
+  }
 
   // Hybrid mode: a separate Ed25519 guardian must co-sign every PQ action.
   section = 'Hybrid Ed25519 + XMSS';
@@ -245,6 +264,7 @@ relay wallet ${rWallet.address.toBase58()}`);
     const drainAttempt = rWallet.execute({
       epoch: 0,
       leaf: 60,
+      expirySlot: BigInt((await conn.getSlot()) + 300),
       instruction: SystemProgram.transfer({ fromPubkey: relay.publicKey, toPubkey: recipient, lamports: 1_000_000 }),
     });
     // The relayer sees this signature even though it refuses it: burn the leaf.
