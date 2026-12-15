@@ -17,11 +17,28 @@
  *   RELAY_RPC_URL        default https://api.devnet.solana.com
  *   RELAY_DRIP_LAMPORTS  SOL sent by `drip` to an initialized PQ wallet (default 0.02 SOL, 0 disables)
  *   RELAY_FLOOR_LAMPORTS drips stop below this relayer balance (default 0.5 SOL)
+ *   PQ_*_API_KEYS        paymaster tiers, see lib/relay-metering.ts
+ *
+ * Paymaster tiers: `Authorization: Bearer <api key>` selects Pro, Business or
+ * Enterprise; no header is the free public Devnet tier. A tier changes only
+ * the off-chain metering record and its response headers (x-pq-*), never the
+ * policy, the budgets or what the relayer signs. Devnet traffic is recorded
+ * with `settlement: devnet-free` and never charged.
  */
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, VersionedTransaction } from '@solana/web3.js';
-import { bs58, createConnection, decodeState, findWalletPda, PROGRAM_ID } from '@0xcf02/solana-pq';
+import { bs58, createConnection, decodeState, findWalletPda, PROGRAM_ID, STATE_LEN } from '@0xcf02/solana-pq';
+import { effectiveTier } from '@0xcf02/solana-pq/paymaster';
 import { Buffer } from 'buffer';
+import { randomUUID } from 'node:crypto';
 import { CAPS, checkPolicy, initializeCount, isVersioned, PolicyError, POLICY_SUMMARY, walletStates } from '@/lib/relay-policy';
+import {
+  ApiKeyRegistry,
+  enterpriseOverrides,
+  meterSponsoredTransaction,
+  relayNetworkLamports,
+  settlementMode,
+  TOKEN_ACCOUNT_BYTES,
+} from '@/lib/relay-metering';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -34,6 +51,10 @@ const DRIP_CEILING = 0.05 * LAMPORTS_PER_SOL;
 const RELAYER_FLOOR = Number(process.env.RELAY_FLOOR_LAMPORTS ?? 0.5 * LAMPORTS_PER_SOL);
 
 const connection = createConnection(RPC);
+const CLUSTER = 'devnet';
+const apiKeys = new ApiKeyRegistry(process.env);
+const OVERRIDES = enterpriseOverrides(process.env);
+const SETTLEMENT = settlementMode(process.env, CLUSTER);
 
 function loadRelayer(): Keypair | null {
   const raw = process.env.RELAYER_SECRET_KEY?.trim();
@@ -85,27 +106,46 @@ async function rentFor(space: number): Promise<number> {
   return v;
 }
 
-const json = (body: unknown, status = 200) =>
-  Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
+const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  Response.json(body, { status, headers: { 'cache-control': 'no-store', ...headers } });
 
 function clientIp(req: Request): string {
   return req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || req.headers.get('x-real-ip') || 'local';
 }
 
-export async function GET() {
+export async function GET(req: Request) {
   if (!relayer) return json({ error: 'relayer is not configured (RELAYER_SECRET_KEY)' }, 503);
-  return json({
-    relayer: relayer.publicKey.toBase58(),
-    cluster: 'devnet',
-    programId: PROGRAM_ID.toBase58(),
-    dripLamports: DRIP,
-    policy: POLICY_SUMMARY,
-  });
+  const auth = apiKeys.resolve(req.headers.get('authorization'));
+  if (!auth.ok) return json({ error: auth.error }, auth.status);
+  const tier = effectiveTier(auth.tier, OVERRIDES);
+  return json(
+    {
+      relayer: relayer.publicKey.toBase58(),
+      cluster: CLUSTER,
+      programId: PROGRAM_ID.toBase58(),
+      dripLamports: DRIP,
+      policy: POLICY_SUMMARY,
+      tier: tier.id,
+      metering: {
+        actionFeeUsd: tier.actionFeeUsd,
+        gasAdminBps: tier.gasAdminBps,
+        freeActions: ['RotateRoot'],
+        settlement: SETTLEMENT,
+      },
+    },
+    200,
+    { 'x-pq-tier': tier.id },
+  );
 }
 
 export async function POST(req: Request) {
   if (!relayer) return json({ error: 'relayer is not configured (RELAYER_SECRET_KEY)' }, 503);
   const ip = clientIp(req);
+  const auth = apiKeys.resolve(req.headers.get('authorization'));
+  if (!auth.ok) {
+    if (limited(`auth:${ip}`, 20, 10 * 60_000)) return json({ error: 'rate limited: too many invalid API keys' }, 429);
+    return json({ error: auth.error }, auth.status);
+  }
   let body: { transaction?: string; op?: string; wallet?: string; state?: string };
   try {
     body = (await req.json()) as typeof body;
@@ -156,6 +196,9 @@ export async function POST(req: Request) {
   }
   if (over('tx:global', CAPS.txGlobal)) return json({ error: 'relayer budget exhausted, retry later' }, 429);
 
+  // Rent figures for the metering record, fetched (and cached) before anything is signed.
+  const [stateRent, tokenAccountRent] = await Promise.all([rentFor(STATE_LEN), rentFor(TOKEN_ACCOUNT_BYTES)]);
+
   tx.partialSign(relayer);
   if (!tx.verifySignatures(true)) return json({ error: 'missing or invalid signatures' }, 400);
   const signed = tx.serialize();
@@ -174,7 +217,41 @@ export async function POST(req: Request) {
   }
   hit('tx:global', CAPS.txGlobal);
   const signature = await connection.sendRawTransaction(signed, { skipPreflight: true, maxRetries: 5 });
-  return json({ signature, transaction: Buffer.from(signed).toString('base64') });
+
+  // Off-chain metering: a record and headers, nothing on chain.
+  const { headers, event, quote } = meterSponsoredTransaction({
+    tx,
+    tier: auth.tier,
+    keyId: auth.keyId,
+    signature,
+    feePayer: relayer.publicKey,
+    wallets,
+    pqProgram: PROGRAM_ID,
+    networkLamports: relayNetworkLamports(tx, { pqProgram: PROGRAM_ID, stateRent, tokenAccountRent }),
+    cluster: CLUSTER,
+    settlement: SETTLEMENT,
+    overrides: OVERRIDES,
+    meteringId: randomUUID(),
+  });
+  console.log(JSON.stringify(event));
+  return json(
+    {
+      signature,
+      transaction: Buffer.from(signed).toString('base64'),
+      metering: {
+        tier: quote.tier,
+        actions: quote.actions,
+        billableActions: quote.billableActions,
+        actionFeeUsd: quote.actionFeeUsd,
+        gasAdminBps: quote.gasAdminBps,
+        estimatedNetworkLamports: quote.networkLamports,
+        settlement: SETTLEMENT,
+        meteringId: event.meteringId,
+      },
+    },
+    200,
+    headers,
+  );
 }
 
 async function drip(ip: string, state?: string, wallet?: string) {
