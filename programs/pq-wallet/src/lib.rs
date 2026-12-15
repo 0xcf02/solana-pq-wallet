@@ -33,6 +33,9 @@
 // `no_std` on chain. Host builds (property tests, fuzzing) use std so the
 // crate links without a panic handler; use them with `--features no-entrypoint`.
 #![cfg_attr(target_os = "solana", no_std)]
+// Style-only lints. Rewriting the flagged doc lists or `&[signer.clone()]`
+// would not change behavior but would change the audited ELF hash.
+#![allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items, clippy::cloned_ref_to_slice_refs)]
 
 pub mod error;
 pub mod instructions;

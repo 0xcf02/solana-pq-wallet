@@ -404,7 +404,7 @@ mod tests {
         // floor(log2(LEN1 * (W - 1)) / LOG_W) + 1
         let max_csum = (LEN1 * (W - 1)) as f64;
         assert_eq!(LEN2, (max_csum.log2() / LOG_W as f64).floor() as usize + 1);
-        assert_eq!(LEN1 * (W - 1) < W * W * W, true, "checksum fits LEN2 digits");
+        const { assert!(LEN1 * (W - 1) < W * W * W, "checksum fits LEN2 digits") };
         #[cfg(not(feature = "n24"))]
         {
             assert_eq!((LEN1, SIG_BYTES, AUTH_PATH_BYTES), (32, 560, 96));

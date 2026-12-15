@@ -7,6 +7,7 @@
 
 use pq_wallet_tests::{token2022::*, *};
 use solana_instruction::AccountMeta;
+use solana_signer::Signer;
 
 #[test]
 fn transfer_token_forwards_signed_hook_accounts() {
