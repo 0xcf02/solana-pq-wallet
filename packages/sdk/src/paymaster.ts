@@ -13,7 +13,7 @@
  *
  * Exported at `@0xcf02/solana-pq/paymaster`.
  */
-import { LEAVES, ROTATION_FALLBACK_LEAVES, STATE_LEN, Tag } from './constants.js';
+import { LEAVES, ROTATION_FALLBACK_LEAVES, Tag } from './constants.js';
 
 export type PaymasterTierId = 'public-devnet' | 'pro' | 'business' | 'enterprise';
 
@@ -251,7 +251,7 @@ export interface MonthlyEstimateInput {
   tier: PaymasterTierId;
   /** Billable PQ actions per month (transfers, Execute, SetGuardian). */
   actionsPerMonth: number;
-  /** New wallets per month (state PDA rent, about 0.0018 SOL each, passed through). */
+  /** New wallets per month (state PDA rent, about 0.00066 SOL each, passed through). */
   walletsCreatedPerMonth?: number;
   /** Average network cost of one sponsored action (base fee plus priority fee). */
   networkLamportsPerAction?: number;
@@ -275,8 +275,12 @@ export interface MonthlyEstimate {
   effectiveUsdPerAction: number;
 }
 
-/** Rent-exempt minimum of the 128-byte state account: (128 + 128) x 6,960 lamports. */
-export const STATE_RENT_LAMPORTS = (STATE_LEN + 128) * 6_960;
+/**
+ * Default rent of the 128-byte state account: `getMinimumBalanceForRentExemption(128)`
+ * returned 659,200 lamports on mainnet and Devnet on December 15, 2026. The relayer
+ * always meters the live RPC value; this default only feeds estimates.
+ */
+export const STATE_RENT_LAMPORTS = 659_200;
 
 const round6 = (v: number) => Math.round(v * 1e6) / 1e6;
 const round2 = (v: number) => Math.round(v * 100) / 100;

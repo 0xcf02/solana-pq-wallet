@@ -49,7 +49,7 @@ export default function PricingEstimator() {
         </p>
         <div className="mt-4 grid gap-4 md:grid-cols-4">
           <NumberField label="PQ actions / month" value={actions} onChange={setActions} step={1000} hint="Transfers, Execute, SetGuardian" />
-          <NumberField label="New wallets / month" value={wallets} onChange={setWallets} step={50} hint="State rent ~0.0018 SOL, passed through" />
+          <NumberField label="New wallets / month" value={wallets} onChange={setWallets} step={50} hint="State rent ~0.00066 SOL, passed through" />
           <NumberField label="SOL price (USD)" value={solUsd} onChange={setSolUsd} step={5} />
           <NumberField label="Priority fee (lamports / action)" value={priority} onChange={setPriority} step={50} hint="Relayer cap: 400" />
         </div>
