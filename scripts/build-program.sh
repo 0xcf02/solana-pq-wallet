@@ -16,5 +16,19 @@ cargo build-sbf \
   --arch "${ARCH}" \
   --sbf-out-dir target/deploy
 
-ls -l target/deploy/pq_wallet.so
-sha256sum target/deploy/pq_wallet.so
+# Governance demo program: v1 and v2 of the same crate. The upgrade from v1
+# to v2 is authorized by a PQ wallet acting as loader-v3 upgrade authority.
+for release in v1 v2; do
+  features=()
+  [ "${release}" = v2 ] && features=(--features v2)
+  cargo build-sbf \
+    --manifest-path programs/governed-demo/Cargo.toml \
+    --tools-version "${TOOLS_VERSION}" \
+    --arch "${ARCH}" \
+    --sbf-out-dir "target/deploy/governed-${release}" \
+    "${features[@]}"
+  cp "target/deploy/governed-${release}/governed_demo.so" "target/deploy/governed_demo_${release}.so"
+done
+
+ls -l target/deploy/*.so
+sha256sum target/deploy/*.so
