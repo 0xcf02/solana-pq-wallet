@@ -320,6 +320,11 @@ this repository; the v0.2.1 P1-P4 hardening (section 2) is the first published r
 (c) 36 live Devnet transactions and the v0.2.1 hardening. A third-party firm audit is optional, client-funded or
 Foundation-grant-sponsored.
 
+The latest round is the **[Solana Audit Skill security review](docs/SECURITY_REVIEW.md)** of commit `921c1ad`
+(December 15, 2026): no Critical or High findings; five Medium findings are open, all off-chain (SDK leaf-history
+recovery and relay-reply checks, relayer rent sponsorship, extension setup instructions, upgrade-buffer
+binding), each with a remediation plan. It is a structured review, not a third-party firm audit.
+
 ## 6. On-chain program
 
 Written with [Pinocchio](https://github.com/anza-xyz/pinocchio) 0.12: no allocator, zero-copy state, 34,584-byte

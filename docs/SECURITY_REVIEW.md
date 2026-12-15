@@ -1,0 +1,577 @@
+# Security Review: Solana PQ Wallet
+
+> **What this document is.** A **Solana Audit Skill structured security review** produced with the
+> `auditor-skill` methodology and checklists. It is **not** an audit by an independent third-party security firm,
+> and it should not be read as one. Findings, severities and statuses below are the reviewers' own, recorded
+> transparently so anyone can check them against the code.
+
+| Field | Value |
+|---|---|
+| Review date | 2026-12-15 |
+| Reviewed commit | `921c1ad2fdc193a0b4367b6294585d5ac79a679e` (`main`) |
+| Program ID (Devnet) | `PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp` |
+| Methodology | Solana Audit Skill: [`solanabr/auditor-skill`](https://github.com/solanabr/auditor-skill) v7.6.1 (plugin commit `8eb73a2a041cb7ce4574676d50fd18a9e98b84b6`): scope-gated checklists, item-by-item verdicts, 1-10 severity scale, Rule 5b validation gate for every finding at severity 6 or above |
+| Review type | Source-level review. Code was read-only during the pass, and nothing was built, deployed or executed against the target (see Coverage and limitations) |
+| Third-party firm audit | **None.** This is not an independent third-party firm audit |
+| Languages | Rust (Pinocchio 0.12, `no_std`, SBPFv3), TypeScript (SDK, Next.js 16 API routes, Manifest V3 extension) |
+| Repository risk score | **6 / 10 (MEDIUM)**: no Critical or High finding; five Medium findings are open |
+
+## Contents
+
+1. [Executive summary](#1-executive-summary)
+2. [Scope](#2-scope)
+3. [Findings: Medium](#3-findings-medium)
+4. [Findings: Low](#4-findings-low)
+5. [Findings: Informational](#5-findings-informational)
+6. [Prior hardening log (v0.2.1, P1-P4)](#6-prior-hardening-log-v021-p1-p4)
+7. [Known intentional design trade-offs](#7-known-intentional-design-trade-offs)
+8. [Properties verified (no finding)](#8-properties-verified-no-finding)
+9. [Maturity scorecard](#9-maturity-scorecard)
+10. [Remediation roadmap](#10-remediation-roadmap)
+11. [Coverage and limitations](#11-coverage-and-limitations)
+12. [Appendix A: verification evidence](#appendix-a-verification-evidence)
+13. [Appendix B: scope coverage](#appendix-b-scope-coverage)
+
+---
+
+## 1. Executive summary
+
+**Verdict.** No Critical or High finding was found in any of the five layers. The on-chain program and the
+cryptographic core have **no finding above severity 3**: account ownership, PDA derivation, signature domain
+separation, replay protection and CPI authority all hold as designed. The five Medium findings are all
+**off-chain**:
+
+- Two in the SDK: leaf-history recovery, and trust in the relay's reply.
+- One in the Devnet relayer: sponsored rent that the requester can recover.
+- One in the browser extension: setup instructions can run with the fee payer's signer privilege.
+- One in the governance helper: the PQ signature over an upgrade does not cover the buffer's contents.
+
+None of them lets an outside attacker steal PQ-wallet funds without either a privileged position (relay or RPC
+operator) or a user-side precondition. Each one is analysed in section 3.
+
+**Safe to deploy?** The product is Devnet-only and experimental, which this review does not change.
+**Before any mainnet use**, fix SR-01, SR-02 and SR-03, move the program's upgrade authority (SR-06) behind PQ
+governance, and add CI (SR-21).
+
+### Findings by severity and status
+
+| Severity (scale) | Open | Mitigated | Acknowledged | Total |
+|---|---|---|---|---|
+| Critical (9-10) | 0 | 0 | 0 | **0** |
+| High (7-8) | 0 | 0 | 0 | **0** |
+| Medium (5-6) | 5 | 0 | 0 | **5** |
+| Low (3-4) | 18 | 0 | 3 | **21** |
+| Informational (1-2) | 28 | 0 | 1 | **29** |
+| **Total (this review)** | **51** | **0** | **4** | **55** |
+| Prior round: v0.2.1 P1-P4 (section 6) | 0 | 4 | 0 | 4 |
+
+### Findings by layer
+
+| Layer | Highest | Findings (M / L / I) |
+|---|---|---|
+| 1. On-chain program `programs/pq-wallet` | 3 | 0 / 2 / 3 |
+| 2. Cryptographic core `crates/pq-xmss` | none | 0 / 0 / 0 (its signer's memory hygiene is folded into SR-33) |
+| 3. TypeScript SDK `packages/sdk` | 6 | 3 / 5 / 6 |
+| 4. Relayer and scanner API `apps/web` | 6 | 1 / 5 / 6 |
+| 5. Browser extension `apps/extension` | 5 | 1 / 1 / 8 |
+| Repository-wide (supply chain, CI, operations, deployment) | 4 | 0 / 8 / 6 |
+
+Findings that touch two layers are counted once, under the layer they are filed against.
+
+---
+
+## 2. Scope
+
+| # | Layer | Paths reviewed |
+|---|---|---|
+| 1 | On-chain Pinocchio SBPFv3 program | `programs/pq-wallet/src/**` (all 7 instruction files, `state.rs`, `error.rs`, `lib.rs`); `programs/governed-demo/src/lib.rs` |
+| 2 | Cryptographic core | `crates/pq-xmss/src/lib.rs`, `crates/pq-xmss/src/signer.rs`, `crates/pq-xmss/examples/vectors.rs`, `packages/sdk/test/vectors.json` |
+| 3 | TypeScript SDK | `packages/sdk/src/**` (19 files), tests for coverage reference |
+| 4 | Paymaster / relayer and scanner API | `apps/web/src/app/api/relay/route.ts`, `apps/web/src/app/api/scan/route.ts`, `apps/web/src/lib/relay-policy.ts`, `relay-metering.ts`, `authority-scanner.ts`, `next.config.ts`, `vercel.json`; spot-check of `components/**` and `app/**` |
+| 5 | Browser extension (MV3) | `apps/extension/src/**`, `static/manifest.json`, `static/popup.html`, `build.mjs` |
+| - | Repository-wide | manifests and lockfiles, git history, `.gitignore`, deployment scripts, `docs/DEVNET.md` |
+
+**Out of scope:** `apps/mobile` (only its lockfile was put through `npm audit`), the hosted Vercel and Devnet
+runtime state (no RPC was queried), and third-party programs reached through `Execute`.
+
+---
+
+## 3. Findings: Medium
+
+### SR-01: Leaf history is device-local; after a restore or storage loss the SDK re-signs a publicly failed leaf
+
+| Field | Value |
+|---|---|
+| Severity | **6, Medium** (impact 9, full wallet takeover; rated 6 for likelihood, see Attacker model) |
+| Layer / language | SDK / TypeScript |
+| Location | `packages/sdk/src/leaf-tracker.ts:230-233`, `packages/sdk/src/client.ts:131`, `packages/sdk/src/client.ts:188-205`; guidance at `README.md:624-627` |
+| Status | **Open** |
+
+**Description.** The program sets a leaf's spent bit only when the transaction succeeds
+(`programs/pq-wallet/src/instructions/mod.rs:153`). When a PQ transaction lands but fails, its full WOTS+
+signature is public and its leaf stays unspent. The only record of that leaf is the client's local `attempted`
+set, which is lost in three cases:
+
+- a seed restored or imported on a new install;
+- cleared extension or app storage;
+- a restart of any integration that uses the default `MemoryLeafTracker` (`client.ts:131`).
+
+`pickNextLeaf` then returns the **lowest** leaf that is neither spent nor attempted (`leaf-tracker.ts:232`), which
+is exactly the leaf the failed transaction left behind. Leaf reuse is therefore deterministic, not a matter of
+chance.
+
+The README already lists "restored without its history" as a limitation. Its advice, "after a restore, rotate
+first", is unsafe in one case. If a `RotateRoot` intent for the current epoch was already published but did not
+land, the restored device signs leaf 63 again with a different `expirySlot` (`client.ts:192, 204`). Two
+leaf-63 signatures allow a forged `RotateRoot` to an attacker's root.
+
+**Exploit path (structured narrative).**
+1. Alice's `TransferSol` on leaf *L* passes simulation but fails on chain (for example, the balance changed
+   between simulation and execution). Signature `S1` is public; bit *L* stays 0.
+2. Alice restores her seed in a fresh extension and sends a new action. The SDK picks leaf *L* again and
+   produces `S2` over a different digest.
+3. An attacker holding `S1` and `S2` combines them: for each of the 35 chains, they can advance from the lower of
+   the two revealed positions. A forged digest whose base-16 digits, checksum included, are all at or above
+   those positions takes about 2^29.6 SHA-256 trials at the median (estimated by the reviewer), about one GPU-second.
+4. The attacker lands a forged `TransferSol` (or `RotateRoot`) on leaf *L* **before** `S2` lands, or after `S2`
+   also fails. Result: the wallet is drained or taken over.
+
+**Reachability (Rule 5b).** Entry points are `transferSol` / `execute` / `transferToken` / `setGuardian` /
+`rotateRoot` after a tracker reset. Guard analysis: `reserve` excludes only `state.spent` and the local set
+(`client.ts:191`). Nothing consults chain history, and the on-chain `LeafAlreadySpent` check does not fire
+because the bit is 0. Hybrid mode (`mod.rs:124-127`) blocks the forged transaction unless the guardian co-signs.
+**Reachable.**
+
+**Math / state bounds.** WOTS+ with w = 16 and len = 32 + 3 (`crates/pq-xmss/src/lib.rs:229-246`). Two
+signatures on one leaf reveal, for every chain, the minimum of the two digit positions. A random 128-bit digest
+dominates both with a probability of roughly 2^-29.6 at the median pair. One signature alone is safe: the
+checksum forces any increase in a message digit to decrease a checksum digit.
+
+**Attacker model.** All three preconditions are needed:
+
+1. A failed-but-landed (or otherwise observed) PQ signature exists in the current tree. Both the relay
+   (`route.ts:207-212`) and the SDK's own sends simulate first, so this needs a failure that only happens on chain.
+2. The victim's local leaf state is lost.
+3. The attacker either sees `S2` before it lands (the relay operator, the RPC node, or the current leader), or
+   `S2` also fails on chain.
+
+In practice that means a privileged interceptor or a double failure, plus a victim-side state loss, and no
+guardian. That likelihood is why the rating is 6 rather than 9.
+
+**Recommendation.**
+- Rebuild the attempted set from chain history before the first signature on a device. `getSignaturesForAddress(state)`
+  includes failed transactions, so parse their auth headers for (epoch, leaf). Refuse to sign while that scan is
+  incomplete.
+- Make rotation idempotent across devices: sign `RotateRoot` on leaf 63 with `expirySlot = 0` and the
+  seed-derived next root. The guardian is not part of the digest, so every device produces byte-identical
+  bytes, and landing it early can only move the owner to their own next tree.
+- Remove the silent `MemoryLeafTracker` default, or make it opt-in with an explicit "ephemeral" flag.
+- Update `README.md:624-627` so "rotate first" names the history scan as its prerequisite.
+
+---
+
+### SR-02: The relay's reply is not authenticated; a fake confirmation can lock a wallet out of rotation
+
+| Field | Value |
+|---|---|
+| Severity | **6, Medium** (permanent freeze; needs a malicious relay operator) |
+| Layer / language | SDK / TypeScript |
+| Location | `packages/sdk/src/relay.ts:153-167`, `packages/sdk/src/client.ts:381-391`, `packages/sdk/src/client.ts:292-294` |
+| Status | **Open** |
+
+**Description.** `RelayFeePayer.submit` returns whatever `signature` and `transaction` the relay sends back,
+without checking that the bytes carry the message the client submitted, or that the signature belongs to them.
+`confirmWithRebroadcast` then polls the status of that signature. If the relay returns the signature of an
+unrelated confirmed transaction, the client treats the rotation as landed and `rotateRoot` clears the pending
+intent (`client.ts:294`).
+
+**Exploit path.**
+1. A wallet has used its regular leaves (0-60) and calls `rotateRoot` through a relay that is malicious or
+   compromised.
+2. The relay withholds the transaction and replies with an unrelated confirmed signature. The pending intent is
+   cleared, and leaf 63 stays marked as attempted.
+3. Each retry reserves a fresh leaf (61, then 62) and is withheld the same way.
+4. The fourth attempt finds no unused leaf ("no unused one-time key can sign a rotation", `client.ts:196-202`).
+   The withheld intents expire after `ROTATION_EXPIRY_SLOTS`. Recovery then needs manual tracker surgery.
+   Without it, the wallet can no longer rotate or act.
+
+**Reachability.** `submit` is used for every relayed send (`client.ts:381`). There is no comparison between the
+returned `raw` and the submitted `wire`. **Reachable** for a relay operator, or for anyone who can tamper with
+the relay's reply.
+
+**Math / state bounds.** The rotation candidates are leaf 63 plus fallback leaves 61 and 62
+(`constants.ts:29`, `client.ts:191-194`). Three fake confirmations exhaust them.
+
+**Attacker model.** Requires the relay operator (a party trusted for availability, which the threat model
+already allows to "censor or delay"). The impact goes beyond that model: it turns a delay into a permanent
+freeze. No profit, griefing only. **Requires privilege**, rated 6.
+
+**Recommendation.**
+- In `submit`, deserialize `out.transaction` and require that its message equals the submitted message, that
+  `out.signature` is its fee-payer signature, and that every local signature is unchanged.
+- Clear a pending rotation only after `fetchState()` shows the epoch has advanced, never on a reported
+  confirmation alone.
+
+---
+
+### SR-03: The Devnet relayer sponsors rent that the requester can recover, with no lamport budget
+
+| Field | Value |
+|---|---|
+| Severity | **6, Medium** (Devnet: the relay's balance can be drained, which stops sponsorship for every user; the same policy signing on mainnet would rate **High (8)**) |
+| Layer / language | Relayer / TypeScript |
+| Location | `apps/web/src/lib/relay-policy.ts:130-149`, `apps/web/src/lib/relay-policy.ts:154`, `apps/web/src/app/api/relay/route.ts:191-218` |
+| Status | **Open** |
+
+**Description.** The policy sponsors a transaction with **no** PQ instruction as long as it contains any
+loader-v3 instruction (`relay-policy.ts:154`). `InitializeBuffer` checks only that the relayer is not the buffer
+or its authority (`:143-144`); it never requires the authority to be a PQ wallet. That contradicts the published
+policy line "the PQ wallet becomes the buffer authority" (`:58`). Associated-token-account creation accepts any
+owner (`:145-149`).
+
+**Exploit path.**
+1. Without an API key, an attacker submits one transaction with six instructions:
+   - `CreateAccount` of a 64-byte loader-v3 buffer, funded by the relayer at the rent-exempt minimum;
+   - `InitializeBuffer` naming the attacker as authority;
+   - four ATA `Create` instructions for accounts the attacker owns, with the relayer as rent payer.
+2. The transaction passes the policy and simulation, and the relayer signs it.
+3. The attacker closes the buffer (loader-v3 `Close`) and the four token accounts, and keeps the rent.
+
+**Reachability.** `POST /api/relay` with no PQ instruction. The per-wallet and `Initialize` budgets do not apply
+(`route.ts:189-196`), so only the transaction-count limits remain. **Reachable, permissionless.**
+
+**Math / state bounds.** The rent recovered per transaction is about 3.5 M lamports on Devnet (one 64-byte buffer
+plus four 165-byte token accounts, using the live rates the code records: 659,200 lamports for 128 bytes and
+754,475 for a token account). The limits count transactions, not lamports:
+
+- 40 transactions per IP per 10 minutes, about 0.84 SOL per hour per IP;
+- 600 transactions per hour per server instance, about 2.1 SOL per hour per instance.
+
+**Attacker model.** No capital needed. On Devnet the gain has no value, so the effect is griefing: once the
+relayer's balance is gone, sponsorship and drips stop for every evaluator. The same code on mainnet would be
+direct, repeatable theft, which is why it must be fixed before any mainnet relay.
+
+**Recommendation.**
+- Require that every sponsored loader-v3 buffer is initialized in the same transaction with a PQ wallet PDA as
+  its authority, and that ATA creation appears only next to a PQ `TransferToken` that uses that account.
+- Add a lamport budget (per IP, per API key, global) over all rent the relayer pays.
+- Reject any transaction whose simulated relayer balance drops by more than the fee plus the budgeted rent.
+
+---
+
+### SR-04: Extension setup instructions can use the gas burner as a signer, and are never inspected
+
+| Field | Value |
+|---|---|
+| Severity | **5, Medium** |
+| Layer / language | Extension / TypeScript |
+| Location | `apps/extension/src/background.ts:156-176`, `:234`, `:262`; `packages/sdk/src/client.ts:353-366` |
+| Status | **Open** |
+
+**Description.** `planDappTransaction` keeps the instructions before the wallet instruction as "unsigned setup
+instructions paid by the gas burner". It rejects extra signers only by the signer flag the **dApp** declared
+(`background.ts:168-175`). A dApp can name the burner's address as a *non-signer* account. `buildTx` then makes
+the burner the fee payer, and the fee payer is always a signer of the message, so the instruction runs with
+signer privilege on the burner. The approval screen reviews only the wallet instruction.
+
+**Exploit path.** A connected site requests `[System.Transfer(burner → attacker, all), Execute(...)]` or
+`System.Assign(burner, X)`. The user sees "1 unsigned setup instruction" and approves the benign wallet
+instruction. The burner is drained, or reassigned so that it can no longer pay fees, which breaks every later
+extension action until the burner is replaced.
+
+**Impact.** Only the burner's fee balance is at risk (Devnet, a few cents). The PQ wallet's funds cannot be
+reached this way, because the wallet PDA signs only through a PQ `Execute`. Needs the user's approval of a
+connected site's request.
+
+**Recommendation.** Reject any setup instruction that references the burner (or the fee payer) in any position,
+run `inspectWalletInstruction`-style grading on setup instructions too, and list them on the approval screen.
+
+---
+
+### SR-05: A PQ-signed program upgrade covers the buffer's address, not its contents
+
+| Field | Value |
+|---|---|
+| Severity | **5, Medium** |
+| Layer / language | SDK (governance) / TypeScript |
+| Location | `packages/sdk/src/governance.ts:218-220` (flow: `packages/sdk/scripts/governance-devnet.ts:112-121, 173-174`) |
+| Status | **Open** |
+
+**Description.** `PqUpgradeAuthority.upgrade(program, buffer, spill)` PQ-signs loader-v3 `Upgrade` over the
+buffer's *address* only. The documented flow writes the ELF with an Ed25519 key, then hands the buffer authority
+to the wallet PDA. Whoever controls that staging key can rewrite the buffer before the handoff. That is the very
+class of key the product assumes can be broken. The SDK never reads the buffer before signing, so the
+"PQ-governed" upgrade deploys whatever the staging key left there.
+
+**Recommendation.** Add `expectedElfSha256` to `upgrade()`. Before reserving a leaf, fetch the buffer and require:
+
+1. tag 1 (buffer) and `authority == wallet PDA`, so the contents are immutable from then on;
+2. `sha256(data[37..37 + elfLen]) == expectedElfSha256`.
+
+Show the hash on the approval screen.
+
+---
+
+## 4. Findings: Low
+
+| ID | Sev | Layer | Location | Finding | Recommendation | Status |
+|---|---|---|---|---|---|---|
+| SR-06 | 4 | Program ops | `docs/deployment.json:5`; `packages/sdk/scripts/deploy-program.ts:170, 177, 215`; `README.md:636-638` | The Devnet program's own upgrade authority is a single Ed25519 key, which also pays deploy fees. Whoever holds it can replace the program and drain every vault (impact 8 on mainnet). | Before mainnet: hand the authority to a PQ wallet PDA in hybrid mode with a timelock (the `governed-demo` flow), then freeze. | **Acknowledged** (intentional during Devnet iteration, section 7) |
+| SR-07 | 4 | SDK | `packages/sdk/src/swap-fee.ts:196-235` | `checkJupiterBuild` checks the program id, fee bps, route length, the fee account's presence and size, but not slippage, amount, mints, minimum output or destination against the quote; it does not pin the fee account's position. | Compare every decoded field with the quote and pin the fee-account index. | Open |
+| SR-08 | 4 | Relayer | `apps/web/src/app/api/relay/route.ts:257-291` | The 0.02 SOL drip is limited per IP only (3 per hour), with a check-then-send race and no global or per-wallet budget. A wallet can move the drip out with a sponsored transfer and be dripped again until the 0.5 SOL floor. | A global drip budget; at most one drip per wallet per day; reserve before awaiting. | Open |
+| SR-09 | 4 | Relayer | `route.ts:74`, `:113`, `:191-218` | The rate limits live in memory per serverless instance and are checked before the awaits but charged after, so concurrent requests overshoot. One transaction with 6 `Initialize` passes a cap of 3. IPv6 is not grouped by /64, and `x-forwarded-for` is trusted. The global caps let one client lock out everyone for an hour. | A shared atomic store (for example, KV); reserve before awaiting; compare `count + inits > max`; per-/64 keys. | Open |
+| SR-10 | 3 | Program | `programs/pq-wallet/src/instructions/mod.rs:106`; `packages/sdk/src/wallet.ts:128` | `expiry_slot = 0` (and `u64::MAX`) never expires. A signed intent that never lands stays valid until its leaf is spent or the tree rotates. The client defaults to 300 slots, but the low-level `PqWallet` API defaults to 0. | Optionally enforce `0 < expiry <= slot + MAX_HORIZON` in a future program version; make `expirySlot` mandatory in the low-level API. | Open |
+| SR-11 | 3 | Program | `programs/pq-wallet/src/instructions/rotate_root.rs:31-39` | `RotateRoot` installs any signed new root without proof that the owner can sign with it, unlike `SetGuardian`, which requires proof of possession (`set_guardian.rs:50`). A client bug could rotate to an unusable tree and freeze the vault. | Require a signature from a leaf of the new tree over the transition, or keep it client-side with an SDK self-check before signing. | Open |
+| SR-12 | 3 | Extension | `apps/extension/src/background.ts:302-315` | No idle auto-lock: the decrypted seed stays in session storage until the browser closes. | Auto-lock with `chrome.alarms` and `chrome.idle`, and clear the cache. | Open |
+| SR-13 | 3 | SDK + extension | `packages/sdk/src/budget.ts:76-90`; `apps/extension/src/background.ts:261-262` | Hybrid mode is not handled on two paths. The byte-size estimate omits the guardian account, and web3.js throws "unknown signer". The extension's dApp path calls `execute` without the guardian, so a hybrid wallet burns a leaf on a transaction certain to fail. | Add the guardian to the Execute keys and signers, or refuse before reserving a leaf. | Open |
+| SR-14 | 3 | SDK | `packages/sdk/src/client.ts:273-306` | Rotation retries waste leaves: a guardian change discards a still-valid intent, `rotateRoot` takes no lock, and custom trackers may lack the pending store. | Lock `rotateRoot`; keep the intent across guardian changes; require the pending store. | Open |
+| SR-15 | 3 | SDK | `packages/sdk/src/client.ts:340-344` | `sendAction` broadcasts hand-built actions on an already-attempted leaf (`markAttempted` is idempotent and does not compare digests). | Record the digest per leaf and refuse a different digest on the same leaf. | Open |
+| SR-16 | 3 | SDK | `packages/sdk/src/leaf-tracker.ts:75-89, 206-213` | A `KeyValueStore` shared by several processes or hosts is not atomic. The lock covers one runtime (and Web Locks one origin). | Add compare-and-set to the store interface, or document "single host only". | Open |
+| SR-17 | 3 | Relayer | `route.ts:99-107`, `:176-180` | An attacker-chosen account size triggers an RPC call and a never-expiring cache entry before the policy check runs. | Check the size before fetching rent; bound the cache. | Open |
+| SR-18 | 3 | Web | `apps/web/next.config.ts:6-11` | No CSP, `frame-ancestors` / `X-Frame-Options`, `nosniff` or `Referrer-Policy`, so the Playground can be framed (clickjacking). | Add the headers. | Open |
+| SR-19 | 3 | Web | `apps/web/src/components/Playground.tsx:242, 251, 271, 285` | The Playground keeps the PQ master seed, the guardian's Ed25519 secret key and the burner key in plaintext `localStorage` (no XSS sink found). | Keep as a disclosed Devnet demo; never reuse for real funds. | **Acknowledged** (Devnet demo) |
+| SR-20 | 3 | Supply chain | `package-lock.json` | `npm audit`: 0 critical, 3 high, 6 moderate. The highs are `bigint-buffer` 1.1.5 (GHSA-3gc7-fjrx-p6mg) via `@solana/spl-token` 0.4.x, plus transitive web3.js 1.x dependencies. No exploit path found. Known-compromised releases (axios 1.14.1/0.30.4, `@solana/web3.js` 1.95.6/1.95.7) are absent from the manifests, lockfiles and history. | Move to `@solana/kit` / `@solana-program/token`, or override `bigint-buffer`. | Open |
+| SR-21 | 3 | Process | repository root (no `.github/`) | No CI: tests, typecheck, `cargo clippy` and dependency audits never run automatically. | A workflow with SHA-pinned actions, plus a weekly audit. | Open |
+| SR-22 | 3 | Deployment | `apps/web/vercel.json:4` | The Vercel build runs `npm install` with lifecycle scripts in an environment that also holds `RELAYER_SECRET_KEY` and the API keys. | `npm ci --ignore-scripts`; make those secrets runtime-only. | Open |
+| SR-23 | 3 | Operations | repository root | No `SECURITY.md` or disclosure channel, no incident runbook, no key-rotation procedure, and no alerting on program upgrades, authority changes or the relayer's balance. | Add them. | Open |
+| SR-24 | 3 | Testing | `crates/`, `tests/` | No fuzz or property tests for untrusted parsing (`split_auth`, `Execute` argument parsing). There are no tests for Execute with 16 accounts, Token-2022 transfers, or `expiry_slot = 0`. | Add `proptest` over the parsers and a stateful fuzz of the bitmask and rotation. | Open |
+| SR-25 | 3 | Distribution | `apps/extension/build.mjs:173-180` | The extension zip and its unsigned `SHA256SUMS` are served from the same origin. | Signed releases (for example, a GitHub release plus a signature). | Open |
+| SR-26 | 3 | Program ops | `programs/pq-wallet/src/instructions/mod.rs:113` | The protocol v1 to v2 upgrade at the same program id rejects v1 state, so funds in v1 Devnet wallet PDAs are unreachable. It shows that an in-place upgrade can strand funds. | Before mainnet: version dispatch or a `Migrate` instruction, and a test that loads v1 fixtures. | **Acknowledged** (Devnet, documented in `README.md`) |
+
+---
+
+## 5. Findings: Informational
+
+| ID | Sev | Location | Observation |
+|---|---|---|---|
+| SR-27 | 2 | `apps/extension/src/background.ts:258-261` | A dApp request whose target is the wallet program reserves a leaf, then fails on chain (`SelfCpiForbidden`); reject it before asking. |
+| SR-28 | 2 | `background.ts:103-111, 198-213`; `popup.ts:220` | A site can open unlimited approval windows, and Approve is clickable at once. Allow one open request per origin and delay the button. |
+| SR-29 | 2 | `background.ts:375-376` | Sandboxed pages all share the origin `"null"` (medium confidence). Reject `null` and non-http(s) origins. |
+| SR-30 | 2 | `packages/sdk/src/fee-payer.ts:17-19` via `background.ts:66` | The burner's secret key is stored unencrypted in `chrome.storage.local` (it holds fee money only). |
+| SR-31 | 2 | `background.ts:298`; `crypto-store.ts:40` | 8-character minimum password; the stored KDF iteration count has no lower bound on decrypt. |
+| SR-32 | 2 | `background.ts:330, 339-341`; `packages/sdk/src/bytes.ts:68-71` | SOL amounts use float math in the popup, and u64 encoders wrap modulo 2^64 without a range check (only the user's own input reaches it). |
+| SR-33 | 1 | `background.ts:49, 59`; `crates/pq-xmss/src/signer.rs:31` | Seeds and derived keys are not zeroized (KV-112). |
+| SR-34 | 1 | `apps/extension/static/manifest.json:22` | `inpage.js` is web-accessible without `use_dynamic_url`, so sites can fingerprint the extension. |
+| SR-35 | 2 | `apps/web/src/lib/relay-policy.ts:27-33, 120-129` | The priority fee is documented as at most 400 lamports, but the compute-unit-limit instruction is optional, so the real bound is higher (still small). |
+| SR-36 | 2 | `apps/web/src/app/api/scan/route.ts:37-46, 55, 86` | Each uncached scan makes 6-9 RPC calls, and rotating program ids bypasses the cache. Error text is echoed to the client; the cluster lookup accepts names like `toString`. No SSRF: endpoints come from the environment only. |
+| SR-37 | 2 | `route.ts:118-119` | `GET` does not rate-limit invalid API keys (`POST` does). |
+| SR-38 | 2 | `route.ts:54, 219-236` | The metering record is written before confirmation, and the cluster is hard-coded to `devnet` whatever `RELAY_RPC_URL` points to. |
+| SR-39 | 2 | `route.ts:47, 51, 64-66, 263-264` | A non-numeric `RELAY_FLOOR_LAMPORTS` disables the floor silently; a malformed relayer key is reported as "not configured"; drip body fields are not type-checked. |
+| SR-40 | 2 | `apps/web/src/app/api/relay/route.ts:146, 160, 203` | Policy rejections and rate-limit hits are not logged. |
+| SR-41 | 2 | `packages/sdk/src/client.ts:97-103` | `decodeProgramError` maps any program's custom error code to PQ-wallet error names. |
+| SR-42 | 2 | `packages/sdk/src/swap-fee.ts:58-62` | The fee-tier lookup uses inherited properties (`constructor`); use `Object.hasOwn`. |
+| SR-43 | 2 | `packages/sdk/src/leaf-tracker.ts:219-222` | The pending-rotation record is parsed without validation, so a corrupted record blocks `rotateRoot`. |
+| SR-44 | 2 | `packages/sdk/src/governance.ts:130-137, 223-225` | `setAuthority` uses the unchecked loader `SetAuthority` and does not validate `next` (prefer `SetAuthorityChecked` with the new authority signing). |
+| SR-45 | 1 | `packages/sdk/src/client.ts:445-448` | `measure()` passes `maxSupportedTransactionVersion: 0`. |
+| SR-46 | 2 | `programs/pq-wallet/src/instructions/execute.rs:100-102` | No optional signed cap on the lamports a CPI target can move out of the wallet (defense in depth for `Execute`). |
+| SR-47 | 2 | `programs/pq-wallet/src/instructions/{rotate_root,set_guardian}.rs` | No log or event on root or guardian transitions; add `sol_log_data` for monitoring. |
+| SR-48 | 1 | `programs/pq-wallet/src/` | There is no close instruction, so the state account's rent is locked for good (**Acknowledged**: the state must outlive every rotation). |
+| SR-49 | 2 | `packages/sdk/src/constants.ts:30-31`; `client.ts:58` | Expiry windows are slot counts that assume 400 ms slots ("about 24 h", "about 2 min"). The wall-clock window scales with the real slot time; derive slot counts from seconds and the observed slot rate. |
+| SR-50 | 2 | `scripts/build-program.sh` | No verifiable build (`solana-verify`). |
+| SR-51 | 2 | workspace `package.json` files | Caret ranges on key-handling libraries, and `"*"` for the internal SDK; pin exact versions. |
+| SR-52 | 2 | git history | A single author and no merges: no review gate or branch protection. |
+| SR-53 | 2 | `.gitignore` | `id.json` and `*-delegate.json` are not ignored, and there is no secret-scanning hook. No secret was found in the tree or history. |
+| SR-54 | 2 | `README.md` deployment section | No documented rollback or lost-key procedure. |
+| SR-55 | 1 | `.gitignore:20` | `!.env.example` is whitelisted, but no `.env.example` exists. |
+
+Acknowledged among the Informational findings: SR-48 (no close instruction, by design). All other Informational
+findings are Open.
+
+---
+
+## 6. Prior hardening log (v0.2.1, P1-P4)
+
+The v0.2.1 round followed an internal triage that ranked four client and relayer issues as priorities P1-P4. It
+changed no on-chain code. All four are **Mitigated**. This review re-checked each fix at `921c1ad` and found it
+in place; the residual gaps it uncovered are tracked above as new findings.
+
+| ID | Issue | Fix | Commit | Tests | Re-check in this review |
+|---|---|---|---|---|---|
+| P1 | Two concurrent requests could pick the same WOTS+ leaf (the leaf was recorded only after signing), and `StorageLeafTracker` could lose concurrent updates | `nextAuth` chooses **and records** the leaf in one critical section (in-process FIFO lock plus `navigator.locks` across tabs and extension contexts); every leaf-state write is read back, and a failed write aborts before signing | `121ca25` | `packages/sdk/test/client-safety.test.ts:99, 112, 118, 129` | Holds on one device (`leaf-tracker.ts:75-115, 206-213`). Cross-device and restore residuals: SR-01, SR-16 |
+| P2 | A failed or dropped `RotateRoot` could make the client sign leaf 63 twice | Rotation intents are valid for `ROTATION_EXPIRY_SLOTS`, persisted before broadcast and resent byte for byte; regular actions keep leaves 61 and 62 as rotation fallbacks | `121ca25` | `client-safety.test.ts:141, 154, 172` | Holds against honest relays and RPCs. Residuals: SR-01 (restore), SR-02 (malicious relay), SR-14 |
+| P3 | A sponsored transaction can pass simulation and revert on chain, burning no leaf, so it could be repeated at the relayer's expense | Priority fee capped at 1,000 micro-lamports per CU; per-wallet budget keyed on the state PDA and charged only after simulation; per-IP and global `Initialize` budgets; global hourly cap | `5d2ef25` | `apps/web/test/relay-policy.test.ts:22, 34, 48, 59, 79, 86, 94, 102` | Holds for PQ-wallet transactions. Residuals: SR-03 (rent outside those budgets), SR-08, SR-09, SR-35 |
+| P4 | One blind approval of System `Assign(wallet)` in the extension could hand the wallet's SOL to another program | `inspectWalletInstruction` grades the wallet PDA's instruction: `Assign` / `Allocate` (and the `WithSeed` variants) of the wallet are blocked; authority changes, closes, delegations, upgrades and unknown programs ("Unverified CPI (High Risk)") need an acknowledgment; the worker re-derives the review from the bytes it signs | `8715dff`, `3cee0b6` | `client-safety.test.ts:191, 199, 208` | Holds: no bypass found for the wallet instruction (lookup tables rejected, trailing instructions and extra signers refused, nested `Execute` forbidden on chain). Residual: SR-04 (setup instructions) |
+
+Documentation of the round: `7b99888` (README threat model and limitations).
+
+---
+
+## 7. Known intentional design trade-offs
+
+These are deliberate choices, recorded so they are not mistaken for oversights.
+
+| Trade-off | Rationale | Where |
+|---|---|---|
+| **The Devnet program's upgrade authority is held by a single Ed25519 key** | Avoids a circular lock-out while the program is still being iterated on Devnet: if the program's own PQ wallet governed its upgrades, a bug in a new version could make further upgrades impossible. The PQ-governed upgrade path is shown separately on `governed-demo`. The authority must move behind PQ governance, and the program must then be frozen, before mainnet (SR-06). | `docs/deployment.json`, `README.md` section 8 and 16 |
+| **n = 16 (128-bit hashes), w = 16, h = 6** | NIST security category 1, as SLH-DSA-128: about 2^64 quantum (Grover) queries for a preimage. Fits one 1,232-byte transaction. Category 3/5 needs larger transactions (roadmap). | `crates/pq-xmss/src/lib.rs:37-45`, `README.md` section 4-5 |
+| **64 one-time keys per tree, leaf 63 reserved for `RotateRoot`** | The spent bitmask fits a `u64`. Reserving leaf 63 for rotation (`mod.rs:103-105`) means a tree can never be exhausted without a successor. | `programs/pq-wallet/src/instructions/mod.rs` |
+| **One active device per seed** | Leaf state is device-local until encrypted leaf-state sync ships. SR-01 refines the restore guidance. | `README.md:624-627` |
+| **A lost guardian freezes a hybrid wallet** | Dual control: every PQ action, rotation and guardian change also needs the guardian. A timelocked PQ-only escape hatch is on the roadmap. | `set_guardian.rs`, `README.md` section 7 |
+| **`Initialize` takes no PQ signature, and no guardian can be set there** | The wallet id is the first root, so front-running produces the identical state; a guardian at `Initialize` would let a front-runner freeze the wallet. | `initialize.rs:1-20` |
+| **`Execute` is a fully general CPI** | It lets the wallet act as a treasury, upgrade authority or DAO executor. Hostile-instruction protection is client-side (P4); the program enforces only that every byte of the inner instruction is PQ-signed and that it is not a self-CPI. | `execute.rs` |
+| **`TransferToken` passes no transfer-hook accounts** | Mints with a transfer hook fail closed; use `Execute` for them. | `transfer_token.rs` |
+| **The Solana blockhash is not signed** | Intents can be produced offline and submitted by any relayer; the expiry slot bounds their lifetime (see SR-10 for `expiry = 0`). | `crates/pq-xmss/src/lib.rs:350-371` |
+| **Jupiter swaps cannot fit one legacy `Execute`** | At most 6 inner accounts fit, and `route_v2` needs 10; the extension refuses oversized swaps before reserving a leaf. Waits for v0 transactions inside `Execute`. | `README.md` section 2 |
+
+---
+
+## 8. Properties verified (no finding)
+
+**On-chain program (`programs/pq-wallet`).** Every item of checklists 01-06 has a verdict (0 failures at
+severity 4 or above).
+
+- **State account.** Ownership and writability are checked at `mod.rs:96`, and length, discriminator and version
+  at `mod.rs:113`. Only `Initialize` writes the discriminator (`initialize.rs:88`), and only at the PDA it
+  re-derives with the canonical bump (`initialize.rs:53-56`). The state and wallet keys are both bound into the
+  signed digest (`mod.rs:134-145`).
+- **Wallet PDA.** It is re-derived from the stored `vault_id` and bump (`mod.rs:131`) and compared on every
+  action (`check_wallet`, `mod.rs:161-166`).
+- **Leaf checks.** The leaf range is checked (`mod.rs:100`), leaf 63 is reserved (`:103`), expiry is enforced
+  (`:106`), and the spent bit is tested before verification (`:118-122`) and set before any CPI (`:153`),
+  following checks-effects-interactions. The state borrow is released before the CPI.
+- **`Execute` parsing and CPI.** The parse requires an exact fit, `n <= 16`, and flags limited to bits 0-1
+  (`execute.rs:46-61`). Self-CPI is refused (`:62`), and indirect re-entrancy is refused by the runtime. The
+  whole inner instruction is signed (`:68-81`), and the CPI accounts are exactly `metas[..n]` (`:102`).
+- **Token programs.** Only SPL Token and Token-2022 are accepted (`transfer_token.rs:35`), through
+  `TransferChecked`.
+- **`SetGuardian`.** It rejects the wallet PDA, the state PDA and the program id as guardian, and requires the
+  new guardian's signature (`set_guardian.rs:40-53`).
+- **Arithmetic.** The epoch uses `checked_add` (`rotate_root.rs:36`) and `actions` uses `saturating_add`; no
+  other arithmetic touches attacker-controlled values.
+- **`Initialize` griefing.** A pre-funded state PDA is handled (`initialize.rs:68-84`).
+- **Supply chain.** No known-compromised package releases in the manifests, lockfiles or history.
+
+**Cryptographic core (`crates/pq-xmss`).**
+
+- **Tweakable hash.** Hashes take the form `Trunc16(SHA-256(seed || ADRS || M))`. The per-tree seed binds the
+  program id, the genesis public seed, the current public seed and the epoch (`lib.rs:190-198`). The 16-byte
+  ADRS separates the type, chain, step, height, epoch, leaf and node index (`lib.rs:135-140`), with distinct
+  types for chain steps, leaf compression, tree nodes and the PRF.
+- **Message digest.** It binds the domain, the randomizer `R`, the program, state, wallet, epoch, leaf, expiry,
+  tag and body (`lib.rs:373-407`). Each action body has a fixed or length-prefixed layout, so the concatenation
+  is unambiguous per tag.
+- **WOTS+ checksum.** Checksum digits are correct (max 480 < 16^3, `lib.rs:229-246`). Merkle verification uses
+  the leaf index for left/right order and in the ADRS. The root comparison is constant-time.
+- **Key derivation.** It is epoch-separated (`signer.rs:40-46`), so trees never share chain secrets. The
+  randomizer is deterministic per (leaf, message) and secret-dependent (`signer.rs:99-109`).
+- **Rust / TypeScript parity.** Test vectors produced by `crates/pq-xmss/examples/vectors.rs` live in
+  `packages/sdk/test/vectors.json` and are checked by the SDK suite. The SDK's `message.ts` and `budget.ts`
+  encodings match the program's parser byte for byte.
+
+**SDK, relayer and extension.**
+
+- **SDK.** Leaf reservation on one device, and read-back verification. The loader-v3 encodings in
+  `governance.ts` (tags, account order, header sizes 37/36/45) are correct.
+- **Relayer.** API keys are compared in constant time, an unknown key returns 401, and only a 12-hex fingerprint
+  is logged. v0/v1 transactions and durable nonces are refused. The relayer key is refused in every spendable
+  position except rent payment, and the exact signed bytes are simulated with signature verification before
+  broadcast. There is no SSRF: RPC endpoints come from the environment only. All `NEXT_PUBLIC_` values are
+  non-secret.
+- **Extension.**
+  - The seed is encrypted with PBKDF2-SHA256 (600,000 iterations), then AES-256-GCM, with a fresh salt and IV
+    on each write.
+  - The origin comes from Chrome, not from the page, and popup and site messages use separate channels.
+  - There is no `externally_connectable`.
+  - The `Assign` / `Allocate` block is re-checked on the exact bytes being signed.
+  - Oversized transactions are refused before a leaf is reserved (`background.ts:258-260`).
+
+---
+
+## 9. Maturity scorecard
+
+Rated 0-4 (0 absent, 1 ad hoc, 2 partial, 3 good, 4 strong), per the auditor-skill Phase 4.5 categories.
+
+| # | Category | Score | Basis |
+|---|---|---|---|
+| 1 | Access controls | 3 | Every action needs a PQ signature over every byte; optional guardian; no admin key in the program. The deployment's upgrade key is single-signer on Devnet (SR-06) |
+| 2 | Arithmetic | 3 | Minimal arithmetic; `checked_add` / `saturating_add` where it matters; client-side u64 range checks missing (SR-32) |
+| 3 | Account and type safety | 3 | Owner, length, discriminator and version checks; canonical bumps; digest binds state and wallet |
+| 4 | Input validation | 3 | Exact-fit parsers, flag masks, account cap; relayer policy gaps (SR-03) |
+| 5 | Testing | 2 | 34 Rust, 39 SDK and 23 web tests plus parity vectors; no CI (SR-21); edge cases missing (SR-24) |
+| 6 | Fuzzing and property tests | 1 | Invariants documented, but no fuzz or property tests |
+| 7 | Error handling and DoS resilience | 3 | No `unwrap` on attacker input in the program; relayer rate limits are per instance (SR-09) |
+| 8 | Upgradeability and governance | 1 | Devnet upgrade authority is a single Ed25519 key (Acknowledged, SR-06); PQ governance shown on `governed-demo`; no timelock |
+| 9 | Monitoring and incident response | 1 | No events, alerts, `SECURITY.md` or runbooks (SR-23, SR-47) |
+
+Categories scoring 1 or lower (6, 8 and 9) are prioritised in the roadmap below regardless of individual finding
+severity.
+
+---
+
+## 10. Remediation roadmap
+
+| Priority | Items | When |
+|---|---|---|
+| 1. Medium, client key safety | SR-01 (history scan before first signature; idempotent leaf-63 rotation; no silent memory tracker), SR-02 (verify relay replies; clear pending rotation only after the epoch advances) | Next SDK release; before any mainnet use |
+| 2. Medium, relayer and governance | SR-03 (bind buffer authority to a PQ wallet; lamport budget; balance-delta check), SR-05 (ELF hash in `upgrade()`), SR-04 (refuse setup instructions that touch the burner) | Before the relayer or governance helper is used beyond Devnet |
+| 3. Maturity gaps | CI with tests, clippy and audits (SR-21); fuzz/property tests (SR-24); `SECURITY.md`, runbooks, alerts and on-chain logs (SR-23, SR-47) | Within two weeks |
+| 4. Mainnet gate | Move the program's upgrade authority to PQ governance with a timelock, then freeze (SR-06); verifiable build (SR-50); signed extension releases (SR-25); migration path (SR-26) | Before mainnet |
+| 5. Low and Informational | Remaining items in sections 4 and 5 | Next sprints / backlog |
+
+---
+
+## 11. Coverage and limitations
+
+- **Source-level review.** Code was read-only during this pass, as the owner requested. Nothing was redeployed
+  on Devnet or Vercel, and no test suite, build, fuzzer or PoC harness was run against the target. Test counts
+  in Appendix A were checked in the source at `921c1ad`; they record the project's most recent runs and were
+  not re-executed in this review.
+- **Tooling.** The bundled Trail of Bits tooling is installed but was not run, because it builds or executes
+  target code. Coverage comes from the auditor-skill grep scanners plus a full manual read of every in-scope
+  file. One reviewer ran their own scratch script outside the repository to estimate the forgery cost in SR-01.
+- **Outside services contacted (Rule 11b).** `npm audit` (4 runs on copies of the lockfiles) sent package names
+  and versions to the npm registry's advisory endpoint. No RPC, git remote or LLM service received project
+  material.
+- **Not checked.**
+  - `cargo audit` (not installed).
+  - The live on-chain state, such as the current upgrade authority (no RPC queried).
+  - Compute-unit and stack bounds on SBPFv3, which need a build.
+  - `apps/mobile` source.
+  - Third-party programs reachable through `Execute`.
+- **Medium findings are not PoC-reproduced.** All five carry structured attacker narratives (`[PoC-PROSE]`). No
+  executable harness was built, because building would execute target code during a read-only pass.
+- **Independence.** The review was produced with an automated methodology (Solana Audit Skill) and is not an
+  independent third-party firm audit.
+
+---
+
+## Appendix A: verification evidence
+
+| Evidence | Count | Source |
+|---|---|---|
+| Rust tests | **34**: 12 crypto unit tests in `crates/pq-xmss` (lib and signer) + 22 in `tests/integration` (15 vault, 6 hybrid / governance, 1 benchmark run) | `#[test]` count at `921c1ad`; LiteSVM against the SBPFv3 build |
+| SDK tests | **39**: `sdk.test.ts` 10, `client-safety.test.ts` 10, `commercial.test.ts` 12, `jupiter.test.ts` 7 | `npm test -w packages/sdk`; includes Rust / TypeScript parity vectors (`packages/sdk/test/vectors.json`) |
+| Web tests | **23**: `relay-policy.test.ts` 8, `relay-metering.test.ts` 7, `authority-scanner.test.ts` 8 | `npm test -w apps/web` |
+| Live Devnet transactions | **36** | [`docs/DEVNET.md`](DEVNET.md), with explorer links: initialize, PQ SOL and SPL transfers, arbitrary CPI, replay and tampering rejections, rotation, hybrid mode, relay-sponsored actions and the PQ-governed upgrade flow, against `PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp` |
+
+---
+
+## Appendix B: scope coverage
+
+| Checklist / vector group | Scope | Coverage |
+|---|---|---|
+| 01 Account validation | IN-SCOPE | 90 items: 39 PASS, 0 FAIL, 51 N/A (Anchor-only) |
+| 02 Access control | IN-SCOPE | 55 items: 24 PASS, 1 FAIL (SR-06, upgrade key), 2 PARTIAL, 28 N/A |
+| 03 Arithmetic safety | IN-SCOPE | 63 items: 18 PASS, 0 FAIL, 45 N/A |
+| 04 CPI and PDA | IN-SCOPE | 70 items: 30 PASS, 0 FAIL, 2 PARTIAL (SR-46), 38 N/A |
+| 05 State machine | IN-SCOPE | 74 items: 21 PASS, 1 FAIL (SR-48), 2 PARTIAL, 50 N/A |
+| 06 Economic and logic | IN-SCOPE | 92 items: 7 PASS, 0 FAIL, 85 N/A (no pools, shares, oracles or fees on chain) |
+| 07 OpSec and governance | IN-SCOPE | all items with verdicts (findings SR-06, SR-26) |
+| 08 TypeScript safety | IN-SCOPE (SDK, extension, web) | all items with verdicts |
+| 09 Backend security | IN-SCOPE (`/api/relay`, `/api/scan`) | all items with verdicts |
+| 10 Frontend security | IN-SCOPE (web hub, extension) | all items with verdicts |
+| 11 Supply chain | IN-SCOPE | all items with verdicts; `cargo audit` N/A (not installed) |
+| 12 Secrets and OpSec | IN-SCOPE | all items with verdicts; no secret in the tree or history |
+| 13 Deployment and infrastructure | IN-SCOPE | all items with verdicts (build not executed) |
+| 14 Python safety | OUT-OF-SCOPE | no Python in the repository |
+| 15 General language safety | OUT-OF-SCOPE | no Go, Java, Ruby or PHP; selected items applied to TypeScript client code |
+| 16 Formal verification and testing | IN-SCOPE | all items with verdicts |
+| 17 Logging, monitoring, incident response | IN-SCOPE | all items with verdicts |
+| 18 Privacy, compliance, change management | IN-SCOPE | all items with verdicts |
+| 19 AI-agent security | OUT-OF-SCOPE | no agent SDK or MCP configuration in the product |
+| 20 Off-chain Rust services | OUT-OF-SCOPE | no Rust service; the `pq-xmss` signer is a library, reviewed under 03 and KV-112 |
+| Known vectors, on-chain and Rust | IN-SCOPE | 62 evaluated: 31 PASS, 3 FAIL at severity 1-3 (KV-020, KV-024, KV-112), 2 PARTIAL (KV-119, KV-138), 26 N/A (feature absent) |
+| Known vectors, off-chain | IN-SCOPE | evaluated with the web and extension layers |
+
+Per-item verdict files (`audit_1/*-verdicts.md`) were kept as local working files and are not part of this
+repository.
