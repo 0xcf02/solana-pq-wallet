@@ -19,6 +19,7 @@ import { PublicKey, SystemProgram, TransactionInstruction, type AccountMeta } fr
 import { Buffer } from 'buffer';
 import { concat, sha256v, u16le, u32le, u64le } from './bytes.js';
 import { compileKeys } from './tx-format.js';
+import { MAX_EXPIRY_HORIZON_SLOTS } from './constants.js';
 
 export const SQUADS_V4_PROGRAM_ID = new PublicKey('SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf');
 /** Permission bits: Initiate | Vote | Execute. */
@@ -193,4 +194,35 @@ export function squadsVaultTransactionExecuteIx(p: {
 /** Squads `Multisig` account: the next transaction index (offset 8+32+32+2+4 = 78). */
 export function squadsTransactionIndex(multisigData: Uint8Array): bigint {
   return new DataView(multisigData.buffer, multisigData.byteOffset, multisigData.byteLength).getBigUint64(78, true);
+}
+
+/**
+ * Slot duration assumed when a Squads time lock (seconds) is converted into a
+ * PQ expiry (slots): below the 400 ms target on purpose, because faster slots
+ * would make the expiry arrive before the time lock ends.
+ */
+export const SQUADS_GUARDIAN_SLOT_MS = 350;
+
+/**
+ * Expiry for a PQ action that a Squads vault co-signs as guardian (second
+ * review, item 10). The PQ-signed instruction is stored in the Squads
+ * transaction account when it is proposed, so its signature is public from
+ * then on; it must execute after approvals and the time lock but before its
+ * expiry, or it fails with `SignatureExpired` and its leaf must be revoked
+ * (another Squads proposal). The expiry covers `timeLockSeconds` plus
+ * `votingWindowSeconds` at `SQUADS_GUARDIAN_SLOT_MS` per slot, and must fit
+ * the program's 1,512,000-slot horizon: about 6.1 days of time lock plus
+ * voting in total. Throws if it does not.
+ */
+export function squadsGuardianExpiry(p: { currentSlot: number | bigint; timeLockSeconds: number; votingWindowSeconds: number }): bigint {
+  const secs = p.timeLockSeconds + p.votingWindowSeconds;
+  if (!Number.isFinite(secs) || secs < 0) throw new Error('time lock and voting window must be non-negative seconds');
+  const slots = Math.ceil((secs * 1000) / SQUADS_GUARDIAN_SLOT_MS);
+  if (slots > MAX_EXPIRY_HORIZON_SLOTS) {
+    throw new Error(
+      `time lock + voting window (${secs} s, ${slots} slots at ${SQUADS_GUARDIAN_SLOT_MS} ms) exceed the ${MAX_EXPIRY_HORIZON_SLOTS}-slot expiry horizon: ` +
+        'a PQ action co-signed by this Squads vault would always expire before it could execute',
+    );
+  }
+  return BigInt(p.currentSlot) + BigInt(Math.max(1, slots));
 }

@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { PublicKey, type TransactionInstruction } from '@solana/web3.js';
 import {
+  squadsGuardianExpiry,
   squadsMultisigCreateIx,
   squadsMultisigPda,
   squadsProposalApproveIx,
@@ -48,4 +49,11 @@ test('Squads v4 builders match the Rust builders run against the real program', 
   same(squadsProposalCreateIx({ multisig, index: 1n, creator: members[0]!, rentPayer: pk(i.creator) }), v.proposalCreate, 'proposal_create');
   same(squadsProposalApproveIx({ multisig, index: 1n, member: members[1]! }), v.proposalApprove, 'proposal_approve');
   same(squadsVaultTransactionExecuteIx({ multisig, index: 1n, member: members[0]!, remaining }), v.vaultTransactionExecute, 'vault_transaction_execute');
+});
+
+test('item 10: the expiry of a Squads-co-signed PQ action covers time lock and voting, within the horizon', () => {
+  // 24 h time lock + 24 h voting at 350 ms per slot.
+  assert.equal(squadsGuardianExpiry({ currentSlot: 1_000, timeLockSeconds: 86_400, votingWindowSeconds: 86_400 }), 1_000n + 493_715n);
+  // 7 days of time lock cannot be covered by a 1,512,000-slot expiry at 350 ms.
+  assert.throws(() => squadsGuardianExpiry({ currentSlot: 0, timeLockSeconds: 7 * 86_400, votingWindowSeconds: 0 }), /exceed the 1512000-slot/);
 });

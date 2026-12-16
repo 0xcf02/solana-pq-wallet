@@ -9,6 +9,9 @@
 //!    PQ roots and the timelocked PQ governance of an upgrade authority.
 //! 2. A Squads vault as hybrid guardian: a 2-of-2 Ed25519 Squads multisig
 //!    co-signs a PQ wallet's actions through `vault_transaction_execute`.
+//! 3. The exposure of item 10 of the second review: with a Squads vault as
+//!    guardian, the PQ signature sits in the stored Squads transaction, public
+//!    before execution, and must land before its expiry.
 #![cfg(not(feature = "n24"))]
 
 use pq_wallet_tests::{loader_v3, *};
@@ -230,6 +233,7 @@ fn squads_composition() {
     let mut rows: Rows = Vec::new();
     pq_wallets_as_squads_members_govern_an_upgrade_with_a_time_lock(&mut rows);
     squads_vault_as_hybrid_guardian(&mut rows);
+    squads_guardian_pq_signature_is_public_before_execution();
     let fetch: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(fixtures().join("fetch.json")).unwrap()).unwrap();
     let mut json = String::from("{\n  \"generator\": \"tests/integration/tests/squads.rs\",\n");
@@ -363,6 +367,76 @@ fn squads_vault_as_hybrid_guardian(rows: &mut Rows) {
     let l = via_squads(&mut svm, with_signer(w.transfer_sol_ix(1, EXP, &dest, SOL), &vault)).unwrap();
     rows.push(("squads vault_transaction_execute -> PQ TransferSol (vault as guardian)", l.compute_units, l.tx_bytes, "v1"));
     assert_eq!(svm.get_balance(&dest).unwrap(), SOL);
+}
+
+/// Item 10: with a Squads vault as guardian, the PQ-signed instruction is
+/// stored in the Squads transaction account when it is proposed, so its WOTS+
+/// signature is public from then on, through approvals and the time lock.
+/// - It cannot land outside Squads: the vault must co-sign.
+/// - If the time lock (plus voting) outlasts the signed expiry, execution
+///   fails with `SignatureExpired`; the leaf is not spent on chain but its
+///   signature is public, so it must never sign again. The owner burns it
+///   with `RevokeLeaves`, which needs the guardian too, i.e. another Squads
+///   proposal; after that the stored transaction can never execute.
+fn squads_guardian_pq_signature_is_public_before_execution() {
+    let (mut svm, payer) = setup();
+    let treasury = load_squads(&mut svm);
+    let (m1, m2) = (det_keypair(50), det_keypair(51));
+    svm.airdrop(&m1.pubkey(), SOL).unwrap();
+    svm.airdrop(&m2.pubkey(), SOL).unwrap();
+    let create_key = det_keypair(52);
+    let multisig = multisig_pda(&create_key.pubkey());
+    // 2-of-2 with a one-hour time lock.
+    send_v1(&mut svm, &payer, &[multisig_create_ix(&treasury, &create_key.pubkey(), &payer.pubkey(), &[m1.pubkey(), m2.pubkey()], 2, 3600)], &[&create_key]).unwrap();
+    let vault = vault_pda(&multisig, 0);
+    let w = Vault::new([53; 32]);
+    send(&mut svm, &payer, &[w.initialize_ix(&payer.pubkey())]).unwrap();
+    svm.airdrop(&w.wallet, 10 * SOL).unwrap();
+    let dest = det_keypair(54).pubkey();
+
+    let mut index = 0u64;
+    let mut propose = |svm: &mut litesvm::LiteSVM, inner: Instruction| -> (u64, Vec<AccountMeta>) {
+        index += 1;
+        let (message, remaining) = vault_message(&vault, &[inner]);
+        send_v1(svm, &payer, &[vault_transaction_create_ix(&multisig, index, &m1.pubkey(), &payer.pubkey(), &message)], &[&m1]).unwrap();
+        send_v1(svm, &payer, &[proposal_create_ix(&multisig, index, &m1.pubkey(), &payer.pubkey())], &[&m1]).unwrap();
+        send_v1(svm, &payer, &[proposal_approve_ix(&multisig, index, &m1.pubkey())], &[&m1]).unwrap();
+        send_v1(svm, &payer, &[proposal_approve_ix(&multisig, index, &m2.pubkey())], &[&m2]).unwrap();
+        (index, remaining)
+    };
+    let execute = |svm: &mut litesvm::LiteSVM, i: u64, remaining: &[AccountMeta]| {
+        send_v1(svm, &payer, &[vault_transaction_execute_ix(&multisig, i, &m1.pubkey(), remaining)], &[&m1])
+    };
+
+    // Vault becomes the guardian (time lock waited out).
+    let (i, r) = propose(&mut svm, with_signer(w.set_guardian_ix(0, EXP, vault.as_array()), &vault));
+    advance_clock(&mut svm, 3600);
+    execute(&mut svm, i, &r).unwrap();
+
+    // A transfer signed with a 150-slot (about one minute) expiry, proposed.
+    let expiry = slot(&svm) + 150;
+    let pq = with_signer(w.transfer_sol_ix(1, expiry, &dest, SOL), &vault);
+    let (i, r) = propose(&mut svm, pq.clone());
+    // The WOTS+ signature is now readable by anyone in the Squads transaction account.
+    let stored = svm.get_account(&transaction_pda(&multisig, i)).unwrap().data;
+    let sig = &pq.data[1 + 4 + 8 + pq_wallet_tests::pq_xmss::N..][..64];
+    assert!(stored.windows(sig.len()).any(|x| x == sig), "the PQ signature is public before execution");
+    // It cannot land outside Squads (the vault must co-sign).
+    let mut direct = pq.clone();
+    direct.accounts.pop();
+    assert_custom(send(&mut svm, &payer, &[direct]), err::GUARDIAN_SIGNATURE_MISSING);
+    // The time lock outlasts the expiry: execution fails, nothing moved.
+    advance_clock(&mut svm, 3600);
+    svm.warp_to_slot(expiry + 1);
+    let e = execute(&mut svm, i, &r).unwrap_err();
+    assert!(e.meta.logs.iter().any(|l| l.ends_with("custom program error: 0x4")), "SignatureExpired: {:#?}", e.meta.logs);
+    assert_eq!(svm.get_balance(&dest).unwrap_or(0), 0);
+    assert_eq!(read_state(&svm, &w.state).spent & 0b10, 0, "leaf 1 is not spent on chain, yet its signature is public");
+    // The owner burns leaf 1 through another Squads proposal (guardian co-sign).
+    let (j, r2) = propose(&mut svm, with_signer(w.revoke_leaves_ix(2, 0, 1 << 1), &vault));
+    advance_clock(&mut svm, 3600);
+    execute(&mut svm, j, &r2).unwrap();
+    assert_eq!(read_state(&svm, &w.state).spent & 0b110, 0b110);
 }
 
 /// Cross-language vectors for `packages/sdk/src/squads.ts` (no Squads binary
