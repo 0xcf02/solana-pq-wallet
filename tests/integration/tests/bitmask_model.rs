@@ -19,7 +19,7 @@ enum Op {
     Transfer(u32),
     Revoke(u32, u64),
     Stage(u32),
-    /// A stage signed with expiry 0 (accepted by protocol v3 only).
+    /// A stage signed with expiry 0 (protocol v4: leaf 63 only).
     StageNoExpiry(u32),
     /// A stage signed with a 5-slot expiry, landed 6 slots later.
     StageExpired(u32),
@@ -73,15 +73,20 @@ proptest! {
                     vault.revoke_leaves_ix(leaf, EXP, mask),
                     leaf != 63 && model.spent & (1 << leaf) == 0 && mask != 0 && mask & (1 << 63) == 0,
                 ),
-                Op::Stage(leaf) => {
-                    let (ix, next) = vault.rotate_root_ix(leaf, EXP);
-                    let ok = model.spent & (1 << leaf) == 0;
+                Op::Stage(leaf) | Op::StageNoExpiry(leaf) => {
+                    let no_expiry = matches!(op, Op::StageNoExpiry(_));
+                    let (ix, next) = vault.rotate_root_ix(leaf, if no_expiry { 0 } else { EXP });
+                    let after = model.spent | (1 << leaf);
+                    // I5: only leaf 63 may omit the expiry. I7: leaf 63 replaces
+                    // a pending rotation only as the last unspent leaf.
+                    let ok = model.spent & (1 << leaf) == 0
+                        && (!no_expiry || leaf == 63)
+                        && (leaf != 63 || !model.staged || after == u64::MAX);
                     if ok {
                         staged_keys = Some(next);
                     }
                     (ix, ok)
                 }
-                Op::StageNoExpiry(leaf) => (vault.rotate_root_ix(leaf, 0).0, false),
                 Op::StageExpired(leaf) => {
                     let ix = vault.rotate_root_ix(leaf, slot(&svm) + 5).0;
                     let s = slot(&svm);
@@ -109,7 +114,7 @@ proptest! {
                 match op {
                     Op::Transfer(leaf) => model.spent |= 1 << leaf,
                     Op::Revoke(leaf, mask) => model.spent |= (1 << leaf) | mask,
-                    Op::Stage(leaf) => {
+                    Op::Stage(leaf) | Op::StageNoExpiry(leaf) => {
                         model.spent |= 1 << leaf;
                         model.staged = true;
                     }
@@ -119,7 +124,7 @@ proptest! {
                         model.staged = false;
                         vault.keys = staged_keys.take().unwrap();
                     }
-                    Op::ReplayLanded(_) | Op::StageNoExpiry(_) | Op::StageExpired(_) => unreachable!(),
+                    Op::ReplayLanded(_) | Op::StageExpired(_) => unreachable!(),
                 }
             }
             let st = read_state(&svm, &vault.state);

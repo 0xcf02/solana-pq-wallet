@@ -145,7 +145,7 @@ pub fn authorize(
     let leaf = auth.leaf;
     policy::check_leaf(action_tag, leaf)?;
     let now = if auth.expiry_slot != 0 { Clock::get()?.slot } else { 0 };
-    policy::check_expiry(action_tag, auth.expiry_slot, || now)?;
+    policy::check_expiry(action_tag, leaf, auth.expiry_slot, || now)?;
 
     let state_key = *state.address();
     let mut state_view = *state;

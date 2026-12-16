@@ -11,13 +11,21 @@
 //!
 //! Signed body: `new_root || new_pub_seed` (unchanged from v2).
 //!
-//! Expiry: required since protocol v4. A stage signature that never landed
-//! stays landable until its expiry, and while it is landable it overwrites
-//! whatever rotation is pending in the same epoch (the last stage to land
-//! wins). Leaf 63 cannot be revoked, so before v4 a leaked, unlanded stage
-//! on it could overwrite a pending rotation at any later time in that epoch.
-//! Every confirmed rotation moves the epoch, which invalidates every stage
-//! signature of the previous tree.
+//! Stale stages (protocol v4). A stage signature that never landed stays
+//! landable until its expiry. In protocol v3 the last stage to land replaced
+//! the pending one, and a stage on leaf 63 (which cannot be revoked) had no
+//! expiry, so a leaked, unlanded leaf-63 stage could replace a rotation the
+//! owner had staged at any later time in that epoch. In v4:
+//! * a leaf-63 stage keeps expiry 0, so it is the same bytes on every device
+//!   and every retry (one message per one-time key), but it may only create
+//!   a pending rotation, never replace one, unless leaf 63 is the last
+//!   unspent leaf (`policy::may_replace_pending`, invariant I7);
+//! * a stage on any other leaf needs an expiry and may replace a pending
+//!   rotation (that is how a wrong stage is corrected); a leaked one can be
+//!   revoked, and expires.
+//! Staging never installs anything: only `ConfirmRotation`, signed by the
+//! staged tree, does. Every confirmed rotation moves the epoch, which
+//! invalidates every stage signature of the previous tree.
 //!
 //! The signature comes from the current tree, usually its reserved leaf 63.
 //! The new tree is only *staged*: the current tree stays installed and keeps
@@ -33,7 +41,7 @@ use super::{authorize, check_state, check_wallet, create_owned_pda, split_auth, 
 use crate::{
     emit,
     error::VaultError,
-    pda_seeds,
+    pda_seeds, policy,
     state::{Pending, VaultState, PENDING_LEN},
     tag, PENDING_SEED,
 };
@@ -61,7 +69,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     let ok = authorize(program_id, accounts, state, tag::ROTATE_ROOT, &auth, &body, Tree::Current)?;
     check_wallet(wallet, &ok)?;
 
-    let next_epoch = {
+    let (next_epoch, spent_after) = {
         let mut state_view = *state;
         let mut data = state_view.try_borrow_mut()?;
         check_state(program_id, state, &data)?;
@@ -69,7 +77,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
         if st.root() == new_root && st.pub_seed() == new_pub_seed {
             return Err(VaultError::InvalidRotation.into());
         }
-        st.epoch().checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?
+        (st.epoch().checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?, st.spent())
     };
 
     let (pending_pda, bump) = Address::find_program_address(&pda_seeds(PENDING_SEED, &ok.vault_id), program_id);
@@ -80,6 +88,8 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
         create_owned_pda(program_id, pending, wallet, &ok, PENDING_SEED, bump, PENDING_LEN)?;
     } else if pending.data_len() != PENDING_LEN {
         return Err(VaultError::InvalidPendingRotation.into());
+    } else if !policy::may_replace_pending(auth.leaf, spent_after) {
+        return Err(VaultError::RotationAlreadyPending.into());
     }
 
     let mut pending_view = *pending;

@@ -35,7 +35,7 @@ fuzz_target!(|data: &[u8]| {
         let now = u64::from_le_bytes(rest[12..20].try_into().unwrap());
         let spent = u64::from_le_bytes(rest[20..28].try_into().unwrap());
         let mask = u64::from_le_bytes(rest[28..36].try_into().unwrap());
-        let _ = policy::check_expiry(tag, expiry, || now);
+        let _ = policy::check_expiry(tag, leaf, expiry, || now);
         if policy::check_leaf(tag, leaf).is_ok() && policy::check_unspent(spent, leaf).is_ok() {
             let after = policy::spend(spent, leaf);
             assert_eq!(after & spent, spent);
@@ -58,9 +58,17 @@ fuzz_target!(|data: &[u8]| {
             }
             Err(_) => {}
         }
-        // I5: RotateRoot needs an expiry since protocol v4.
-        if expiry == 0 && policy::check_expiry(tag, 0, || now).is_ok() {
-            assert!(tag == pq_wallet::tag::CONFIRM_ROTATION || tag == pq_wallet::tag::REVOKE_LEAVES);
+        // I5: only ConfirmRotation, RevokeLeaves and a leaf-63 RotateRoot omit
+        // the expiry; I7: a leaf-63 stage replaces a pending rotation only last.
+        if policy::check_expiry(tag, leaf, 0, || now).is_ok() {
+            assert!(
+                tag == pq_wallet::tag::CONFIRM_ROTATION
+                    || tag == pq_wallet::tag::REVOKE_LEAVES
+                    || (tag == pq_wallet::tag::ROTATE_ROOT && leaf == policy::ROTATION_LEAF)
+            );
+        }
+        if leaf == policy::ROTATION_LEAF && policy::may_replace_pending(leaf, policy::spend(spent, leaf)) {
+            assert_eq!(policy::spend(spent, leaf), u64::MAX);
         }
     }
 });

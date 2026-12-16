@@ -38,8 +38,8 @@ pub enum VaultError {
     GuardianSignatureMissing = 14,
     /// The guardian may not be the wallet PDA, the state PDA or the program.
     InvalidGuardian = 15,
-    /// Only `ConfirmRotation` and `RevokeLeaves` may be signed without an
-    /// expiry slot (protocol v3, SR-10; `RotateRoot` needs one since v4).
+    /// Only `ConfirmRotation`, `RevokeLeaves` and a leaf-63 `RotateRoot` may
+    /// be signed without an expiry slot (protocol v3, SR-10; v4).
     ExpiryRequired = 16,
     /// The expiry slot is more than `MAX_EXPIRY_HORIZON_SLOTS` ahead.
     ExpiryTooFar = 17,
@@ -64,6 +64,9 @@ pub enum VaultError {
     InvalidEscapeDelay = 26,
     /// The escape-policy account is missing, malformed or not this wallet's.
     InvalidEscapePolicy = 27,
+    /// A leaf-63 `RotateRoot` may not replace a pending rotation while other
+    /// leaves are unspent: restage from another leaf (protocol v4).
+    RotationAlreadyPending = 28,
 }
 
 impl From<VaultError> for ProgramError {

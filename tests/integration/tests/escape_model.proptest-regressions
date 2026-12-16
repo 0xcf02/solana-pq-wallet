@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 401021adb86140e5e8493e896a9919bbd6fb78fd4722c78d79d4167e3fef9517 # shrinks to ops = [OptIn(86400), Escape, OptIn(86400)]
 cc 4eb6e491d475be2832f196e516c55d9b9c5451a8c69160e80b138a4ce7e229e2 # shrinks to ops = [OptIn(86400), SwitchGuardian(1), Escape]
+cc be4a2341b687518367e01f0831ce1921d7581c699c7ed20cf13399bf3f31efc3 # shrinks to ops = [OptIn(86400), Escape, Wait(86400), Escape, OptIn(86400)]

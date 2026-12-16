@@ -2,9 +2,11 @@
 //! bounded expiry (SR-10), on-chain leaf revocation (gap 9), two-phase
 //! rotation with proof of possession (SR-11), the timelocked guardian escape
 //! (gap 10), version dispatch for v2 state (SR-26) and key-management events
-//! (SR-47); and for the protocol v4 changes (v0.5.0): `RotateRoot` needs an
-//! expiry, the guardian escape is opt-in with a per-wallet delay counted in
-//! cluster seconds, and a v3 escape timer does not survive the upgrade.
+//! (SR-47); and for the protocol v4 changes (v0.5.0): a leaf-63 stage keeps
+//! expiry 0 but can no longer replace a pending rotation, a stage on any other
+//! leaf needs an expiry, the guardian escape is opt-in with a per-wallet delay
+//! counted in cluster seconds, and a v3 escape timer does not survive the
+//! upgrade.
 //! Each test fails if its fix is reverted.
 
 use pq_wallet_tests::*;
@@ -39,10 +41,10 @@ fn expiry_is_mandatory_and_bounded_off_rotation() {
     // Revocation (and confirmation) may still use expiry 0.
     send(&mut svm, &payer, &[vault.revoke_leaves_ix(1, 0, 1 << 2)]).unwrap();
     assert_eq!(read_state(&svm, &vault.state).spent, 0b111);
-    // Protocol v4: a rotation stage needs an expiry too.
-    let (stage, _) = vault.rotate_root_ix(63, 0);
+    // Protocol v4: a stage on a spare leaf needs an expiry; leaf 63 does not.
+    let (stage, _) = vault.rotate_root_ix(62, 0);
     assert_custom(send(&mut svm, &payer, &[stage]), err::EXPIRY_REQUIRED);
-    let (stage, _) = vault.rotate_root_ix(63, EXP);
+    let (stage, _) = vault.rotate_root_ix(63, 0);
     send(&mut svm, &payer, &[stage]).unwrap();
 }
 
@@ -375,59 +377,92 @@ fn execute_accepts_sixteen_accounts_and_rejects_seventeen() {
 }
 
 /// Item 8 of the second review: what a third party can do with a rotation
-/// signature that was published but never landed. A stage is landable until
-/// its expiry (protocol v4; before v4, a stage on leaf 63 had no expiry and
-/// that leaf cannot be revoked, so it stayed landable for the whole epoch),
-/// and while it is landable it overwrites the pending rotation: the last stage
-/// to land wins. It cannot install anything: only a confirmation signed by the
-/// staged tree does. A published confirmation can only complete the exact
-/// rotation it was signed for.
+/// signature that was published but never landed.
+///
+/// Protocol v3: the last stage to land replaced the pending one, and a stage
+/// on leaf 63 (which cannot be revoked) had no expiry, so a leaked leaf-63
+/// stage could replace the owner's staged rotation at any time in the epoch.
+/// Protocol v4: a leaf-63 stage keeps expiry 0 (identical bytes on every
+/// device) but never replaces a pending rotation unless 63 is the last leaf;
+/// a stage on any other leaf needs an expiry and can be revoked. Staging
+/// never installs anything: only a confirmation signed by the staged tree
+/// does, and a published confirmation completes only the rotation it signs.
 #[test]
-fn a_stale_stage_can_overwrite_a_pending_rotation_only_until_it_expires() {
+fn a_leaked_leaf_63_stage_cannot_replace_a_pending_rotation() {
     let (mut svm, payer) = setup();
     let mut vault = init_vault(&mut svm, &payer, 40);
     let next = pq_wallet_tests::pq_xmss::signer::XmssKeypair::from_master_seed(&vault.master, 1, PROGRAM_ID.as_array());
-    // A buggy client signs a stage of a wrong tree on leaf 63 with a short
-    // expiry; the transaction is dropped, but the bytes are public.
+    // A buggy client signs a leaf-63 stage of a wrong tree; it never lands,
+    // but its bytes are public and carry no expiry.
     let bogus = [0x42u8; pq_wallet_tests::pq_xmss::N];
-    let short = exp_in(&svm, 150);
-    let leaked = vault.stage_tree_ix(63, short, &bogus, &next.pub_seed);
+    let leaked = vault.stage_tree_ix(63, 0, &bogus, &next.pub_seed);
     // The owner stages the right tree from a spare leaf.
     let (good, next) = vault.rotate_root_ix(62, EXP);
     send(&mut svm, &payer, &[good.clone()]).unwrap();
-    // Inside its expiry, anyone can land the leaked stage: it overwrites the
-    // pending tree (this is the exposure, documented in the whitepaper), so
-    // the owner's confirmation now fails and nothing was installed.
-    send(&mut svm, &payer, &[leaked.clone()]).unwrap();
-    assert_custom(send(&mut svm, &payer, &[vault.confirm_rotation_ix(&next, 0, 0)]), err::INVALID_SIGNATURE);
-    assert_eq!(read_state(&svm, &vault.state).epoch, 0);
-    // The leaked stage burned leaf 63 when it landed: it cannot land twice.
-    assert_custom(send(&mut svm, &payer, &[leaked]), err::LEAF_ALREADY_SPENT);
-    // The owner restages from the other spare leaf and confirms.
-    let (again, next) = vault.rotate_root_ix(61, EXP);
-    send(&mut svm, &payer, &[again]).unwrap();
-    // A second leaked stage (leaf 60) is landable only until its expiry.
-    let leaked2 = vault.stage_tree_ix(60, exp_in(&svm, 150), &bogus, &next.pub_seed);
-    svm.warp_to_slot(slot(&svm) + 151);
-    assert_custom(send(&mut svm, &payer, &[leaked2.clone()]), err::SIGNATURE_EXPIRED);
-    // A confirmation of the right tree, published but not landed, can only
-    // complete this very rotation.
+    // v3 let anyone replace it with the leaked stage; v4 refuses.
+    assert_custom(send(&mut svm, &payer, &[leaked.clone()]), err::ROTATION_ALREADY_PENDING);
     let confirm = vault.confirm_rotation_ix(&next, 0, 0);
     send(&mut svm, &payer, &[confirm.clone()]).unwrap();
     vault.keys = next;
     assert_eq!(read_state(&svm, &vault.state).epoch, 1);
     // After the rotation every stage and confirmation of epoch 0 is dead.
+    assert_custom(send(&mut svm, &payer, &[leaked]), err::INVALID_SIGNATURE);
     assert_custom(send(&mut svm, &payer, &[confirm]), err::INVALID_PENDING_ROTATION);
     assert_custom(send(&mut svm, &payer, &[good]), err::INVALID_SIGNATURE);
 }
 
-/// Item 8: a stage with expiry 0 (accepted by protocol v3) is refused, so a
-/// leaked stage can never stay landable for a whole epoch.
+/// Item 8: what remains. With nothing staged, a leaked leaf-63 stage can still
+/// stage the tree it names (once: it burns leaf 63). If that tree is wrong,
+/// the owner's confirmation fails and the owner restages from a spare leaf; a
+/// leaked spare-leaf stage replaces a pending rotation only until its expiry.
 #[test]
-fn a_rotation_stage_without_expiry_is_refused() {
+fn what_a_leaked_stage_can_still_do_is_bounded() {
     let (mut svm, payer) = setup();
-    let vault = init_vault(&mut svm, &payer, 41);
-    for leaf in [63u32, 62, 0] {
+    let mut vault = init_vault(&mut svm, &payer, 41);
+    let next = pq_wallet_tests::pq_xmss::signer::XmssKeypair::from_master_seed(&vault.master, 1, PROGRAM_ID.as_array());
+    let bogus = [0x42u8; pq_wallet_tests::pq_xmss::N];
+    // Nothing staged: the leaked leaf-63 stage lands and stages its tree.
+    send(&mut svm, &payer, &[vault.stage_tree_ix(63, 0, &bogus, &next.pub_seed)]).unwrap();
+    assert_custom(send(&mut svm, &payer, &[vault.confirm_rotation_ix(&next, 0, 0)]), err::INVALID_SIGNATURE);
+    assert_eq!(read_state(&svm, &vault.state).epoch, 0, "nothing was installed");
+    // A leaked spare-leaf stage (leaf 60) is landable only until its expiry.
+    let leaked = vault.stage_tree_ix(60, exp_in(&svm, 150), &bogus, &next.pub_seed);
+    // The owner restages the right tree from a spare leaf (replaces the bogus one).
+    let (again, next) = vault.rotate_root_ix(62, EXP);
+    send(&mut svm, &payer, &[again]).unwrap();
+    svm.warp_to_slot(slot(&svm) + 151);
+    assert_custom(send(&mut svm, &payer, &[leaked]), err::SIGNATURE_EXPIRED);
+    send(&mut svm, &payer, &[vault.confirm_rotation_ix(&next, 0, 0)]).unwrap();
+    vault.keys = next;
+    assert_eq!(read_state(&svm, &vault.state).epoch, 1);
+}
+
+/// Invariant I3 under I7: when every other leaf is spent, leaf 63 may replace
+/// a wrong pending rotation, so a tree is never left without a successor.
+#[test]
+fn leaf_63_replaces_a_wrong_pending_rotation_when_it_is_the_last_leaf() {
+    let (mut svm, payer) = setup();
+    let mut vault = init_vault(&mut svm, &payer, 42);
+    let next = pq_wallet_tests::pq_xmss::signer::XmssKeypair::from_master_seed(&vault.master, 1, PROGRAM_ID.as_array());
+    let bogus = [0x42u8; pq_wallet_tests::pq_xmss::N];
+    send(&mut svm, &payer, &[vault.stage_tree_ix(62, EXP, &bogus, &next.pub_seed)]).unwrap();
+    // Burn leaves 0..=61 (62 is spent by the stage).
+    send(&mut svm, &payer, &[vault.revoke_leaves_ix(0, EXP, (1u64 << 62) - 1)]).unwrap();
+    assert_eq!(read_state(&svm, &vault.state).spent, u64::MAX >> 1);
+    let (stage, next) = vault.rotate_root_ix(63, 0);
+    send(&mut svm, &payer, &[stage]).unwrap();
+    send(&mut svm, &payer, &[vault.confirm_rotation_ix(&next, 0, 0)]).unwrap();
+    vault.keys = next;
+    assert_eq!(read_state(&svm, &vault.state).epoch, 1);
+}
+
+/// Item 8: a stage on any leaf but 63 without an expiry is refused (v3
+/// accepted it, and it stayed landable for the whole epoch).
+#[test]
+fn a_spare_leaf_stage_without_expiry_is_refused() {
+    let (mut svm, payer) = setup();
+    let vault = init_vault(&mut svm, &payer, 43);
+    for leaf in [62u32, 61, 0] {
         let (stage, _) = vault.rotate_root_ix(leaf, 0);
         assert_custom(send(&mut svm, &payer, &[stage]), err::EXPIRY_REQUIRED);
     }

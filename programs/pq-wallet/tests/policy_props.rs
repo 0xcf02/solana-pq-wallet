@@ -125,18 +125,21 @@ proptest! {
         }
     }
 
-    /// I5: expiry is mandatory except for ConfirmRotation and RevokeLeaves
-    /// (RotateRoot needs one since v4), and bounded by the horizon.
+    /// I5: expiry is mandatory except for ConfirmRotation, RevokeLeaves and a
+    /// leaf-63 RotateRoot (any other RotateRoot needs one since v4), and
+    /// bounded by the horizon.
     #[test]
-    fn expiry_rules(t in 0usize..TAGS.len(), expiry in any::<u64>(), now in 0u64..u64::MAX / 2) {
+    fn expiry_rules(t in 0usize..TAGS.len(), leaf in 0u32..64, expiry in any::<u64>(), now in 0u64..u64::MAX / 2) {
         let action_tag = TAGS[t];
-        let res = policy::check_expiry(action_tag, expiry, || now);
+        let res = policy::check_expiry(action_tag, leaf, expiry, || now);
         if expiry == 0 {
-            prop_assert_eq!(res.is_ok(), policy::allows_no_expiry(action_tag));
+            prop_assert_eq!(res.is_ok(), policy::allows_no_expiry(action_tag, leaf));
             prop_assert_eq!(
                 res.is_ok(),
-                action_tag == tag::CONFIRM_ROTATION || action_tag == tag::REVOKE_LEAVES,
-                "only confirmation and revocation may omit the expiry"
+                action_tag == tag::CONFIRM_ROTATION
+                    || action_tag == tag::REVOKE_LEAVES
+                    || (action_tag == tag::ROTATE_ROOT && leaf == ROTATION_LEAF),
+                "only confirmation, revocation and a leaf-63 stage may omit the expiry"
             );
         } else if now > expiry {
             prop_assert_eq!(res, Err(VaultError::SignatureExpired));
@@ -175,6 +178,19 @@ proptest! {
             policy::escape_step(true, Some(delay % MIN_ESCAPE_DELAY_SECS), armed, now),
             Err(VaultError::EscapeDisabled)
         );
+    }
+
+    /// I7: a leaf-63 stage replaces a pending rotation only when every other
+    /// leaf is spent; any other leaf may replace one.
+    #[test]
+    fn leaf_63_never_replaces_a_pending_rotation_early(leaf in 0u32..64, spent in any::<u64>()) {
+        let after = policy::spend(spent, leaf);
+        let ok = policy::may_replace_pending(leaf, after);
+        if leaf == ROTATION_LEAF {
+            prop_assert_eq!(ok, after == u64::MAX);
+        } else {
+            prop_assert!(ok);
+        }
     }
 
     /// I6: `SetEscapeDelay` accepts exactly 0 or `[1 day, 365 days]`.

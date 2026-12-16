@@ -28,9 +28,17 @@ PY
   cp "$BAK" "$file"
 }
 run "SR-10 expiry 0 allowed for every action" $P/policy.rs \
-  'matches!(action_tag, tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)' 'true'
-run "v4 RotateRoot may omit the expiry again (stale stage landable all epoch)" $P/policy.rs \
-  'matches!(action_tag, tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)' 'matches!(action_tag, tag::ROTATE_ROOT | tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)'
+  '        _ => false,
+    }
+}' '        _ => true,
+    }
+}'
+run "v4 a spare-leaf RotateRoot may omit the expiry" $P/policy.rs \
+  'tag::ROTATE_ROOT => leaf == ROTATION_LEAF,' 'tag::ROTATE_ROOT => true,'
+run "v4 a leaf-63 stage may replace a pending rotation (v3 behavior)" $P/policy.rs \
+  'leaf != ROTATION_LEAF || spent_after == u64::MAX' 'true'
+run "v4 leaf 63 never replaces a pending rotation, even as the last leaf (breaks I3)" $P/policy.rs \
+  'leaf != ROTATION_LEAF || spent_after == u64::MAX' 'leaf != ROTATION_LEAF'
 run "revocation may set the rotation leaf" $P/policy.rs \
   'if mask == 0 || mask & ROTATION_BIT != 0 {' 'if mask == 0 {'
 run "SR-11 confirm authenticated by the current tree (no proof of possession)" $P/instructions/confirm_rotation.rs \

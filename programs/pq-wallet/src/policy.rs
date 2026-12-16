@@ -12,10 +12,14 @@
 //!   it, so every tree keeps a path to a successor tree.
 //! * I4. Rotation (`ConfirmRotation`) is the only reset of the bitmask, and
 //!   the new bitmask has exactly the confirming leaf set.
-//! * I5. Every action except `ConfirmRotation` and `RevokeLeaves` carries a
-//!   nonzero expiry no further than `MAX_EXPIRY_HORIZON_SLOTS` ahead of the
-//!   slot it lands in (protocol v4 adds `RotateRoot` to the actions that
-//!   need one).
+//! * I5. Every action carries a nonzero expiry no further than
+//!   `MAX_EXPIRY_HORIZON_SLOTS` ahead of the slot it lands in, except
+//!   `ConfirmRotation`, `RevokeLeaves` and a `RotateRoot` signed by leaf 63
+//!   (protocol v4: a `RotateRoot` on any other leaf needs one).
+//! * I7. A `RotateRoot` signed by leaf 63 never replaces a pending rotation,
+//!   unless leaf 63 is the last unspent leaf of the tree (so I3 still holds).
+//!   A leaked leaf-63 stage, which cannot be revoked and has no expiry, can
+//!   therefore never overwrite a rotation the owner staged.
 //! * I6. A guardian escape is possible only on a wallet whose owner and
 //!   guardian opted in with `SetEscapeDelay` for the current guardian, and it
 //!   completes no earlier than that delay, in seconds of the cluster clock,
@@ -46,13 +50,29 @@ pub const MAX_ESCAPE_DELAY_SECS: u64 = 31_536_000;
 /// * `ConfirmRotation` can only install the tree that is staged right now,
 ///   over the current root it names, under the next epoch. Once it or any
 ///   other confirmation lands, it can never verify again.
+/// * `RotateRoot` on leaf 63: without an expiry its digest depends only on
+///   the seed, the tree and the leaf, so every retry on every device signs
+///   byte-identical bytes and leaf 63 never carries two messages. It cannot
+///   replace a pending rotation (I7), so landing it late can at most stage
+///   the tree it names when nothing is staged.
 ///
-/// `RotateRoot` needs an expiry since v4. Its signature, usually on leaf 63
-/// (which cannot be revoked), overwrites a pending rotation whenever it lands
-/// in the same epoch, so a stage that never landed must stop being landable.
+/// A `RotateRoot` on any other leaf needs an expiry since v4: it may replace
+/// a pending rotation (that is how a wrong stage is corrected), so a leaked,
+/// unlanded one must stop being landable; it can also be revoked.
 #[inline(always)]
-pub const fn allows_no_expiry(action_tag: u8) -> bool {
-    matches!(action_tag, tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)
+pub const fn allows_no_expiry(action_tag: u8, leaf: u32) -> bool {
+    match action_tag {
+        tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES => true,
+        tag::ROTATE_ROOT => leaf == ROTATION_LEAF,
+        _ => false,
+    }
+}
+
+/// I7: whether a `RotateRoot` signed by `leaf` may replace an existing
+/// pending rotation. `spent_after` is the bitmask with `leaf` already burned.
+#[inline(always)]
+pub const fn may_replace_pending(leaf: u32, spent_after: u64) -> bool {
+    leaf != ROTATION_LEAF || spent_after == u64::MAX
 }
 
 /// Leaf range and the rotation reserve (I3).
@@ -70,9 +90,9 @@ pub fn check_leaf(action_tag: u8, leaf: u32) -> Result<(), VaultError> {
 /// Expiry rules (I5). `now` is only read when `expiry != 0`, so callers can
 /// pass a lazily read clock.
 #[inline(always)]
-pub fn check_expiry(action_tag: u8, expiry: u64, now: impl FnOnce() -> u64) -> Result<(), VaultError> {
+pub fn check_expiry(action_tag: u8, leaf: u32, expiry: u64, now: impl FnOnce() -> u64) -> Result<(), VaultError> {
     if expiry == 0 {
-        return if allows_no_expiry(action_tag) { Ok(()) } else { Err(VaultError::ExpiryRequired) };
+        return if allows_no_expiry(action_tag, leaf) { Ok(()) } else { Err(VaultError::ExpiryRequired) };
     }
     let now = now();
     if now > expiry {
@@ -178,19 +198,29 @@ mod tests {
 
     #[test]
     fn expiry_rules() {
-        assert_eq!(check_expiry(tag::TRANSFER_SOL, 0, || 5), Err(VaultError::ExpiryRequired));
-        assert_eq!(check_expiry(tag::ROTATE_ROOT, 0, || 5), Err(VaultError::ExpiryRequired));
-        assert_eq!(check_expiry(tag::SET_ESCAPE_DELAY, 0, || 5), Err(VaultError::ExpiryRequired));
-        assert_eq!(check_expiry(tag::CONFIRM_ROTATION, 0, || unreachable!()), Ok(()));
-        assert_eq!(check_expiry(tag::REVOKE_LEAVES, 0, || unreachable!()), Ok(()));
-        assert_eq!(check_expiry(tag::TRANSFER_SOL, 10, || 11), Err(VaultError::SignatureExpired));
-        assert_eq!(check_expiry(tag::TRANSFER_SOL, 10, || 10), Ok(()));
-        assert_eq!(check_expiry(tag::TRANSFER_SOL, u64::MAX, || 10), Err(VaultError::ExpiryTooFar));
-        assert_eq!(check_expiry(tag::TRANSFER_SOL, 10 + MAX_EXPIRY_HORIZON_SLOTS, || 10), Ok(()));
+        const L: u32 = 5;
+        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 0, || 5), Err(VaultError::ExpiryRequired));
+        assert_eq!(check_expiry(tag::ROTATE_ROOT, ROTATION_LEAF, 0, || unreachable!()), Ok(()));
+        assert_eq!(check_expiry(tag::ROTATE_ROOT, 62, 0, || 5), Err(VaultError::ExpiryRequired));
+        assert_eq!(check_expiry(tag::SET_ESCAPE_DELAY, L, 0, || 5), Err(VaultError::ExpiryRequired));
+        assert_eq!(check_expiry(tag::CONFIRM_ROTATION, L, 0, || unreachable!()), Ok(()));
+        assert_eq!(check_expiry(tag::REVOKE_LEAVES, L, 0, || unreachable!()), Ok(()));
+        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 10, || 11), Err(VaultError::SignatureExpired));
+        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 10, || 10), Ok(()));
+        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, u64::MAX, || 10), Err(VaultError::ExpiryTooFar));
+        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 10 + MAX_EXPIRY_HORIZON_SLOTS, || 10), Ok(()));
         assert_eq!(
-            check_expiry(tag::TRANSFER_SOL, 11 + MAX_EXPIRY_HORIZON_SLOTS, || 10),
+            check_expiry(tag::TRANSFER_SOL, L, 11 + MAX_EXPIRY_HORIZON_SLOTS, || 10),
             Err(VaultError::ExpiryTooFar)
         );
+    }
+
+    #[test]
+    fn leaf_63_replaces_a_pending_rotation_only_as_the_last_leaf() {
+        assert!(may_replace_pending(62, 1 << 62));
+        assert!(!may_replace_pending(ROTATION_LEAF, ROTATION_BIT));
+        assert!(!may_replace_pending(ROTATION_LEAF, u64::MAX ^ 1));
+        assert!(may_replace_pending(ROTATION_LEAF, u64::MAX));
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub mod err {
     pub const ESCAPE_DISABLED: u32 = 25;
     pub const INVALID_ESCAPE_DELAY: u32 = 26;
     pub const INVALID_ESCAPE_POLICY: u32 = 27;
+    pub const ROTATION_ALREADY_PENDING: u32 = 28;
 }
 
 /// File name of the program build under test (`--features n24` selects the
