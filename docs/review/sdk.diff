@@ -1,9 +1,9 @@
 diff --git a/packages/sdk/scripts/escape-watch.ts b/packages/sdk/scripts/escape-watch.ts
 new file mode 100644
-index 0000000..44eb659
+index 0000000..ec64d08
 --- /dev/null
 +++ b/packages/sdk/scripts/escape-watch.ts
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,125 @@
 +/**
 + * Guardian-escape watcher (protocol v4, second review item 7).
 + *
@@ -23,20 +23,22 @@ index 0000000..44eb659
 + *   RPC_URL=https://api.devnet.solana.com \
 + *   WEBHOOK_URL=https://hooks.example/alert   # optional: JSON POST {severity, message, signature}
 + *   INTERVAL_SECS=60                          # poll interval
-+ *   ONCE=1                                    # one pass; exit code 2 if a critical alert was found
++ *   ONCE=1                                    # one pass; exit code 2 if a critical alert was found, 1 if the RPC failed
++ *   RPC_PACE_MS=0                             # pause between transaction reads (public RPCs rate-limit getTransaction)
 + *   npm run escape-watch -w packages/sdk
 + *
 + * `WALLETS` takes wallet (PDA) addresses or state addresses; the state account
 + * is found from the wallet's on-chain state by trying both.
 + */
 +import { Connection, PublicKey } from '@solana/web3.js';
-+import { checkWalletAlerts, decodeState, findStatePda, findWalletPda, PROGRAM_ID, type WalletAlert } from '../src/index.js';
++import { checkWalletAlerts, decodeState, findStatePda, findWalletPda, MAX_SUPPORTED_TX_VERSION, PROGRAM_ID, type WalletAlert } from '../src/index.js';
 +
 +const rpc = process.env.RPC_URL ?? 'https://api.devnet.solana.com';
 +const programId = new PublicKey(process.env.PROGRAM_ID ?? PROGRAM_ID.toBase58());
 +const webhook = process.env.WEBHOOK_URL;
 +const intervalMs = Number(process.env.INTERVAL_SECS ?? 60) * 1000;
 +const once = process.env.ONCE === '1';
++const paceMs = Number(process.env.RPC_PACE_MS ?? 0);
 +const inputs = (process.env.WALLETS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 +if (inputs.length === 0) {
 +  console.error('WALLETS is required: a comma-separated list of PQ wallet (or state) addresses');
@@ -55,7 +57,7 @@ index 0000000..44eb659
 +  // A wallet PDA is system-owned: find its state through the transactions that touched it.
 +  const sigs = await connection.getSignaturesForAddress(addr, { limit: 25 });
 +  for (const s of sigs) {
-+    const tx = await connection.getTransaction(s.signature, { maxSupportedTransactionVersion: 0 });
++    const tx = await connection.getTransaction(s.signature, { maxSupportedTransactionVersion: MAX_SUPPORTED_TX_VERSION });
 +    const keys = tx?.transaction.message.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses ?? undefined });
 +    for (let i = 0; keys && i < keys.length; i++) {
 +      const k = keys.get(i)!;
@@ -95,7 +97,17 @@ index 0000000..44eb659
 +    for (const t of targets) {
 +      const key = t.state.toBase58();
 +      // First pass looks at the last 100 transactions; later passes only at new ones.
-+      const { alerts, newest } = await checkWalletAlerts(connection, { programId, ...t, until: cursors.get(key) });
++      let result: Awaited<ReturnType<typeof checkWalletAlerts>>;
++      try {
++        result = await checkWalletAlerts(connection, { programId, ...t, until: cursors.get(key), paceMs });
++      } catch (e) {
++        // One pass failing (a rate limit, a node behind) must not stop the
++        // watcher: the cursor stays where it was, so the next pass rereads.
++        if (once) throw e;
++        await notify({ severity: 'warn', message: `watcher could not read ${t.wallet.toBase58()} this pass, retrying: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`, signature: null, event: null });
++        continue;
++      }
++      const { alerts, newest } = result;
 +      cursors.set(key, newest);
 +      for (const a of alerts) {
 +        if (a.signature === null) {
@@ -119,10 +131,10 @@ index 0000000..44eb659
 +});
 diff --git a/packages/sdk/scripts/pq-governance-devnet.ts b/packages/sdk/scripts/pq-governance-devnet.ts
 new file mode 100644
-index 0000000..3b98272
+index 0000000..061af66
 --- /dev/null
 +++ b/packages/sdk/scripts/pq-governance-devnet.ts
-@@ -0,0 +1,648 @@
+@@ -0,0 +1,718 @@
 +// SPDX-License-Identifier: BUSL-1.1
 +// Copyright (c) 2026 0xcf02. Licensed under the Business Source License 1.1
 +// (see LICENSE-BSL at the repository root). Change Date: 2030-12-16.
@@ -209,6 +221,7 @@ index 0000000..3b98272
 +  randomBytes,
 +  sha256v,
 +  squadsMultisigPda,
++  STATE_VERSION,
 +  squadsVaultPda,
 +  SQUADS_V4_PROGRAM_ID,
 +  toHex,
@@ -653,6 +666,12 @@ index 0000000..3b98272
 +  await selfUpgrade('Upgrade rehearsal (signed under the candidate)', program, gov, b2, sha, candidate.length);
 +  await sleep(3_000);
 +  // The candidate still authorizes ordinary PQ actions of the governance wallet.
++  // The wallet PDA starts empty: fund it above the rent-exempt minimum first,
++  // or the 1-lamport transfer fails for lack of funds, not for the program.
++  record(
++    'Upgrade rehearsal: fund the governance wallet PDA (plain transfer)',
++    await sendPlain([SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: wallet.address, lamports: 1_000_000 })]),
++  );
 +  record(
 +    'Upgrade rehearsal: PQ + guardian transfer under the candidate',
 +    await client.transferSol(payer.publicKey, 1n),
@@ -699,6 +718,68 @@ index 0000000..3b98272
 +  const buffer = await writeBuffer(elf, wallet.address);
 +  await selfUpgrade('PqV5 upgrade', program, gov, buffer, sha, elf.length);
 +  writeEvidence({ lastUpgrade: { fromElfSha256: live.sha, toElfSha256: sha, ranAt: new Date().toISOString(), evidence: [...evidence] } });
++  await recordDeployment();
++}
++
++/**
++ * Rewrite docs/deployment.json from the last upgrade's evidence and the chain
++ * (read-only): the ELF must be the one the evidence names and the one
++ * ProgramData serves; the extension is the capacity the chain shows minus the
++ * capacity the previous record implies.
++ */
++async function recordDeployment() {
++  const program = LIVE_PROGRAM;
++  const { elf, sha } = loadElf();
++  const depPath = resolve(here, '../../../docs/deployment.json');
++  const prev = JSON.parse(readFileSync(depPath, 'utf8')) as Record<string, unknown> & {
++    elfSha256: string;
++    elfBytes: number;
++    extendBytes?: number;
++    deployTx: string;
++    governance?: Record<string, unknown>;
++  };
++  if (prev.elfSha256 === sha) throw new Error(`docs/deployment.json already records ${sha.slice(0, 8)}`);
++  const last = (JSON.parse(readFileSync(evidencePath, 'utf8')) as {
++    lastUpgrade?: { fromElfSha256: string; toElfSha256: string; ranAt: string; evidence: Evidence[] };
++  }).lastUpgrade;
++  if (!last || last.toElfSha256 !== sha || last.fromElfSha256 !== prev.elfSha256) {
++    throw new Error(`lastUpgrade in ${evidencePath} is not ${prev.elfSha256.slice(0, 8)} -> ${sha.slice(0, 8)}`);
++  }
++  const onChain = await deployedSha(program, elf.length);
++  if (onChain !== sha) throw new Error(`${program.toBase58()} serves ${onChain}, not ${sha}`);
++  const upgradeTx = last.evidence.find((e) => /self-upgrade/.test(e.step))?.signature;
++  if (!upgradeTx) throw new Error('lastUpgrade has no self-upgrade transaction');
++  const extendTx = last.evidence.find((e) => /ExtendProgram/.test(e.step))?.signature;
++  const g = await fetchProgramGovernance(conn, program);
++  // The extension is read from the ExtendProgram instruction itself (u32 tag 6, u32 bytes).
++  let extendBytes = 0;
++  if (extendTx) {
++    const tx = await rpcRetry(() => conn.getTransaction(extendTx, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 }));
++    const keys = tx?.transaction.message.staticAccountKeys ?? [];
++    const ix = tx?.transaction.message.compiledInstructions.find((i) => keys[i.programIdIndex]?.equals(LOADER_V3_ID));
++    const d = ix ? Buffer.from(ix.data) : null;
++    if (!d || d.length < 8 || d.readUInt32LE(0) !== 6) throw new Error(`${extendTx} is not an ExtendProgram`);
++    extendBytes = d.readUInt32LE(4);
++  }
++  if ((await capacity(program)) < elf.length) throw new Error('ProgramData cannot hold the ELF');
++  const pkg = JSON.parse(readFileSync(resolve(here, '../package.json'), 'utf8')) as { version: string };
++  const rest: Record<string, unknown> = { ...prev };
++  for (const k of ['extendTx', 'extendBytes', 'previousBuild', 'governance']) delete rest[k];
++  const next = {
++    ...rest,
++    release: `v${pkg.version}`,
++    protocol: STATE_VERSION,
++    upgradeAuthority: g.authority?.toBase58() ?? null,
++    elfBytes: elf.length,
++    elfSha256: sha,
++    deployTx: upgradeTx,
++    deployedAt: last.ranAt,
++    ...(extendTx ? { extendTx, extendBytes } : {}),
++    previousBuild: { elfSha256: prev.elfSha256, elfBytes: prev.elfBytes, deployTx: prev.deployTx },
++    governance: { ...prev.governance, lastUpgradeTx: upgradeTx, lastDeploySlot: g.lastDeploySlot.toString() },
++  };
++  writeFileSync(depPath, JSON.stringify(next, null, 2) + '\n');
++  console.log(`wrote ${depPath}: ${prev.elfSha256.slice(0, 8)} -> ${sha.slice(0, 8)}, extend ${extendBytes} B`);
 +}
 +
 +/** Fields of a Squads v4 `Multisig` account this hand-off depends on. */
@@ -760,6 +841,7 @@ index 0000000..3b98272
 +  rehearse,
 +  handoff,
 +  status,
++  'record-deployment': recordDeployment,
 +  'rehearse-upgrade': rehearseUpgrade,
 +  upgrade,
 +  'handoff-to-squads': handoffToSquads,
@@ -1943,10 +2025,10 @@ index 0c9bb8e..9dcfdc6 100644
  
    /**
 diff --git a/packages/sdk/src/history.ts b/packages/sdk/src/history.ts
-index eaff141..1512c7e 100644
+index eaff141..533d5b4 100644
 --- a/packages/sdk/src/history.ts
 +++ b/packages/sdk/src/history.ts
-@@ -11,9 +11,18 @@
+@@ -11,14 +11,24 @@
   *
   * `scanLeafExposures` rebuilds that record from the chain: it walks the
   * state PDA's transaction history for the current tree (failed
@@ -1968,7 +2050,13 @@ index eaff141..1512c7e 100644
   * because only the secret seed can produce values on the leaf's WOTS+
   * chains (`XmssKeypair.revealedDigits`). Any RPC failure aborts the scan,
   * so the client refuses to sign rather than trust a partial history.
-@@ -64,6 +73,9 @@ export interface HistoryScanOptions {
+  */
+ import { PublicKey, type Commitment, type Connection, type Finality, type VersionedTransactionResponse } from '@solana/web3.js';
++import { MAX_SUPPORTED_TX_VERSION } from './tx-format.js';
+ import { AUTH_HEADER_BYTES, LEAVES, RANDOMIZER_BYTES, SIG_BYTES, Tag } from './constants.js';
+ import { toHex } from './bytes.js';
+ import type { PendingIntent } from './leaf-tracker.js';
+@@ -64,6 +74,9 @@ export interface HistoryScanOptions {
  
  const SIG_OFFSET = 1 + 4 + 8 + RANDOMIZER_BYTES;
  
@@ -1978,7 +2066,7 @@ index eaff141..1512c7e 100644
  /**
   * Leaves of `wallet`'s tree `epoch` whose signatures are public on chain,
   * from the state PDA's history (newest first, back to the `RotateRoot` that
-@@ -83,7 +95,7 @@ export async function scanLeafExposures(
+@@ -83,7 +96,7 @@ export async function scanLeafExposures(
    const exposures: LeafExposure[] = [];
    let scanned = 0;
    let before: string | undefined;
@@ -1987,7 +2075,16 @@ index eaff141..1512c7e 100644
    let boundarySlot: number | null = null;
  
    for (;;) {
-@@ -109,7 +121,7 @@ export async function scanLeafExposures(
+@@ -99,7 +112,7 @@ export async function scanLeafExposures(
+       const batch = page.slice(i, i + concurrency).filter((s) => boundarySlot === null || s.slot >= boundarySlot);
+       const txs = await Promise.all(
+         batch.map((s) =>
+-          connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: 0 }).catch((e: unknown) => {
++          connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: MAX_SUPPORTED_TX_VERSION }).catch((e: unknown) => {
+             throw new HistoryScanError(`leaf history scan failed at ${s.signature}: ${e instanceof Error ? e.message : String(e)}`);
+           }),
+         ),
+@@ -109,7 +122,7 @@ export async function scanLeafExposures(
          if (!tx?.meta) throw new HistoryScanError(`leaf history scan: transaction ${info.signature} is not available from the RPC node`);
          scanned++;
          const found = examine(tx, info.signature, wallet, keys);
@@ -1996,7 +2093,7 @@ index eaff141..1512c7e 100644
          exposures.push(...found.exposures);
        }
      }
-@@ -125,9 +137,9 @@ function examine(
+@@ -125,9 +138,9 @@ function examine(
    signature: string,
    wallet: PqWallet,
    keys: ReturnType<PqWallet['keys']>,
@@ -2008,7 +2105,7 @@ index eaff141..1512c7e 100644
    const msg = tx.transaction.message;
    const accountKeys = msg.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses ?? undefined });
    const failed = tx.meta?.err !== null;
-@@ -136,15 +148,16 @@ function examine(
+@@ -136,15 +149,16 @@ function examine(
      if (!programId?.equals(wallet.programId)) continue;
      const data = Uint8Array.from(ci.data);
      const tag = data[0];
@@ -2032,7 +2129,7 @@ index eaff141..1512c7e 100644
      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
      const leaf = view.getUint32(1, true);
      if (leaf >= LEAVES) continue;
-@@ -158,8 +171,9 @@ function examine(
+@@ -158,8 +172,9 @@ function examine(
        slot: tx.slot,
        failed,
        expirySlot,
@@ -2043,7 +2140,7 @@ index eaff141..1512c7e 100644
            ? {
                tag,
                epoch: keys.epoch,
-@@ -176,5 +190,5 @@ function examine(
+@@ -176,5 +191,5 @@ function examine(
            : null,
      });
    }
@@ -2494,10 +2591,10 @@ index 4be7935..f2918a0 100644
 +}
 diff --git a/packages/sdk/src/monitor.ts b/packages/sdk/src/monitor.ts
 new file mode 100644
-index 0000000..5e1669e
+index 0000000..ba853ba
 --- /dev/null
 +++ b/packages/sdk/src/monitor.ts
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,204 @@
 +/**
 + * Wallet monitoring (protocol v4, second review item 7).
 + *
@@ -2524,6 +2621,7 @@ index 0000000..5e1669e
 +import { PublicKey, type Commitment, type Connection, type Finality } from '@solana/web3.js';
 +import { Buffer } from 'buffer';
 +import { decodeState } from './state.js';
++import { MAX_SUPPORTED_TX_VERSION } from './tx-format.js';
 +
 +export type EventSeverity = 'critical' | 'warn' | 'info';
 +
@@ -2662,7 +2760,16 @@ index 0000000..5e1669e
 + */
 +export async function checkWalletAlerts(
 +  connection: Connection,
-+  p: { programId: PublicKey; state: PublicKey; wallet: PublicKey; until?: string; limit?: number; commitment?: Commitment },
++  p: {
++    programId: PublicKey;
++    state: PublicKey;
++    wallet: PublicKey;
++    until?: string;
++    limit?: number;
++    commitment?: Commitment;
++    /** Pause between transaction reads, for RPC endpoints with a per-method rate limit. */
++    paceMs?: number;
++  },
 +): Promise<{ alerts: WalletAlert[]; newest: string | undefined }> {
 +  const commitment: Finality = p.commitment === 'finalized' ? 'finalized' : 'confirmed';
 +  const alerts: WalletAlert[] = [];
@@ -2683,7 +2790,8 @@ index 0000000..5e1669e
 +  const sigs = await connection.getSignaturesForAddress(p.state, { until: p.until, limit: p.limit ?? 100 }, commitment);
 +  for (const s of sigs) {
 +    if (s.err) continue;
-+    const tx = await connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: 0 });
++    if (p.paceMs) await new Promise((r) => setTimeout(r, p.paceMs));
++    const tx = await connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: MAX_SUPPORTED_TX_VERSION });
 +    for (const ev of parseWalletEvents(tx?.meta?.logMessages ?? [], p.programId)) {
 +      const a = alertFor(ev, p.wallet, s.signature);
 +      if (a) alerts.push(a);
@@ -3362,10 +3470,10 @@ index ee9993f..e5762a4 100644
  
 diff --git a/packages/sdk/src/tx-format.ts b/packages/sdk/src/tx-format.ts
 new file mode 100644
-index 0000000..8d8cb85
+index 0000000..c424f38
 --- /dev/null
 +++ b/packages/sdk/src/tx-format.ts
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,399 @@
 +/**
 + * Transaction formats (gap 6): legacy, v0 with address lookup tables, and v1
 + * (SIMD-0385, 4,096 bytes, no lookup tables).
@@ -3406,6 +3514,13 @@ index 0000000..8d8cb85
 +export const TX_LIMITS: Record<TxFormat, number> = { legacy: 1232, v0: 1232, v1: 4096 };
 +
 +export const V1_PREFIX = 0x81;
++
++/**
++ * `maxSupportedTransactionVersion` for every `getTransaction` that reads a
++ * wallet's history: the RPC refuses a v1 (SIMD-0385) transaction to a client
++ * that states 0, and this SDK sends v1 transactions.
++ */
++export const MAX_SUPPORTED_TX_VERSION = 1;
 +
 +/** SIMD-0385 v1 configuration (all values optional on the wire, but see defaults). */
 +export interface V1Config {
