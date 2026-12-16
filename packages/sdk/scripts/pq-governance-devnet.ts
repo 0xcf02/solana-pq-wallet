@@ -84,6 +84,7 @@ import {
   randomBytes,
   sha256v,
   squadsMultisigPda,
+  STATE_VERSION,
   squadsVaultPda,
   SQUADS_V4_PROGRAM_ID,
   toHex,
@@ -580,6 +581,68 @@ async function upgrade() {
   const buffer = await writeBuffer(elf, wallet.address);
   await selfUpgrade('PqV5 upgrade', program, gov, buffer, sha, elf.length);
   writeEvidence({ lastUpgrade: { fromElfSha256: live.sha, toElfSha256: sha, ranAt: new Date().toISOString(), evidence: [...evidence] } });
+  await recordDeployment();
+}
+
+/**
+ * Rewrite docs/deployment.json from the last upgrade's evidence and the chain
+ * (read-only): the ELF must be the one the evidence names and the one
+ * ProgramData serves; the extension is the capacity the chain shows minus the
+ * capacity the previous record implies.
+ */
+async function recordDeployment() {
+  const program = LIVE_PROGRAM;
+  const { elf, sha } = loadElf();
+  const depPath = resolve(here, '../../../docs/deployment.json');
+  const prev = JSON.parse(readFileSync(depPath, 'utf8')) as Record<string, unknown> & {
+    elfSha256: string;
+    elfBytes: number;
+    extendBytes?: number;
+    deployTx: string;
+    governance?: Record<string, unknown>;
+  };
+  if (prev.elfSha256 === sha) throw new Error(`docs/deployment.json already records ${sha.slice(0, 8)}`);
+  const last = (JSON.parse(readFileSync(evidencePath, 'utf8')) as {
+    lastUpgrade?: { fromElfSha256: string; toElfSha256: string; ranAt: string; evidence: Evidence[] };
+  }).lastUpgrade;
+  if (!last || last.toElfSha256 !== sha || last.fromElfSha256 !== prev.elfSha256) {
+    throw new Error(`lastUpgrade in ${evidencePath} is not ${prev.elfSha256.slice(0, 8)} -> ${sha.slice(0, 8)}`);
+  }
+  const onChain = await deployedSha(program, elf.length);
+  if (onChain !== sha) throw new Error(`${program.toBase58()} serves ${onChain}, not ${sha}`);
+  const upgradeTx = last.evidence.find((e) => /self-upgrade/.test(e.step))?.signature;
+  if (!upgradeTx) throw new Error('lastUpgrade has no self-upgrade transaction');
+  const extendTx = last.evidence.find((e) => /ExtendProgram/.test(e.step))?.signature;
+  const g = await fetchProgramGovernance(conn, program);
+  // The extension is read from the ExtendProgram instruction itself (u32 tag 6, u32 bytes).
+  let extendBytes = 0;
+  if (extendTx) {
+    const tx = await rpcRetry(() => conn.getTransaction(extendTx, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 }));
+    const keys = tx?.transaction.message.staticAccountKeys ?? [];
+    const ix = tx?.transaction.message.compiledInstructions.find((i) => keys[i.programIdIndex]?.equals(LOADER_V3_ID));
+    const d = ix ? Buffer.from(ix.data) : null;
+    if (!d || d.length < 8 || d.readUInt32LE(0) !== 6) throw new Error(`${extendTx} is not an ExtendProgram`);
+    extendBytes = d.readUInt32LE(4);
+  }
+  if ((await capacity(program)) < elf.length) throw new Error('ProgramData cannot hold the ELF');
+  const pkg = JSON.parse(readFileSync(resolve(here, '../package.json'), 'utf8')) as { version: string };
+  const rest: Record<string, unknown> = { ...prev };
+  for (const k of ['extendTx', 'extendBytes', 'previousBuild', 'governance']) delete rest[k];
+  const next = {
+    ...rest,
+    release: `v${pkg.version}`,
+    protocol: STATE_VERSION,
+    upgradeAuthority: g.authority?.toBase58() ?? null,
+    elfBytes: elf.length,
+    elfSha256: sha,
+    deployTx: upgradeTx,
+    deployedAt: last.ranAt,
+    ...(extendTx ? { extendTx, extendBytes } : {}),
+    previousBuild: { elfSha256: prev.elfSha256, elfBytes: prev.elfBytes, deployTx: prev.deployTx },
+    governance: { ...prev.governance, lastUpgradeTx: upgradeTx, lastDeploySlot: g.lastDeploySlot.toString() },
+  };
+  writeFileSync(depPath, JSON.stringify(next, null, 2) + '\n');
+  console.log(`wrote ${depPath}: ${prev.elfSha256.slice(0, 8)} -> ${sha.slice(0, 8)}, extend ${extendBytes} B`);
 }
 
 /** Fields of a Squads v4 `Multisig` account this hand-off depends on. */
@@ -641,6 +704,7 @@ const commands: Record<string, () => Promise<void>> = {
   rehearse,
   handoff,
   status,
+  'record-deployment': recordDeployment,
   'rehearse-upgrade': rehearseUpgrade,
   upgrade,
   'handoff-to-squads': handoffToSquads,

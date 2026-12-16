@@ -42,6 +42,10 @@ jobs:
         run: node scripts/poc-check.mjs && git diff --exit-code -- packages apps/web/src
       - name: Whitepaper figures match the committed artifacts (and no untracked number)
         run: node scripts/render-whitepaper.mjs --check
+      - name: Devnet evidence page and web data match the committed Devnet JSON
+        run: |
+          npm run devnet:md -w @0xcf02/solana-pq -- --check
+          for f in deployment devnet-evidence governance-evidence; do cmp docs/$f.json apps/web/src/data/$f.json; done
       - name: Build SDK, extension and web hub
         run: npm run build
 

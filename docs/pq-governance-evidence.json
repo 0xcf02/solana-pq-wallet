@@ -283,5 +283,28 @@
         }
       ]
     }
+  },
+  "lastUpgrade": {
+    "fromElfSha256": "c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5",
+    "toElfSha256": "8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d",
+    "ranAt": "2026-12-16T15:11:47.699Z",
+    "evidence": [
+      {
+        "step": "PqV5: ExtendProgram +10240 B (needs 4496; the loader's minimum is 10240)",
+        "signature": "48S3KV9d7mvhuYnrKZzwjhEZiFszCQYFUEbfQkUsxcRF3LqseKzweaJUjVzznxpcFCunvNy1ARfHn5k5j9Y8L6of",
+        "explorer": "https://explorer.solana.com/tx/48S3KV9d7mvhuYnrKZzwjhEZiFszCQYFUEbfQkUsxcRF3LqseKzweaJUjVzznxpcFCunvNy1ARfHn5k5j9Y8L6of?cluster=devnet",
+        "ok": true,
+        "txBytes": 277,
+        "computeUnits": null
+      },
+      {
+        "step": "PqV5 upgrade: Hybrid PQ-signed self-upgrade (Execute -> loader-v3 Upgrade of this program, XMSS + guardian), ELF 8b1666ce…",
+        "signature": "2o6oU7rtrv2e6mvK4MKAH73o2ek6rU8Z53jpT51Kz83YYja2a87w7fELfqKXwYPFbVLMB3SGGyGqcDsyviMW3142",
+        "explorer": "https://explorer.solana.com/tx/2o6oU7rtrv2e6mvK4MKAH73o2ek6rU8Z53jpT51Kz83YYja2a87w7fELfqKXwYPFbVLMB3SGGyGqcDsyviMW3142?cluster=devnet",
+        "ok": true,
+        "txBytes": 1104,
+        "computeUnits": 42254
+      }
+    ]
   }
 }
