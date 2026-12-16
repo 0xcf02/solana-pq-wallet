@@ -59,12 +59,14 @@ export interface ScanAccount {
 export interface SeenInstruction {
   programId: PublicKey;
   accounts: PublicKey[];
+  /** From a transaction that failed: usable for PDA re-derivation (proof), never as a heuristic hint. */
+  failed?: boolean;
 }
 
 /** The RPC reads the scanner needs (a Connection adapter, or a fake in tests). */
 export interface ScanRpc {
   getAccounts(keys: PublicKey[]): Promise<(ScanAccount | null)[]>;
-  /** Instructions of up to `txLimit` recent successful transactions that touch `address`. */
+  /** Instructions of up to `txLimit` recent transactions that touch `address` (failed ones marked). */
   recentInstructions(address: PublicKey, txLimit: number): Promise<SeenInstruction[]>;
   /** `(walletBump, vaultId)` of every Solana PQ Wallet state account on this cluster (optional). */
   pqWalletSeeds?(): Promise<{ bump: number; vaultId: Uint8Array }[]>;
@@ -270,15 +272,21 @@ async function classifyAuthority(
 
   let seen: SeenInstruction[] = [];
   try {
-    seen = await rpc.recentInstructions(authority, 3);
+    seen = await rpc.recentInstructions(authority, 6);
   } catch {
     evidence.push('Transaction history unavailable from this RPC.');
   }
-  const touching = seen.filter((ix) => ix.accounts.some((a) => a.equals(authority)));
+  // A PDA re-derivation is proof whatever the transaction's outcome, so derivations
+  // read every instruction, including those of failed transactions and wrappers
+  // that pass the program as an account (a PQ Execute into Squads); heuristics
+  // read only successful instructions of the program itself.
+  const touchingAll = seen.filter((ix) => ix.accounts.some((a) => a.equals(authority)));
+  const touching = touchingAll.filter((ix) => !ix.failed);
   const hint = (p: PublicKey) => touching.filter((ix) => ix.programId.equals(p));
+  const cand = (p: PublicKey) => touchingAll.filter((ix) => ix.programId.equals(p) || ix.accounts.some((a) => a.equals(p)));
 
   // PQ wallet: Execute lists [state, wallet, ...]; re-derive the wallet PDA from the state's vault id.
-  for (const ix of hint(PQ_PROGRAM)) {
+  for (const ix of touchingAll.filter((i) => i.programId.equals(PQ_PROGRAM))) {
     const state = ix.accounts[0];
     if (!state) continue;
     const [st] = await rpc.getAccounts([state]);
@@ -293,8 +301,8 @@ async function classifyAuthority(
       /* not a v2 state account */
     }
   }
-  for (const ix of hint(SQUADS_V4)) {
-    for (const ms of ix.accounts.slice(0, 8)) {
+  for (const ix of cand(SQUADS_V4)) {
+    for (const ms of ix.accounts.slice(0, 12)) {
       for (let i = 0; i < 8; i++) {
         const [pda] = PublicKey.findProgramAddressSync([enc.encode('multisig'), ms.toBytes(), enc.encode('vault'), Uint8Array.of(i)], SQUADS_V4);
         if (pda.equals(authority)) {
@@ -306,8 +314,8 @@ async function classifyAuthority(
     }
   }
 
-  for (const ix of hint(SQUADS_V3)) {
-    for (const ms of ix.accounts.slice(0, 8)) {
+  for (const ix of cand(SQUADS_V3)) {
+    for (const ms of ix.accounts.slice(0, 12)) {
       for (let i = 1; i <= 4; i++) {
         const [pda] = PublicKey.findProgramAddressSync([enc.encode('squad'), ms.toBytes(), u32le(i), enc.encode('authority')], SQUADS_V3);
         if (pda.equals(authority)) {
@@ -318,7 +326,7 @@ async function classifyAuthority(
     }
   }
 
-  for (const ix of hint(SPL_GOVERNANCE)) {
+  for (const ix of cand(SPL_GOVERNANCE)) {
     for (const gov of ix.accounts.slice(0, 12)) {
       const [pda] = PublicKey.findProgramAddressSync([enc.encode('native-treasury'), gov.toBytes()], SPL_GOVERNANCE);
       if (pda.equals(authority)) {
@@ -515,7 +523,7 @@ export function connectionRpc(conn: Connection): ScanRpc {
       const out: SeenInstruction[] = [];
       let read = 0;
       for (const s of sigs) {
-        if (s.err || read >= txLimit) continue;
+        if (read >= txLimit) break;
         read++;
         // Version 1 too: the RPC refuses a SIMD-0385 v1 transaction to a client that states 0,
         // and an authority change sent in one would otherwise be skipped without a trace.
@@ -525,7 +533,7 @@ export function connectionRpc(conn: Connection): ScanRpc {
         const push = (programIdIndex: number, accountIdx: number[]) => {
           const programId = keys.get(programIdIndex);
           if (!programId) return;
-          out.push({ programId, accounts: accountIdx.map((i) => keys.get(i)).filter((k): k is PublicKey => !!k) });
+          out.push({ programId, accounts: accountIdx.map((i) => keys.get(i)).filter((k): k is PublicKey => !!k), ...(s.err ? { failed: true } : {}) });
         };
         for (const ix of tx.transaction.message.compiledInstructions) push(ix.programIdIndex, ix.accountKeyIndexes);
         for (const inner of tx.meta.innerInstructions ?? []) for (const ix of inner.instructions) push(ix.programIdIndex, ix.accounts);

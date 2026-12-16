@@ -885,7 +885,7 @@ the project. `docs/review/` is a self-contained package for an outside reviewer 
 | Check | Result | Artifact |
 |---|---|---|
 | Rust: crypto, LMS, policy and property tests, LiteSVM integration, model and rehearsal tests | 116 tests, all passing | `cargo test` (CI) |
-| TypeScript: SDK and web | 80 + 37 tests, all passing | `npm test` (CI) |
+| TypeScript: SDK and web | 80 + 38 tests, all passing | `npm test` (CI) |
 | Stateful model tests (bitmask and rotation; escape) | 4,096 random sequences each in the long run; 256 in CI | `bitmask_model.rs`, `escape_model.rs` |
 | Long fuzz campaign (parsers + policy; verify differential) | at least 1,073,741,824 and 36,071,056 executions, 4 workers each, 1.2 h (planned 2 h; stopped early by host memory pressure), no crash; HSS/LMS verifier target (added after SR-64): 537,197,913 executions in 15 min, no crash | [R15] `docs/assurance/fuzz.txt` |
 | Hand-written protection mutants (program, LMS build), build-guarded | 22 of 22 killed | `scripts/mutation-check.sh` |
