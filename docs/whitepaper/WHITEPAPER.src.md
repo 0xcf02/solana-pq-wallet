@@ -697,7 +697,9 @@ the earlier feasibility study, costs {{lmsb.5.cuMean}} CU for the same set; RFC 
 {{lmsb.3.cuMean}} CU with a {{lmsb.3.sigBytes}}-byte signature, and W8 sets cost several hundred thousand CU [R13].
 Tests cover reuse of an index with the same and with a different message, skipping ahead, forged, expired and
 expiry-0 intents, key replacement with a wrong proof, a two-level key across subtrees, and unsupported keys; five
-mutants of the index, expiry and proof rules are killed [R15].
+mutants of the index, expiry and proof rules are killed [R15]. Mutation testing of `lms-verify` led to tests that found a real defect: a truncated
+multi-level signature made the verifier panic instead of returning an error (SR-64, fixed; a transaction carrying it
+failed, so nothing was accepted). A fuzz target now covers the verifier.
 
 **What this is not.** It is not deployed. No HSM was exercised: the tests sign with the reference signer of
 `lms-verify`, and we did not verify which parameter sets any HSM supports (Thales reports LMS and HSS in Luna T-Series
@@ -841,7 +843,7 @@ the project. `docs/review/` is a self-contained package for an outside reviewer 
 | Rust: crypto, LMS, policy and property tests, LiteSVM integration, model and rehearsal tests | {{tests.rust}} tests, all passing | `cargo test` (CI) |
 | TypeScript: SDK and web | {{tests.sdk}} + {{tests.web}} tests, all passing | `npm test` (CI) |
 | Stateful model tests (bitmask and rotation; escape) | {{model.cases}} random sequences each in the long run; 256 in CI | `bitmask_model.rs`, `escape_model.rs` |
-| Long fuzz campaign (parsers + policy; verify differential) | at least {{fuzz.parse.execs}} and {{fuzz.verify.execs}} executions, {{fuzz.workers}} workers each, {{fuzz.hours}} h (planned 2 h; stopped early by host memory pressure), no crash | [R15] `docs/assurance/fuzz.txt` |
+| Long fuzz campaign (parsers + policy; verify differential) | at least {{fuzz.parse.execs}} and {{fuzz.verify.execs}} executions, {{fuzz.workers}} workers each, {{fuzz.hours}} h (planned 2 h; stopped early by host memory pressure), no crash; HSS/LMS verifier target (added after SR-64): {{fuzz.hss.execs}} executions in {{fuzz.hss.mins}} min, no crash | [R15] `docs/assurance/fuzz.txt` |
 | Hand-written protection mutants (program, LMS build), build-guarded | {{mut.program.killed}} of {{mut.program.total}} killed | `scripts/mutation-check.sh` |
 | `cargo-mutants`, on-chain programs through SBF + LiteSVM | `pq-wallet`: {{smut.pqw.killed}} killed, {{smut.pqw.survived}} survived of {{smut.pqw.tested}} that change the ELF; `pq-wallet-lms`: {{smut.lms.killed}} / {{smut.lms.tested}} | `scripts/mutants-sbf.py`, `docs/assurance/mutants-sbf.json` |
 | `cargo-mutants`, crypto crates with their own tests | `pq-xmss`: {{cmut.pqxmss.caught}} caught, {{cmut.pqxmss.missed}} missed of {{cmut.pqxmss.tested}}; `lms-verify`: {{cmut.lms.caught}} / {{cmut.lms.tested}} | `docs/assurance/mutants-crates.json` |
@@ -1067,5 +1069,5 @@ governance claim is narrowed (Section 1.3).
 **Gaps (items 13-18).** Mandatory upgrade rehearsal (Section 9.3); assurance campaigns and a review package
 (Section 14); the HSS/LMS build (Section 10.3); category 3 declared a benchmark (Abstract, Section 3); seconds for the
 escape (Section 8.4); the mainnet canary criteria (Section 17.3). Also: two SDK fixes found while reviewing the v3
-delta (Section 10.2), and a correction to our own mutation script, which had credited one kill to a build that failed
-(`docs/assurance/mutants.txt`).
+delta (Section 10.2), a panic on malformed input in `lms-verify` found by mutation testing (Section 10.3), and a
+correction to our own mutation script, which had credited one kill to a build that failed (`docs/assurance/mutants.txt`).

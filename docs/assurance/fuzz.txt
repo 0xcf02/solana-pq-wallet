@@ -3,5 +3,6 @@ cargo-fuzz 0.13, rustc nightly, libFuzzer, overflow checks on; WSL2 Ubuntu, 12 c
 
 == parse_instruction: 4 workers x 4317 s, at least 1,073,741,824 executions, max coverage 71, crashes 0
 == verify: 4 workers x 4317 s, at least 36,071,056 executions, max coverage 196, crashes 0
+== hss_verify (added after SR-64, commit 624816b, 07:15-07:30 UTC): 2 workers x 901 s, 537,197,913 executions, crashes 0
 
-Finding: none. CI runs both targets for 60 s each on every push.
+Finding: none. CI runs all three targets for 60 s each on every push.

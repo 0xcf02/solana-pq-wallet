@@ -237,6 +237,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lms-verify"
+version = "0.1.0"
+dependencies = [
+ "pq-xmss",
+]
+
+[[package]]
 name = "pinocchio"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -288,6 +295,7 @@ name = "pq-wallet-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "lms-verify",
  "pq-wallet",
  "pq-xmss",
 ]

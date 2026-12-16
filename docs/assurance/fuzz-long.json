@@ -21,6 +21,16 @@
       "maxCoverage": 196,
       "crashes": 0,
       "crashArtifacts": 0
+    },
+    "hss_verify": {
+      "workers": 2,
+      "secondsPerWorker": 901,
+      "executions": 537197913,
+      "crashes": 0,
+      "start": "2026-12-16T07:15:07Z",
+      "end": "2026-12-16T07:30:09Z",
+      "commit": "624816b",
+      "note": "added after mutation testing found a panic in lms-verify (SR-64); run on the fixed code"
     }
   },
   "finding": "none"

@@ -222,6 +222,8 @@ export function facts() {
   const fz = json('docs/assurance/fuzz-long.json');
   put('fuzz.parse.execs', fz.targets.parse_instruction.executions);
   put('fuzz.verify.execs', fz.targets.verify.executions);
+  put('fuzz.hss.execs', fz.targets.hss_verify.executions);
+  put('fuzz.hss.mins', Math.round(fz.targets.hss_verify.secondsPerWorker / 60));
   put('fuzz.workers', fz.workersPerTarget);
   put('fuzz.hours', (fz.secondsPerTarget / 3600).toFixed(1));
   put('model.cases', json('docs/assurance/model-campaign.json').cases);
