@@ -1,7 +1,7 @@
 //! RFC 8554 Appendix F and RFC 9858 Appendix A test vectors
 //! (`vectors.json`, extracted by scripts/extract-lms-vectors.py).
 
-use lms_verify::{hss_verify, LmsError};
+use lms_verify::{hss_verify, hss_verify_indexed, LmsError};
 
 struct V {
     name: String,
@@ -92,5 +92,50 @@ mod signer {
         let s1 = &v.signature[4 + top_sig_len + 56..];
         let links = vec![(be32(s0), s0[8..40].to_vec())];
         assert_eq!(hss.sign(&links, be32(s1), &s1[8..40], &v.message), v.signature);
+    }
+}
+
+/// The global index of every RFC vector is the concatenation of its levels'
+/// leaf indices (`q` is the first field of each LMS signature).
+#[test]
+fn rfc_vectors_report_their_leaf_index() {
+    for v in vectors() {
+        let idx = hss_verify_indexed(&v.public_key, &v.message, &v.signature).unwrap();
+        assert!(idx < 1 << 40, "{}: {idx}", v.name);
+    }
+}
+
+#[cfg(feature = "signer")]
+mod indexed {
+    use lms_verify::{hss_verify_indexed, signer::{HssKey, LmsKey}, LmsError};
+
+    /// LMS_SHA256_M24_H5 with LMOTS_SHA256_N24_W8: small and fast.
+    fn small(seed: u8) -> LmsKey {
+        LmsKey::generate(0x0a, 8, [seed; 16], &[seed; 24])
+    }
+
+    #[test]
+    fn index_is_q_for_one_level_and_concatenated_for_two() {
+        let one = HssKey { levels: vec![small(1)] };
+        let pk = one.public_key();
+        for q in [0u32, 1, 17, 31] {
+            let sig = one.sign(&[], q, &[q as u8; 24], b"m");
+            assert_eq!(hss_verify_indexed(&pk, b"m", &sig), Ok(q as u64));
+        }
+        let two = HssKey { levels: vec![small(2), small(3)] };
+        let pk2 = two.public_key();
+        let mut last = None;
+        for (top, bottom) in [(0u32, 0u32), (0, 31), (1, 0), (3, 7)] {
+            let sig = two.sign(&[(top, vec![9; 24])], bottom, &[bottom as u8; 24], b"m");
+            let idx = hss_verify_indexed(&pk2, b"m", &sig).unwrap();
+            assert_eq!(idx, ((top as u64) << 5) | bottom as u64);
+            assert!(last.is_none_or(|l| idx > l), "issuing order is strictly increasing");
+            last = Some(idx);
+        }
+        // A forged signature yields no index.
+        let mut bad = one.sign(&[], 4, &[4; 24], b"m");
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert_eq!(hss_verify_indexed(&pk, b"m", &bad), Err(LmsError::Invalid));
     }
 }

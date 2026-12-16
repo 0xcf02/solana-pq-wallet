@@ -1926,12 +1926,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pq-wallet-lms"
+version = "0.1.0"
+dependencies = [
+ "lms-verify",
+ "pinocchio 0.12.0",
+ "pinocchio-system",
+ "pq-xmss",
+ "proptest",
+ "solana-address 2.8.0",
+]
+
+[[package]]
 name = "pq-wallet-tests"
 version = "0.1.0"
 dependencies = [
  "litesvm",
  "litesvm-token",
  "lms-verify",
+ "pq-wallet-lms",
  "pq-xmss",
  "pqcrypto-falcon",
  "pqcrypto-traits",

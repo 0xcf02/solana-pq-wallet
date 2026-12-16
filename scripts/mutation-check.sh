@@ -9,8 +9,13 @@ cd "$(dirname "$0")/.."
 BAK="$(mktemp)"
 LOG="$(mktemp)"
 P=programs/pq-wallet/src
-cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >/dev/null 2>&1
-BASE="$(sha256sum target/deploy/pq_wallet.so | cut -d" " -f1)"
+# What `run` mutates, builds and tests (switched to the HSS/LMS build below).
+MANIFEST=programs/pq-wallet/Cargo.toml
+ELF=target/deploy/pq_wallet.so
+SUITES="--test protocol_v3 --test transfer_hook --test vault --test hybrid_governance --test bitmask_model --test escape_model --test upgrade_rehearsal"
+build() { cargo build-sbf --manifest-path "$MANIFEST" --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy "$@"; }
+build >/dev/null 2>&1
+BASE="$(sha256sum "$ELF" | cut -d" " -f1)"
 echo "baseline ELF $BASE"
 run() {
   local name="$1" file="$2" from="$3" to="$4"
@@ -25,13 +30,14 @@ PY
   if [ $? -ne 0 ]; then echo "NOT-APPLIED $name"; cp "$BAK" "$file"; return; fi
   # A mutant counts only if it builds to a new ELF: a failed or stale build would
   # run the tests against another binary and report a kill it did not earn.
-  rm -f target/deploy/pq_wallet.so
-  if ! cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >"$LOG" 2>&1 \
-     || [ ! -f target/deploy/pq_wallet.so ] \
-     || [ "$(sha256sum target/deploy/pq_wallet.so | cut -d" " -f1)" = "$BASE" ]; then
+  rm -f "$ELF"
+  if ! build >"$LOG" 2>&1 \
+     || [ ! -f "$ELF" ] \
+     || [ "$(sha256sum "$ELF" | cut -d" " -f1)" = "$BASE" ]; then
     echo "BUILD-FAILED $name (no new ELF; see $LOG)"; cp "$BAK" "$file"; return
   fi
-  if cargo +"$TOOLCHAIN" test -p pq-wallet-tests --release --test protocol_v3 --test transfer_hook --test vault --test hybrid_governance --test bitmask_model --test escape_model --test upgrade_rehearsal >"$LOG" 2>&1; then
+  # shellcheck disable=SC2086
+  if cargo +"$TOOLCHAIN" test -p pq-wallet-tests --release $SUITES >"$LOG" 2>&1; then
     echo "SURVIVED  $name"
   else
     failed="$(grep -E '^test .* FAILED$' "$LOG" | head -3 | sed 's/^test //; s/ \.\.\. FAILED//' | paste -sd, -)"
@@ -78,5 +84,27 @@ run "item 13: a build whose Execute cannot reach loader-v3 (would freeze self-go
   '    if target.address() == program_id {' '    if target.address() == program_id || target.address().as_array()[0] == 2 {'
 run "transfer-hook accounts not signed" $P/instructions/transfer_token.rs \
   'body[5 + i] = h.address().as_array();' 'let _ = h;'
-cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >/dev/null 2>&1
-sha256sum target/deploy/pq_wallet.so
+build >/dev/null 2>&1
+sha256sum "$ELF"
+
+# HSS/LMS build (second review, item 15): monotone index, expiry, proof of
+# possession, and the composite index of multi-level keys in lms-verify.
+MANIFEST=programs/pq-wallet-lms/Cargo.toml
+ELF=target/deploy/pq_wallet_lms.so
+SUITES="--test lms_wallet"
+L=programs/pq-wallet-lms/src
+build >/dev/null 2>&1
+BASE="$(sha256sum "$ELF" | cut -d" " -f1)"
+echo "baseline ELF $BASE (HSS/LMS build)"
+run "LMS: a used or older leaf index is accepted again" $L/policy.rs \
+  '    if index < next_index {' '    if index < next_index && false {'
+run "LMS: next_index not advanced after an action" $L/lib.rs \
+  '    st.set_next_index(next);' '    let _ = next;'
+run "LMS: ReplaceKey without proof of possession by the new key" $L/lib.rs \
+  '    let proof_index = hss_verify_indexed(new_pk, &msg, new_sig).map_err(sig_error)?;' '    let _ = (&msg, new_sig); let proof_index = 0u64;'
+run "LMS: expiry 0 accepted" $L/policy.rs \
+  '        return Err(LmsWalletError::ExpiryRequired);' '        return Ok(());'
+run "LMS: composite index ignores the upper HSS levels" crates/lms-verify/src/lib.rs \
+  '    Ok((shifted | be32(lms_sig) as u64, total))' '    let _ = shifted; Ok((be32(lms_sig) as u64, total))'
+build >/dev/null 2>&1
+sha256sum "$ELF"

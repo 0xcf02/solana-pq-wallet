@@ -75,6 +75,7 @@ jobs:
           echo "built $got, recorded $want"
           test "$got" = "$want"
           test "$(sha256sum target/deploy/pq_wallet_n24.so | cut -d' ' -f1)" = "$(jq -r .programSha256 docs/benchmarks-n24.json)"
+          test "$(sha256sum target/deploy/pq_wallet_lms.so | cut -d' ' -f1)" = "$(jq -r .programSha256 docs/lms-wallet-benchmarks.json)"
       - name: Squads v4 fixture (read-only mainnet RPC; never committed, AGPL-3.0)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: squads
@@ -89,7 +90,7 @@ jobs:
         run: node scripts/fetch-live-elf.mjs "${{ secrets.DEVNET_RPC_URL || 'https://api.devnet.solana.com' }}"
       - name: Clippy (core crates deny warnings, tests deny correctness)
         run: |
-          cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-xmss -p lms-verify -p pq-wallet --features pq-xmss/signer,lms-verify/signer,pq-wallet/no-entrypoint --all-targets -- -D warnings
+          cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-xmss -p lms-verify -p pq-wallet -p pq-wallet-lms --features pq-xmss/signer,lms-verify/signer,pq-wallet/no-entrypoint,pq-wallet-lms/no-entrypoint --all-targets -- -D warnings
           cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-xmss --features n24,signer --all-targets -- -D warnings
           cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-wallet-tests --all-targets -- -D clippy::correctness -D clippy::suspicious
       - name: Crypto unit tests (n = 16 and n = 24), LMS vectors, policy properties
@@ -98,6 +99,7 @@ jobs:
           cargo +$RUST_TEST_TOOLCHAIN test -p pq-xmss --features signer,n24 --release
           cargo +$RUST_TEST_TOOLCHAIN test -p lms-verify --features signer --release
           cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet --features no-entrypoint --release
+          cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet-lms --features no-entrypoint --release
       - name: LiteSVM integration tests and benchmarks
         env:
           PROPTEST_CASES: 256
@@ -107,7 +109,7 @@ jobs:
       - name: Every committed measurement regenerates byte for byte
         run: |
           git diff --stat --exit-code -- docs/benchmarks.json docs/benchmarks-n24.json docs/lms-benchmarks.json \
-            docs/squads-benchmarks.json docs/assurance/upgrade-rehearsal.json \
+            docs/squads-benchmarks.json docs/assurance/upgrade-rehearsal.json docs/lms-wallet-benchmarks.json \
             packages/sdk/test/tx-v1-vectors.json packages/sdk/test/squads-vectors.json
 
   fuzz:

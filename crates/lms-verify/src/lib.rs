@@ -246,6 +246,18 @@ fn lms_pub_len_at(key: &[u8]) -> Result<usize, LmsError> {
 /// RFC 8554 Algorithm 6a for HSS: `pubkey = u32str(L) || lms_pub[0]`,
 /// `sig = u32str(L-1) || (lms_sig[i] || lms_pub[i+1])* || lms_sig[L-1]`.
 pub fn hss_verify(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<(), LmsError> {
+    hss_verify_indexed(pubkey, message, sig).map(|_| ())
+}
+
+/// [`hss_verify`], returning the signature's global leaf index: the leaf
+/// indices `q` of every level, top first, concatenated as
+/// `q_0 || q_1 || ... || q_{L-1}` with `h_i` bits each. Signatures of one
+/// HSS key in the order its signer issues them have strictly increasing
+/// indices, so a verifier that requires each index to exceed the last one
+/// accepted refuses any reuse of a one-time key, whatever the signer's state
+/// (second review, item 15). Keys whose levels total more than 64 bits of
+/// height are `Unsupported`.
+pub fn hss_verify_indexed(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<u64, LmsError> {
     if pubkey.len() < 4 || sig.len() < 4 {
         return Err(LmsError::Malformed);
     }
@@ -255,6 +267,8 @@ pub fn hss_verify(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<(), LmsEr
     }
     let mut key = &pubkey[4..];
     let mut rest = &sig[4..];
+    let mut index: u64 = 0;
+    let mut bits: u32 = 0;
     for _ in 0..levels - 1 {
         let sl = lms_sig_len_at(rest)?;
         let (lms_sig, after) = rest.split_at(sl);
@@ -264,10 +278,25 @@ pub fn hss_verify(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<(), LmsEr
         }
         let (next_key, after) = after.split_at(pl);
         lms_verify(key, next_key, lms_sig)?;
+        (index, bits) = push_index(index, bits, key, lms_sig)?;
         key = next_key;
         rest = after;
     }
-    lms_verify(key, message, rest)
+    lms_verify(key, message, rest)?;
+    let (index, _) = push_index(index, bits, key, rest)?;
+    Ok(index)
+}
+
+/// Append the `q` of a verified LMS signature under `key` to `index`.
+#[inline(always)]
+fn push_index(index: u64, bits: u32, key: &[u8], lms_sig: &[u8]) -> Result<(u64, u32), LmsError> {
+    let h = LmsParams::from_id(be32(key)).ok_or(LmsError::Unsupported)?.h;
+    let total = bits + h;
+    if total > 64 {
+        return Err(LmsError::Unsupported);
+    }
+    let shifted = if h == 64 { 0 } else { index << h };
+    Ok((shifted | be32(lms_sig) as u64, total))
 }
 
 #[cfg(test)]
