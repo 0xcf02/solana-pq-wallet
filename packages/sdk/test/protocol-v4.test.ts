@@ -14,6 +14,7 @@ import { Keypair, PublicKey, Transaction, type TransactionInstruction } from '@s
 import { Buffer } from 'buffer';
 import {
   alertFor,
+  checkWalletAlerts,
   DEFAULT_EXPIRY_SLOTS,
   MemoryLeafTracker,
   parseWalletEvents,
@@ -153,4 +154,36 @@ test('rotation: a stored leaf-63 intent is not resent over a foreign pending tre
   assert.notEqual(leafOf(restage), ROTATION_LEAF);
   assert.ok(expiryOf(restage) > 0n);
   assert.equal(chain.epoch, 1);
+});
+
+// Found on Devnet (v0.5.0-rc.1): the SDK sends SIMD-0385 v1 transactions, but the
+// history scan and the watcher asked the RPC for version 0 at most. The RPC
+// refuses a v1 transaction then, so a restored device could not sign for a
+// wallet that had ever sent one, and the watcher stopped at the first one.
+test('history scan: a v1 transaction in the history is read, not a scan failure', async () => {
+  const wallet = PqWallet.fromMasterSeed(seed);
+  const chain = fakeChain(wallet);
+  chain.publish(txOf(wallet.transferSol({ epoch: 0, leaf: 3, expirySlot: 2_000_000n, destination: dest, lamports: 1n }).instruction), {
+    failed: true,
+    version: 1,
+  });
+  const scan = await scanLeafExposures(chain.conn, wallet, 0);
+  assert.deepEqual(scan.exposures.map((e) => e.leaf), [3]);
+});
+
+test('watcher: an escape started in a v1 transaction raises a critical alert', async () => {
+  const wallet = PqWallet.fromMasterSeed(seed);
+  const chain = fakeChain(wallet);
+  const id = wallet.programId.toBase58();
+  const guardian = Keypair.generate().publicKey;
+  const started = `Program data: ${b64('pq:guardian-escape-started')} ${b64(u64le(1_797_465_600n))} ${b64(guardian.toBytes())}`;
+  chain.publish(txOf(wallet.guardianEscape({ epoch: 0, leaf: 2, expirySlot: 2_000_000n, currentGuardian: guardian }).instruction), {
+    failed: false,
+    version: 1,
+    logs: [`Program ${id} invoke [1]`, started, `Program ${id} success`],
+  });
+  const { alerts } = await checkWalletAlerts(chain.conn, { programId: wallet.programId, state: wallet.state, wallet: wallet.address });
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0]!.severity, 'critical');
+  assert.match(alerts[0]!.message, /Guardian escape STARTED/);
 });

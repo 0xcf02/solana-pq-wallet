@@ -17,20 +17,22 @@
  *   RPC_URL=https://api.devnet.solana.com \
  *   WEBHOOK_URL=https://hooks.example/alert   # optional: JSON POST {severity, message, signature}
  *   INTERVAL_SECS=60                          # poll interval
- *   ONCE=1                                    # one pass; exit code 2 if a critical alert was found
+ *   ONCE=1                                    # one pass; exit code 2 if a critical alert was found, 1 if the RPC failed
+ *   RPC_PACE_MS=0                             # pause between transaction reads (public RPCs rate-limit getTransaction)
  *   npm run escape-watch -w packages/sdk
  *
  * `WALLETS` takes wallet (PDA) addresses or state addresses; the state account
  * is found from the wallet's on-chain state by trying both.
  */
 import { Connection, PublicKey } from '@solana/web3.js';
-import { checkWalletAlerts, decodeState, findStatePda, findWalletPda, PROGRAM_ID, type WalletAlert } from '../src/index.js';
+import { checkWalletAlerts, decodeState, findStatePda, findWalletPda, MAX_SUPPORTED_TX_VERSION, PROGRAM_ID, type WalletAlert } from '../src/index.js';
 
 const rpc = process.env.RPC_URL ?? 'https://api.devnet.solana.com';
 const programId = new PublicKey(process.env.PROGRAM_ID ?? PROGRAM_ID.toBase58());
 const webhook = process.env.WEBHOOK_URL;
 const intervalMs = Number(process.env.INTERVAL_SECS ?? 60) * 1000;
 const once = process.env.ONCE === '1';
+const paceMs = Number(process.env.RPC_PACE_MS ?? 0);
 const inputs = (process.env.WALLETS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 if (inputs.length === 0) {
   console.error('WALLETS is required: a comma-separated list of PQ wallet (or state) addresses');
@@ -49,7 +51,7 @@ async function resolve(addr: PublicKey): Promise<{ state: PublicKey; wallet: Pub
   // A wallet PDA is system-owned: find its state through the transactions that touched it.
   const sigs = await connection.getSignaturesForAddress(addr, { limit: 25 });
   for (const s of sigs) {
-    const tx = await connection.getTransaction(s.signature, { maxSupportedTransactionVersion: 0 });
+    const tx = await connection.getTransaction(s.signature, { maxSupportedTransactionVersion: MAX_SUPPORTED_TX_VERSION });
     const keys = tx?.transaction.message.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses ?? undefined });
     for (let i = 0; keys && i < keys.length; i++) {
       const k = keys.get(i)!;
@@ -89,7 +91,17 @@ async function main(): Promise<void> {
     for (const t of targets) {
       const key = t.state.toBase58();
       // First pass looks at the last 100 transactions; later passes only at new ones.
-      const { alerts, newest } = await checkWalletAlerts(connection, { programId, ...t, until: cursors.get(key) });
+      let result: Awaited<ReturnType<typeof checkWalletAlerts>>;
+      try {
+        result = await checkWalletAlerts(connection, { programId, ...t, until: cursors.get(key), paceMs });
+      } catch (e) {
+        // One pass failing (a rate limit, a node behind) must not stop the
+        // watcher: the cursor stays where it was, so the next pass rereads.
+        if (once) throw e;
+        await notify({ severity: 'warn', message: `watcher could not read ${t.wallet.toBase58()} this pass, retrying: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`, signature: null, event: null });
+        continue;
+      }
+      const { alerts, newest } = result;
       cursors.set(key, newest);
       for (const a of alerts) {
         if (a.signature === null) {

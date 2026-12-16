@@ -24,6 +24,7 @@
 import { PublicKey, type Commitment, type Connection, type Finality } from '@solana/web3.js';
 import { Buffer } from 'buffer';
 import { decodeState } from './state.js';
+import { MAX_SUPPORTED_TX_VERSION } from './tx-format.js';
 
 export type EventSeverity = 'critical' | 'warn' | 'info';
 
@@ -162,7 +163,16 @@ export function alertFor(ev: WalletEvent, wallet: PublicKey, signature: string |
  */
 export async function checkWalletAlerts(
   connection: Connection,
-  p: { programId: PublicKey; state: PublicKey; wallet: PublicKey; until?: string; limit?: number; commitment?: Commitment },
+  p: {
+    programId: PublicKey;
+    state: PublicKey;
+    wallet: PublicKey;
+    until?: string;
+    limit?: number;
+    commitment?: Commitment;
+    /** Pause between transaction reads, for RPC endpoints with a per-method rate limit. */
+    paceMs?: number;
+  },
 ): Promise<{ alerts: WalletAlert[]; newest: string | undefined }> {
   const commitment: Finality = p.commitment === 'finalized' ? 'finalized' : 'confirmed';
   const alerts: WalletAlert[] = [];
@@ -183,7 +193,8 @@ export async function checkWalletAlerts(
   const sigs = await connection.getSignaturesForAddress(p.state, { until: p.until, limit: p.limit ?? 100 }, commitment);
   for (const s of sigs) {
     if (s.err) continue;
-    const tx = await connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: 0 });
+    if (p.paceMs) await new Promise((r) => setTimeout(r, p.paceMs));
+    const tx = await connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: MAX_SUPPORTED_TX_VERSION });
     for (const ev of parseWalletEvents(tx?.meta?.logMessages ?? [], p.programId)) {
       const a = alertFor(ev, p.wallet, s.signature);
       if (a) alerts.push(a);

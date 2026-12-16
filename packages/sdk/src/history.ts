@@ -28,6 +28,7 @@
  * so the client refuses to sign rather than trust a partial history.
  */
 import { PublicKey, type Commitment, type Connection, type Finality, type VersionedTransactionResponse } from '@solana/web3.js';
+import { MAX_SUPPORTED_TX_VERSION } from './tx-format.js';
 import { AUTH_HEADER_BYTES, LEAVES, RANDOMIZER_BYTES, SIG_BYTES, Tag } from './constants.js';
 import { toHex } from './bytes.js';
 import type { PendingIntent } from './leaf-tracker.js';
@@ -111,7 +112,7 @@ export async function scanLeafExposures(
       const batch = page.slice(i, i + concurrency).filter((s) => boundarySlot === null || s.slot >= boundarySlot);
       const txs = await Promise.all(
         batch.map((s) =>
-          connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: 0 }).catch((e: unknown) => {
+          connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: MAX_SUPPORTED_TX_VERSION }).catch((e: unknown) => {
             throw new HistoryScanError(`leaf history scan failed at ${s.signature}: ${e instanceof Error ? e.message : String(e)}`);
           }),
         ),

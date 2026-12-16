@@ -14,7 +14,7 @@
  * the transaction history points at it.
  */
 import { Connection, PublicKey } from '@solana/web3.js';
-import { decodeState, findWalletPda, PROGRAM_ID as PQ_PROGRAM, STATE_LEN, toHex } from '@0xcf02/solana-pq';
+import { decodeState, findWalletPda, MAX_SUPPORTED_TX_VERSION, PROGRAM_ID as PQ_PROGRAM, STATE_LEN, toHex } from '@0xcf02/solana-pq';
 
 export const LOADER_V3 = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
 export const LOADER_V4 = new PublicKey('LoaderV411111111111111111111111111111111111');
@@ -446,7 +446,9 @@ export function connectionRpc(conn: Connection): ScanRpc {
       for (const s of sigs) {
         if (s.err || read >= txLimit) continue;
         read++;
-        const tx = await conn.getTransaction(s.signature, { maxSupportedTransactionVersion: 0, commitment: 'confirmed' }).catch(() => null);
+        // Version 1 too: the RPC refuses a SIMD-0385 v1 transaction to a client that states 0,
+        // and an authority change sent in one would otherwise be skipped without a trace.
+        const tx = await conn.getTransaction(s.signature, { maxSupportedTransactionVersion: MAX_SUPPORTED_TX_VERSION, commitment: 'confirmed' }).catch(() => null);
         if (!tx?.meta) continue;
         const keys = tx.transaction.message.getAccountKeys({ accountKeysFromLookups: tx.meta.loadedAddresses });
         const push = (programIdIndex: number, accountIdx: number[]) => {

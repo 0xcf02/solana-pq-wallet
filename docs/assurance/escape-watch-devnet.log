@@ -1,0 +1,8 @@
+# npm run escape-watch -w packages/sdk with WALLETS=6GKxZh3uoBtfGyLru59WHMwTbycDPC1GFHKkiPbbybaR ONCE=1 RPC_PACE_MS=1500
+# (state PDA of the e2e wallet FUBKqRv1..., docs/devnet-evidence.json); read-only; exit code 2 = a critical alert was found
+[2026-12-16T15:24:39.765Z] WARN Guardian of FUBKqRv1GnvQ6cKfryZWQ4qx5ErLBCfjnQyhpBv5Bez5 set to none. (tx 32sTBwCYXnS8gJxeLxSoBoTwx4xS9DqgEu6f4EH61HtAp86AMKc2ji4b6MBtiQTtb1WTz6ZgVYnyTuxs9mynSjwd)
+[2026-12-16T15:24:39.767Z] WARN Guardian escape turned off on FUBKqRv1GnvQ6cKfryZWQ4qx5ErLBCfjnQyhpBv5Bez5. (tx 3uiGmxzvrykV52bDkFqGut4jkzmJMtyCQmniMg2LvkBeVLsWBgRnXW5ZjpzLCm9fhYiWzayGccZvhvwfZsSCidDE)
+[2026-12-16T15:24:39.767Z] CRITICAL Guardian escape STARTED on FUBKqRv1GnvQ6cKfryZWQ4qx5ErLBCfjnQyhpBv5Bez5: the PQ key alone will remove guardian ENQ4DtTd5HU5XP43XVVkdQdZoGRiRp6PFnDCvPinVojs at unix time 1797520561. If this was not the owner, co-sign any action with the guardian now to cancel it. (tx 2byCi16jgYL2yVk8hmSq7ccogmfYwzK1zfdLhaA7oc8PtPpZkiBBCV3YTp1mRK9yKt6Gp9i8tFZM1hn96L6FXXpv)
+[2026-12-16T15:24:39.767Z] WARN Guardian escape enabled on FUBKqRv1GnvQ6cKfryZWQ4qx5ErLBCfjnQyhpBv5Bez5 with a 86400-second delay. (tx 66zZJpmxBKN5YCDu26idmDr71pGrDTynNeEgX9nX2XzRGBDmHdAchH1FRi9Gn8jdyZwRs18LpVYq4sGMFBJcffeC)
+[2026-12-16T15:24:39.767Z] WARN Guardian of FUBKqRv1GnvQ6cKfryZWQ4qx5ErLBCfjnQyhpBv5Bez5 set to ENQ4DtTd5HU5XP43XVVkdQdZoGRiRp6PFnDCvPinVojs. (tx 5F8BQ981WRAtFTW4oqfffGsgWNfBXKM4U5Kc7SPeuanLs3Hfqu9ky5jFacPYs39d5gTQJQNqsmRJvoD73DdyZXNH)
+# exit code: 2

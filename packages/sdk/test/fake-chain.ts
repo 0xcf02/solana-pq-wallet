@@ -43,6 +43,10 @@ export interface HistoryEntry {
   slot: number;
   failed: boolean;
   tx: Transaction;
+  /** Transaction version as the RPC reports it (legacy if absent; SIMD-0385 v1 is 1). */
+  version?: number;
+  /** Log lines served in `meta.logMessages`. */
+  logs?: string[];
 }
 
 export interface FakeChain {
@@ -70,7 +74,7 @@ export interface FakeChain {
   /** Extra accounts served by `getAccountInfo`, by address. */
   accounts: Map<string, { owner: PublicKey; data: Buffer; lamports: number; executable: boolean }>;
   /** Record `tx` in the state PDA's history (newest first). */
-  publish(tx: Transaction, opts: { failed: boolean; slot?: number }): string;
+  publish(tx: Transaction, opts: { failed: boolean; slot?: number; version?: number; logs?: string[] }): string;
 }
 
 export function fakeChain(wallet: PqWallet, spent = 0n): FakeChain {
@@ -89,7 +93,7 @@ export function fakeChain(wallet: PqWallet, spent = 0n): FakeChain {
     accounts: new Map(),
     publish(tx, opts) {
       const signature = `hist${++n}`;
-      chain.history.unshift({ signature, slot: opts.slot ?? chain.slot, failed: opts.failed, tx });
+      chain.history.unshift({ signature, slot: opts.slot ?? chain.slot, failed: opts.failed, tx, version: opts.version, logs: opts.logs });
       return signature;
     },
     conn: undefined as unknown as Connection,
@@ -156,12 +160,17 @@ export function fakeChain(wallet: PqWallet, spent = 0n): FakeChain {
       if (opts.before) list = list.slice(list.findIndex((h) => h.signature === opts.before) + 1);
       return list.slice(0, opts.limit ?? 1000).map((h) => ({ signature: h.signature, slot: h.slot, err: h.failed ? { InstructionError: [0, { Custom: 4 }] } : null }));
     },
-    getTransaction: async (sig: string) => {
+    getTransaction: async (sig: string, opts: { maxSupportedTransactionVersion?: number } = {}) => {
       const h = historyBySig(sig);
       if (!h) return { slot: SLOT, meta: { computeUnitsConsumed: 1 } };
+      // The RPC refuses a versioned transaction above the client's stated maximum (error -32015).
+      if (h.version !== undefined && (opts.maxSupportedTransactionVersion === undefined || h.version > opts.maxSupportedTransactionVersion)) {
+        throw new Error(`failed to get transaction: Transaction version (${h.version}) is not supported by the requesting client`);
+      }
       return {
         slot: h.slot,
-        meta: { err: h.failed ? { InstructionError: [0, { Custom: 4 }] } : null, computeUnitsConsumed: 1 },
+        version: h.version ?? 'legacy',
+        meta: { err: h.failed ? { InstructionError: [0, { Custom: 4 }] } : null, computeUnitsConsumed: 1, logMessages: h.logs ?? [] },
         transaction: { message: h.tx.compileMessage(), signatures: [] },
       };
     },

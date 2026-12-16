@@ -39,6 +39,13 @@ export const TX_LIMITS: Record<TxFormat, number> = { legacy: 1232, v0: 1232, v1:
 
 export const V1_PREFIX = 0x81;
 
+/**
+ * `maxSupportedTransactionVersion` for every `getTransaction` that reads a
+ * wallet's history: the RPC refuses a v1 (SIMD-0385) transaction to a client
+ * that states 0, and this SDK sends v1 transactions.
+ */
+export const MAX_SUPPORTED_TX_VERSION = 1;
+
 /** SIMD-0385 v1 configuration (all values optional on the wire, but see defaults). */
 export interface V1Config {
   /** Priority fee in lamports (bits 0 and 1). */
