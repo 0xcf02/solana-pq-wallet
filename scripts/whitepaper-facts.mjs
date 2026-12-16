@@ -185,17 +185,33 @@ export function facts() {
   put('devup.reh.selfCu', upReh.evidence.find((e) => /signed under the candidate/.test(e.step)).computeUnits);
   // This build: e2e + its upgrade and rehearsal. Before it (v0.4.0 build): the
   // governance demo, the hand-off of PqV5 and its first rehearsal.
+  // Stage 2: the Squads multisig of PQ wallets now holds the authority.
+  const st2 = pqg.stage2;
+  const sqEv = json('docs/self-governance-evidence.json').evidence;
+  if (!st2 || dep.upgradeAuthority !== st2.vault || dep.governance?.vault !== st2.vault) throw new Error('docs/deployment.json does not record the stage-2 authority');
+  put('st2.vault8', st2.vault.slice(0, 8));
+  put('st2.multisig8', st2.multisig.slice(0, 8));
+  put('st2.threshold', `${st2.threshold}-of-${st2.members.length}`);
+  put('st2.timeLock', st2.timeLockSeconds);
+  put('st2.timeLockHours', st2.timeLockSeconds / 3600);
+  put('st2.date', st2.ranAt.slice(0, 10));
+  put('st2.handoff.cu', st2.evidence[0].computeUnits);
+  put('st2.tx', st2.evidence.length + sqEv.length);
+  put('st2.attacks', [...st2.evidence, ...sqEv].filter(attack).length);
+  put('st2.twin.tx', sqEv.filter((e) => /^Twin multisig/.test(e.step)).length);
+  const twinExec = sqEv.find((e) => /^Twin multisig.*executes proposal/.test(e.step));
+  put('st2.twin.execCu', twinExec.computeUnits);
   // Section 12.4 says an attack counts only if the program returned the error
   // the step names: check every one, in every evidence file counted.
   const norm = (x) => x.toLowerCase().replace(/[^a-z]/g, '');
-  for (const e of [...dev, ...gov, ...pqg.rehearsal.evidence, ...pqg.evidence, ...up.evidence, ...upReh.evidence]) {
+  for (const e of [...dev, ...gov, ...pqg.rehearsal.evidence, ...pqg.evidence, ...up.evidence, ...upReh.evidence, ...st2.evidence, ...sqEv]) {
     if (!e.ok) throw new Error(`Devnet evidence row not ok: ${e.step}`);
     if (!attack(e)) continue;
     const want = /\(expected:? ([\w ]+?)\)/i.exec(e.step)?.[1];
     if (!want || !e.error || !norm(e.error).startsWith(norm(want))) throw new Error(`attack row without its named error: ${e.step} -> ${e.error}`);
   }
-  const curTx = dev.length + up.evidence.length + upReh.evidence.length;
-  const curAttacks = dev.filter(attack).length + upReh.evidence.filter(attack).length;
+  const curTx = dev.length + up.evidence.length + upReh.evidence.length + st2.evidence.length + sqEv.length;
+  const curAttacks = dev.filter(attack).length + upReh.evidence.filter(attack).length + [...st2.evidence, ...sqEv].filter(attack).length;
   const prevTx = gov.length + pqg.rehearsal.evidence.length + pqg.evidence.length;
   const prevAttacks = gov.filter(attack).length + pqg.rehearsal.evidence.filter(attack).length + pqg.evidence.filter(attack).length;
   put('dev.cur.tx', curTx);

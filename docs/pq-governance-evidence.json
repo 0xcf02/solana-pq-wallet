@@ -306,5 +306,27 @@
         "computeUnits": 42254
       }
     ]
+  },
+  "stage2": {
+    "multisig": "95QqjuE9TfWBSBVhk4VmbVv4PbfZ3rTsp4d3dvZyJeu7",
+    "vault": "733bFXbPGn9bc76Mgk98CWpDScHRUB5k7p8NqRwjFkp",
+    "members": [
+      "C1fDVeJF4f3oY6MNFvGFLRj5gEXE4QGTp6KPfoYkfrfo",
+      "DfJCPBUwtTBWNGt6qwjMS7TJG9h9cP7g99DhKhxKoNxc",
+      "J4A4pUaUJ3coxShLxHi7Yw8PLnBXhFoZyeFK6ctrR1rc"
+    ],
+    "threshold": 2,
+    "timeLockSeconds": 86400,
+    "ranAt": "2026-12-16T16:04:19.170Z",
+    "evidence": [
+      {
+        "step": "Stage 2: PQ + guardian SetAuthority(program -> Squads vault 733bFXbPGn9bc76Mgk98CWpDScHRUB5k7p8NqRwjFkp, 2-of-3 PQ wallets, time lock 86400 s)",
+        "signature": "5fg1m4ACtqKCAis1Gj2RjoJdR24T1b7kj5qFV7qmLvuRhVBQFeWEaHugtNB1TotF5tY5WZgJQ6o4x4TooLhwub5W",
+        "explorer": "https://explorer.solana.com/tx/5fg1m4ACtqKCAis1Gj2RjoJdR24T1b7kj5qFV7qmLvuRhVBQFeWEaHugtNB1TotF5tY5WZgJQ6o4x4TooLhwub5W?cluster=devnet",
+        "ok": true,
+        "txBytes": 1032,
+        "computeUnits": 45517
+      }
+    ]
   }
 }

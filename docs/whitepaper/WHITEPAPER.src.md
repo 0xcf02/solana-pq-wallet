@@ -5,9 +5,9 @@
 | | |
 |---|---|
 | Document version | 3.0, December 16, 2026 (changes from version 2.1 in Appendix B; it answers a second external review) |
-| Software release | `v0.5.0-rc.1` (protocol {{protocol}}), repository [`0xcf02/solana-pq-wallet`](https://github.com/0xcf02/solana-pq-wallet), branch `release/v0.5.0` |
+| Software release | `v0.5.0` (protocol {{protocol}}), repository [`0xcf02/solana-pq-wallet`](https://github.com/0xcf02/solana-pq-wallet) |
 | Builds measured here | n = 16: {{elf.n16.bytes}}-byte SBPFv3 ELF, SHA-256 `{{elf.n16.sha}}`; n = 24 (category 3): {{elf.n24.bytes}} B, `{{elf.n24.sha8}}…`; HSS/LMS build: {{elf.lms.bytes}} B, `{{elf.lms.sha8}}…` [R1][R11][R18] |
-| Devnet | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) runs **the n = 16 build measured here** (`{{devnet.sha8}}…`, protocol {{devnet.protocol}}) since {{devnet.deployedAt}}, upgraded by its own PQ + Guardian upgrade authority `E4tpG1EZ…HQoj` after a rehearsal on a throwaway copy (Section 9.3) [R5][R10] |
+| Devnet | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) runs **the n = 16 build measured here** (`{{devnet.sha8}}…`, protocol {{devnet.protocol}}) since {{devnet.deployedAt}}, upgraded by its own PQ + Guardian upgrade authority after a rehearsal on a throwaway copy; since {{st2.date}} the upgrade authority is the vault `{{st2.vault8}}…` of a {{st2.threshold}} Squads multisig of PQ wallets with a {{st2.timeLockHours}}-hour time lock (Section 9.3) [R5][R10] |
 | Licensing | Open core: Apache-2.0 (cryptographic core, programs, SDK core including every pre-signing safety check and the escape watcher, clients) and Business Source License 1.1 (paymaster, metering, relayer policy, governance workflow and enterprise-onboarding modules) |
 | Assurance status | **Experimental. Devnet only. Not audited by a third-party security firm. Every severity rating in this paper is self-assessed.** |
 
@@ -606,7 +606,7 @@ PDAs formed a 2-of-3 multisig with a one-hour time lock whose vault held a progr
 
 One approval was refused, approvals inside the time lock were refused, and after the time lock the upgrade landed.
 The Squads v4 program is immutable on mainnet; **on Devnet it is upgradeable by an Ed25519 key**
-(`{{eco.squadsDevnetAuthority8}}…`, read {{eco.readAt}}), so a Devnet deployment of stage 2 below rests on a
+(`{{eco.squadsDevnetAuthority8}}…`, read {{eco.readAt}}), so the Devnet stage 2 below rests on a
 Squads program that a classical key can change [R20].
 
 ### 9.3 Governance of this program and the mandatory upgrade rehearsal (second review, item 13)
@@ -618,8 +618,7 @@ landed ({{dev.selfUpgrade.cu}} CU, {{dev.selfUpgrade.txBytes}} B) [R5]. On {{dev
 upgraded the program from `{{devup.from8}}…` (v0.4.0, {{devup.prevBytes}} B) to the build measured here
 (`{{devup.to8}}…`): a permissionless `ExtendProgram` of {{devup.extendBytes}} bytes ({{devup.extendNeeded}} needed; the
 loader's minimum is larger), then a PQ + guardian `Execute` into loader-v3 `Upgrade` ({{devup.cu}} CU,
-{{devup.txBytes}} B); the upgraded ProgramData was read back and hashes to the measured ELF [R5][R10]. One maintainer
-holds both factors, and there is no time lock yet.
+{{devup.txBytes}} B); the upgraded ProgramData was read back and hashes to the measured ELF [R5][R10].
 
 **The circularity.** The wallet that governs the program is verified by the program. An upgrade to a build whose
 authorization path is broken would therefore lose the authority for good and freeze the program, and every wallet.
@@ -649,9 +648,22 @@ upgrade, CI rehearses the live build (`{{reh.from8}}…`) upgrading to the candi
 next upgrade. After the upgrade the loader left the ProgramData exactly as large as the new ELF, so a larger build
 will need another extension.
 
-**Stage 2 (scripted, not run).** `handoff-to-squads` moves the authority from the PQ + Guardian wallet to the vault of
-a 2-of-3 Squads multisig of PQ wallets with a time lock of at least 24 hours, and refuses unless the multisig on chain
-is exactly that. It changes the authority, so it awaits the operator's approval (Section 17.3).
+**Stage 2 (run on {{st2.date}}).** The authority now sits with the vault `{{st2.vault8}}…` of the Squads multisig
+`{{st2.multisig8}}…`: {{st2.threshold}}, a time lock of {{st2.timeLock}} seconds, no config authority, and three
+members that are PQ wallets of this program. An upgrade needs two PQ-signed approvals and the time lock; no Ed25519
+key and no single PQ seed can change the program. `handoff-to-squads`, signed by the stage-1 PQ + guardian authority
+({{st2.handoff.cu}} CU), refuses unless the multisig on chain is exactly that. A {{st2.timeLockHours}}-hour time lock
+means no proposal of this multisig can be executed on the day it is created, so the proposal path was proven first
+on a twin multisig of the same three wallets with time lock 0 (a harmless SPL Memo signed by the vault: created,
+approved, executed; {{st2.twin.execCu}} CU for the execution), and on the real multisig the same proposal was approved
+by two members and its execution refused on chain by the time lock ({{st2.tx}} transactions, {{st2.attacks}} rejected
+attempt) [R5]. The operator chose to hand off on that evidence rather than wait a day for the real multisig to
+execute it. Running the path on Devnet found that the SDK's v1 default limit on loaded account data (256 KiB) could
+not load the Squads program at all; LiteSVM does not enforce that limit, so the composition tests of Section 9.2
+had not seen it (SR-67, fixed). **Limits:** the three member seeds are held today by one maintainer, so the
+threshold guards against one leaked seed, not against that maintainer; the members are wallets of the program they
+govern, so the circularity above remains and the rehearsal stays mandatory; and on Devnet Squads itself is
+upgradeable by an Ed25519 key (Section 9.2).
 
 ### 9.4 A member that does not depend on this program (second review, item 11)
 
@@ -795,6 +807,7 @@ computed from the evidence files; an attack counts only if the program returned 
 |---|---:|---:|
 | Upgrade rehearsal on a throwaway copy (v0.4.0 → this build; copy closed) | {{devup.reh.tx}} | {{devup.reh.attacks}} |
 | Upgrade of `PqV5…` to this build (extend + PQ + guardian upgrade) | {{devup.tx}} | 0 |
+| Stage 2: PQ member wallets, governance and twin multisigs, harmless proposal, time-lock refusal, hand-off | {{st2.tx}} | {{st2.attacks}} |
 | Core wallet (funding, initialize, transfers, SPL, CPI, two-phase rotation) | {{dev.core.tx}} | {{dev.core.attacks}} |
 | Protocol v3 (leak, revocation, replay of the revoked leak, v1 transfer) | {{dev.v3.tx}} | {{dev.v3.attacks}} |
 | Hybrid Ed25519 + XMSS | {{dev.hybrid.tx}} | {{dev.hybrid.attacks}} |
@@ -818,7 +831,7 @@ transfer hooks, $n = 24$ and the HSS/LMS build.
 
 ### 13.1 Comparison (sources read December 15-16, 2026)
 
-| | **Solana PQ Wallet v0.5.0-rc.1** | PQ Key Registry [5][6] | Squads / Altitude [12][14] | Blueshift Vector [27][R20] | Anza Quantumglow [9] |
+| | **Solana PQ Wallet v0.5.0** | PQ Key Registry [5][6] | Squads / Altitude [12][14] | Blueshift Vector [27][R20] | Anza Quantumglow [9] |
 |---|---|---|---|---|---|
 | Purpose | PQ smart wallet + authority governance | pre-commit PQ keys for every Ed25519 wallet | PQ signers for multisig smart accounts | accounts controlled by any scheme's verifier program, signing whole transactions | PQ consensus |
 | Family | hash-based (WOTS+/Merkle; HSS/LMS build) | ML-DSA, FN-DSA, SLH-DSA | Falcon-512 on mainnet; ML-DSA being added | per verifier: Falcon-512, ML-DSA-44, XMSS, Winternitz, MAYO-2, classical | hash-based |
@@ -910,7 +923,8 @@ host-only and feature-gated code) are counted separately and not as kills.
   exercised with an HSM.
 - **Category 3** is a benchmark only.
 - **Fee payers** remain Ed25519.
-- **Program authority** on Devnet is one maintainer's PQ seed plus guardian, with no time lock; stage 2 is not run.
+- **Program authority** on Devnet is a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock, but one
+  maintainer holds all three member seeds, and Squads on Devnet is upgradeable by an Ed25519 key.
 - **Devnet coverage**: the escape ran on Devnet only up to its cancellation; its completion, I7 and the HSS/LMS build
   rest on LiteSVM evidence.
 - **Assurance**: no third-party audit; self-assessed ratings.
@@ -920,7 +934,9 @@ host-only and feature-gated code) are counted separately and not as kills.
 It cannot claim that any of the code was reviewed by an independent party, that the HSS/LMS build works with a real
 HSM, or that a hybrid wallet with the escape enabled is protected by two factors. It can claim that every figure in this paper is computed from an artifact that CI regenerates, that each
 weakness named by the second review is fixed in code with tests and killed mutants or stated above, that Devnet
-serves the measured build, and that the self-governed program reached it through a rehearsed PQ + guardian upgrade.
+serves the measured build, that the self-governed program reached it through a rehearsed PQ + guardian upgrade, and
+that its upgrade authority is now a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock (whose three seeds
+one maintainer still holds).
 
 ---
 
@@ -943,7 +959,7 @@ Every check that protects the wallet owner before something is signed, and the w
 | Item | Status | Reason or next step |
 |---|---|---|
 | Deploy protocol v4 to Devnet, regenerate Devnet evidence | done ({{devnet.deployedAt}}) | rehearsed on a copy, then upgraded through PQ + guardian (Section 9.3) |
-| Stage 2: 2-of-3 PQ Squads, 24 h time lock | scripted, needs approval | `handoff-to-squads` |
+| Stage 2: 2-of-3 PQ Squads, 24 h time lock | done ({{st2.date}}) | next: member seeds held by different people |
 | Non-circular governance member | tested in LiteSVM (Vector Falcon-512) | Vector is not deployed; its verifiers' upgrade key is Ed25519 |
 | HSS/LMS build with an HSM | built and tested with a software signer | an HSM with LMS support and a deployment |
 | $n = 24$ TypeScript signer and deployment | deferred | custody (HSS/LMS) was prioritized; $n = 24$ remains a benchmark |
@@ -966,8 +982,7 @@ Every check that protects the wallet owner before something is signed, and the w
 `docs/MAINNET_CANARY.md` sets the canary criteria (second review, item 18): a third-party audit of the exact build,
 stage-2 governance with a time lock, deposit limits per wallet and in total, published freeze conditions, a bake-in
 period on Devnet with the watcher running, and no deployment before all of them hold. Nothing was deployed to mainnet.
-The remaining Devnet command that needs the operator's approval, the stage-2 hand-off, is listed in
-`docs/RELEASE_NOTES_v0.5.0-rc.1.md`.
+Every Devnet step of this release, all run with the operator's approval, is listed in `docs/RELEASE_NOTES_v0.5.0.md`.
 
 ---
 
@@ -1076,6 +1091,7 @@ Access dates: December 15-16, 2026 (Section 13.1 gives the day for on-chain read
 | Devnet upgrade | {{devup.from8}} → {{devup.to8}}; extend {{devup.extendBytes}} B; rehearsal {{devup.reh.tx}} tx | [R5] `lastUpgrade`, `upgradeRehearsals`; [R10] |
 | CI upgrade rehearsal | {{reh.from8}} → {{reh.cand8}} | `docs/assurance/upgrade-rehearsal.json` |
 | Escape watcher on Devnet | critical alert for the escape start | `docs/assurance/escape-watch-devnet.log` |
+| Stage-2 governance | vault `{{st2.vault8}}…`, {{st2.threshold}}, time lock {{st2.timeLock}} s; {{st2.tx}} tx | [R5] `stage2`, `docs/self-governance-evidence.json`; [R10] `governance` |
 | HSS/LMS build costs | Section 10.3 | [R18] |
 | Squads composition | Sections 8.5, 9.2 | [R14] |
 | Vector member | {{vsq.1.cu}} CU approve | [R19] |
@@ -1111,4 +1127,8 @@ correction to our own mutation script, which had credited one kill to a build th
 throwaway copy and upgraded on Devnet to the measured build through its own PQ + guardian authority, and the
 end-to-end evidence was regenerated with a protocol v4 section (Sections 9.3, 12.4). Running the escape watcher
 against that evidence found that the SDK could not read its own v1 transactions back from the RPC; fixed with
-regression tests (Section 8.3).
+regression tests (Section 8.3). Stage 2 then moved the upgrade authority to a 2-of-3 Squads multisig of PQ wallets with
+a 24-hour time lock, after the proposal path was proven on a twin multisig; that run found that the SDK's v1 default
+could not load the Squads program (SR-67), and that the operator scripts tracked leaves only in memory, so a leaf
+seen by an RPC node in a failed preflight could have been signed again by a later run (SR-68); both fixed
+(Section 9.3).

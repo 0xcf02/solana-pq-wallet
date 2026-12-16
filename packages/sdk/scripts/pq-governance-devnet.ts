@@ -610,7 +610,40 @@ async function recordDeployment() {
     deployTx: string;
     governance?: Record<string, unknown>;
   };
-  if (prev.elfSha256 === sha) throw new Error(`docs/deployment.json already records ${sha.slice(0, 8)}`);
+  if (prev.elfSha256 === sha) {
+    // Same build, new authority: record the stage-2 hand-off, checked on chain.
+    const st2 = (JSON.parse(readFileSync(evidencePath, 'utf8')) as {
+      stage2?: { multisig: string; vault: string; members: string[]; threshold: number; timeLockSeconds: number; ranAt: string; evidence: Evidence[] };
+    }).stage2;
+    const g = await fetchProgramGovernance(conn, program);
+    if (!st2 || !g.authority || g.authority.toBase58() !== st2.vault) {
+      throw new Error(`docs/deployment.json already records ${sha.slice(0, 8)} and no stage-2 hand-off matches the chain (authority ${g.authority?.toBase58()})`);
+    }
+    if ((await deployedSha(program, elf.length)) !== sha) throw new Error('the program no longer serves the recorded ELF');
+    if ((prev as { upgradeAuthority?: string }).upgradeAuthority === st2.vault) throw new Error('docs/deployment.json already records the stage-2 authority');
+    const pkg = JSON.parse(readFileSync(resolve(here, '../package.json'), 'utf8')) as { version: string };
+    const stage1 = prev.governance ?? {};
+    const next = {
+      ...prev,
+      release: `v${pkg.version}`,
+      upgradeAuthority: st2.vault,
+      governance: {
+        model: `Squads v4 ${st2.threshold}-of-${st2.members.length} multisig of PQ wallets of this program, time lock ${st2.timeLockSeconds} s (stage 2)`,
+        multisig: st2.multisig,
+        vault: st2.vault,
+        members: st2.members,
+        threshold: st2.threshold,
+        timeLockSeconds: st2.timeLockSeconds,
+        handoffTx: st2.evidence.find((e) => /SetAuthority/.test(e.step))?.signature,
+        handedOffAt: st2.ranAt,
+        lastDeploySlot: g.lastDeploySlot.toString(),
+        stage1,
+      },
+    };
+    writeFileSync(depPath, JSON.stringify(next, null, 2) + '\n');
+    console.log(`wrote ${depPath}: upgrade authority -> ${st2.vault}`);
+    return;
+  }
   const last = (JSON.parse(readFileSync(evidencePath, 'utf8')) as {
     lastUpgrade?: { fromElfSha256: string; toElfSha256: string; ranAt: string; evidence: Evidence[] };
   }).lastUpgrade;
