@@ -1,6 +1,24 @@
 # Governance of the Solana PQ Wallet program itself (SR-06, gap 4)
 
-Status on 2026-12-15: **stage 1 executed on Devnet; stage 2 designed, tested in LiteSVM and scripted.**
+Status on 2026-12-16: **stage 1 executed on Devnet; every upgrade must pass a rehearsal (v0.5.0); stage 2 scripted from
+the PQ + Guardian authority, not run (it needs the operator's approval).**
+
+## 0a. The mandatory upgrade rehearsal (v0.5.0, second review item 13)
+
+The governance wallet is verified by the program it governs. An upgrade to a build whose authorization path is broken
+would lose the authority for good and freeze the program and every wallet. So every upgrade is rehearsed first:
+
+- **LiteSVM, in CI on every push** (`tests/integration/tests/upgrade_rehearsal.rs`): the ELF Devnet serves
+  (`node scripts/fetch-live-elf.mjs`, checked against `docs/deployment.json`) is deployed to a copy with the live
+  ProgramData capacity, handed to a PQ + Guardian wallet of the copy, upgraded to the candidate under the live code,
+  and the candidate upgrades **itself** again under its own code, then still authorizes PQ actions. Output:
+  `docs/assurance/upgrade-rehearsal.json`. A mutant whose `Execute` cannot reach loader-v3 passes the first upgrade and
+  fails the second: the rehearsal alone catches it.
+- **Devnet, on a throwaway copy** (`npm run pq-governance:devnet -- rehearse-upgrade`): the same sequence on chain,
+  recorded under `upgradeRehearsals[<candidate sha256>]` in `docs/pq-governance-evidence.json`.
+- `npm run pq-governance:devnet -- upgrade` refuses a candidate unless **both** records cover exactly the live →
+  candidate transition, and extends the ProgramData first if needed. The loader refuses an `ExtendProgram` below
+  10,240 bytes; the v4 build needs one (the live ProgramData holds 46,800 bytes).
 
 ## 0. Stage 1 (done): PQ + Guardian
 
@@ -30,12 +48,17 @@ Later upgrades from stage 1: write the build to a buffer, set the buffer's autho
 the guardian as fee payer. A build larger than the current 46,800-byte ProgramData needs a (permissionless)
 `ExtendProgram` first.
 
-## Stage 2 (designed): threshold and time lock
+## Stage 2 (scripted): threshold and time lock
 
-Moving from stage 1 to stage 2 is a PQ + guardian-signed `SetAuthority` to the Squads vault
-(`PqUpgradeAuthority.setAuthority(program, vault)`), not the Ed25519 `handoff` command below, which assumes the
-authority is still an Ed25519 key. Running it spends Devnet SOL and changes the authority again, so it waits for the
-operator's approval.
+Moving from stage 1 to stage 2 is a PQ + guardian-signed `SetAuthority` to the Squads vault:
+`npm run pq-governance:devnet -- handoff-to-squads`, after `self-governance:devnet setup` created the multisig. It
+refuses unless the multisig on chain is 2-of-3, has a time lock of at least 86,400 s, has no config authority, and its
+members are this program's PQ wallets from `SQUADS_SEEDS_FILE`. (The Ed25519 `handoff` of `self-governance:devnet`
+only applies while the authority is an Ed25519 key, which it no longer is.) Running it spends Devnet SOL and changes
+the authority again, so it waits for the operator's approval.
+
+**On Devnet, Squads v4 itself is upgradeable by an Ed25519 key** (`docs/ecosystem-onchain.json`), unlike mainnet,
+where it is immutable. A Devnet stage 2 therefore rests on a Squads program that a classical key can change.
 
 ## 1. Target state
 
@@ -75,9 +98,12 @@ stuck at that build. Mitigations, in order:
    members need. `scripts/verify-build.sh` ties the buffer's SHA-256 to that commit.
 3. **Time lock.** 24 hours between approval and execution, so a bad build can be withdrawn by approving
    nothing else and letting the proposal stay unexecuted.
-4. **Not done here: an independent PQ path.** A member that does not depend on this program (for example
-   a Squads native Falcon-512 or ML-DSA signer, which Squads reports for early Q1 2027) would remove the
-   circularity. Tracked in the roadmap.
+4. **Mandatory rehearsal** (section 0a): no upgrade is proposed for a build that has not upgraded itself on a copy.
+5. **An independent PQ path: tested, not deployable yet.** In LiteSVM a Blueshift Vector account controlled by a
+   Falcon-512 key voted beside two PQ wallets of this program in one 2-of-3 Squads multisig
+   (`tests/integration/tests/squads.rs`, `docs/vector-squads.json`). Such a member does not depend on this program.
+   Vector is not deployed (its README, commit `4a6177e`; no program at its id on Devnet or mainnet), and its deployed
+   verifiers are upgradeable by one Ed25519 key, so this waits for both to change.
 
 ## 4. Path to freezing
 

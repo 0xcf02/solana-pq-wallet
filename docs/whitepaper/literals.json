@@ -1,0 +1,22 @@
+{
+  "purpose": "Numbers that may appear in the whitepaper's prose without a fact token: figures quoted from external sources, names, and the one wrong value the paper quotes to correct it. scripts/render-whitepaper.mjs fails on any other literal number.",
+  "allowed": {
+    "1,020": "the wrong n = 24 auth header size of whitepaper 2.1, quoted in Section 3 and Appendix B to correct it",
+    "1,232": "legacy and v0 transaction size limit (Solana runtime; SIMD-0385 [7])",
+    "4,096": "v1 transaction size limit, SIMD-0385 [7]",
+    "8,192": "proposed v1 limit, SIMD-0742 [19]",
+    "8192": "part of the title of SIMD-0742 [19]",
+    "447,120,000": "mainnet activation slot of the SIMD-0385 feature gate, read on chain [7][R4]",
+    "492,480,000": "Devnet activation slot of the SIMD-0385 feature gate, read on chain [7][R4]",
+    "1,200": "Anza's estimate of logical qubits, lower bound [9][10]",
+    "1,450": "Anza's estimate of logical qubits, upper bound [9][10]",
+    "7,856": "SLH-DSA-SHA2-128s signature size, FIPS 205 [17]",
+    "12,000": "BPF cost of one Keccak-p[1600] permutation, SIMD-0579 [13]",
+    "1600": "part of the name Keccak-p[1600] (SIMD-0579 [13])",
+    "1.8": "registry post-Q-day spend size for FN-DSA-R3-512, KB, docs/PROTOCOL.md [5]",
+    "3.9": "registry post-Q-day spend size for ML-DSA-44, KB, docs/PROTOCOL.md [5]",
+    "8.1": "registry post-Q-day spend size for SLH-DSA-128s, KB, docs/PROTOCOL.md [5]",
+    "1,037": "Vector XMSS verifier signature size, Vector README at 4a6177e [27]",
+    "2.0": "the product version in the quoted Vector README sentence \"Vector 2.0 is not deployed\" [27]"
+  }
+}

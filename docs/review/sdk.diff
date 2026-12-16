@@ -1,0 +1,4010 @@
+diff --git a/packages/sdk/scripts/escape-watch.ts b/packages/sdk/scripts/escape-watch.ts
+new file mode 100644
+index 0000000..44eb659
+--- /dev/null
++++ b/packages/sdk/scripts/escape-watch.ts
+@@ -0,0 +1,113 @@
++/**
++ * Guardian-escape watcher (protocol v4, second review item 7).
++ *
++ * A wallet that opted into the guardian escape (`SetEscapeDelay`) can lose its
++ * guardian to whoever holds the PQ seed alone, once the opted-in delay has
++ * passed without a guardian co-signed action. This watcher is the guardian's
++ * early warning: it reads each wallet's state account (a running escape timer
++ * is reported even if the watcher started late) and the program's events in
++ * the wallet's transactions, and prints and optionally POSTs an alert for:
++ *
++ *   critical  pq:guardian-escape-started, pq:guardian-escaped, a running timer
++ *   warn      pq:escape-delay-set, pq:guardian-set
++ *
++ * Usage (read-only; it never signs or sends a transaction):
++ *
++ *   WALLETS=<wallet address>[,<wallet address>...] \
++ *   RPC_URL=https://api.devnet.solana.com \
++ *   WEBHOOK_URL=https://hooks.example/alert   # optional: JSON POST {severity, message, signature}
++ *   INTERVAL_SECS=60                          # poll interval
++ *   ONCE=1                                    # one pass; exit code 2 if a critical alert was found
++ *   npm run escape-watch -w packages/sdk
++ *
++ * `WALLETS` takes wallet (PDA) addresses or state addresses; the state account
++ * is found from the wallet's on-chain state by trying both.
++ */
++import { Connection, PublicKey } from '@solana/web3.js';
++import { checkWalletAlerts, decodeState, findStatePda, findWalletPda, PROGRAM_ID, type WalletAlert } from '../src/index.js';
++
++const rpc = process.env.RPC_URL ?? 'https://api.devnet.solana.com';
++const programId = new PublicKey(process.env.PROGRAM_ID ?? PROGRAM_ID.toBase58());
++const webhook = process.env.WEBHOOK_URL;
++const intervalMs = Number(process.env.INTERVAL_SECS ?? 60) * 1000;
++const once = process.env.ONCE === '1';
++const inputs = (process.env.WALLETS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
++if (inputs.length === 0) {
++  console.error('WALLETS is required: a comma-separated list of PQ wallet (or state) addresses');
++  process.exit(1);
++}
++
++const connection = new Connection(rpc, 'confirmed');
++
++/** Resolve an address that is either a state PDA or a wallet PDA. */
++async function resolve(addr: PublicKey): Promise<{ state: PublicKey; wallet: PublicKey }> {
++  const acc = await connection.getAccountInfo(addr);
++  if (acc && acc.owner.equals(programId)) {
++    const st = decodeState(acc.data);
++    return { state: addr, wallet: findWalletPda(st.vaultId, programId)[0] };
++  }
++  // A wallet PDA is system-owned: find its state through the transactions that touched it.
++  const sigs = await connection.getSignaturesForAddress(addr, { limit: 25 });
++  for (const s of sigs) {
++    const tx = await connection.getTransaction(s.signature, { maxSupportedTransactionVersion: 0 });
++    const keys = tx?.transaction.message.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses ?? undefined });
++    for (let i = 0; keys && i < keys.length; i++) {
++      const k = keys.get(i)!;
++      const info = await connection.getAccountInfo(k);
++      if (info?.owner.equals(programId) && info.data.length === 128) {
++        const st = decodeState(info.data);
++        if (findWalletPda(st.vaultId, programId)[0].equals(addr) && findStatePda(st.vaultId, programId)[0].equals(k)) {
++          return { state: k, wallet: addr };
++        }
++      }
++    }
++  }
++  throw new Error(`${addr.toBase58()} is neither a PQ wallet state account nor a wallet with a findable state`);
++}
++
++async function notify(a: WalletAlert): Promise<void> {
++  const line = `[${new Date().toISOString()}] ${a.severity.toUpperCase()} ${a.message}${a.signature ? ` (tx ${a.signature})` : ''}`;
++  (a.severity === 'critical' ? console.error : console.log)(line);
++  if (!webhook) return;
++  try {
++    await fetch(webhook, {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify({ severity: a.severity, message: a.message, signature: a.signature }),
++    });
++  } catch (e) {
++    console.error(`webhook failed: ${e instanceof Error ? e.message : String(e)}`);
++  }
++}
++
++async function main(): Promise<void> {
++  const targets = await Promise.all(inputs.map((s) => resolve(new PublicKey(s))));
++  const cursors = new Map<string, string | undefined>();
++  const reportedTimers = new Set<string>();
++  for (;;) {
++    let critical = false;
++    for (const t of targets) {
++      const key = t.state.toBase58();
++      // First pass looks at the last 100 transactions; later passes only at new ones.
++      const { alerts, newest } = await checkWalletAlerts(connection, { programId, ...t, until: cursors.get(key) });
++      cursors.set(key, newest);
++      for (const a of alerts) {
++        if (a.signature === null) {
++          // A running timer is re-reported once per watcher run, not every poll.
++          if (reportedTimers.has(key)) continue;
++          reportedTimers.add(key);
++        }
++        if (a.severity === 'critical') critical = true;
++        await notify(a);
++      }
++      if (!alerts.some((a) => a.signature === null)) reportedTimers.delete(key);
++    }
++    if (once) process.exit(critical ? 2 : 0);
++    await new Promise((r) => setTimeout(r, intervalMs));
++  }
++}
++
++main().catch((e) => {
++  console.error(e);
++  process.exit(1);
++});
+diff --git a/packages/sdk/scripts/pq-governance-devnet.ts b/packages/sdk/scripts/pq-governance-devnet.ts
+new file mode 100644
+index 0000000..3b98272
+--- /dev/null
++++ b/packages/sdk/scripts/pq-governance-devnet.ts
+@@ -0,0 +1,648 @@
++// SPDX-License-Identifier: BUSL-1.1
++// Copyright (c) 2026 0xcf02. Licensed under the Business Source License 1.1
++// (see LICENSE-BSL at the repository root). Change Date: 2030-12-16.
++// Change License: Apache-2.0.
++/**
++ * Self-governance of the Solana PQ Wallet program on Devnet (SR-06), by a
++ * PQ + Guardian hybrid wallet: the program's loader-v3 upgrade authority
++ * moves from one Ed25519 key to a PQ wallet PDA of the program itself, with
++ * that Ed25519 key kept as guardian (co-signer of every PQ action). After the
++ * hand-off an upgrade needs a Merkle-Winternitz signature AND the guardian;
++ * neither key alone can change the program.
++ *
++ * The wallet governs the very program that verifies its signatures, which
++ * the governed-demo run (`governance:devnet`) did not exercise. `rehearse`
++ * therefore runs the whole flow first on a throwaway copy of the exact ELF:
++ *
++ *   rehearse  deploy a copy of ELF_PATH (sha256 must be EXPECTED_SHA256,
++ *             ProgramData sized exactly like the live program) -> PQ wallet of
++ *             the copy -> SetGuardian -> SetAuthority(copy -> its own PQ PDA) ->
++ *             attacks (Ed25519 upgrade, PQ without guardian) -> permissionless
++ *             ExtendProgram -> hybrid PQ-signed self-upgrade to the same ELF ->
++ *             the copy still executes -> PQ-signed SetAuthority back to the
++ *             Ed25519 key (emergency path) -> Ed25519 closes the copy (rent back).
++ *   handoff   the same on the live program, minus the extend, the return and the
++ *             close: Initialize -> SetGuardian -> SetAuthority(PROGRAM_ID -> PQ PDA)
++ *             -> attacks -> hybrid PQ-signed self-upgrade to the identical ELF
++ *             (proves upgrades stay possible; the hash is unchanged).
++ *             Requires CONFIRM_HANDOFF=<program id>. Irreversible for the
++ *             Ed25519 key alone.
++ *   status    print the program's authority and the governance wallet state.
++ *
++ * Upgrades after the hand-off (second review, item 13). The program governs
++ * itself, so a build whose authorization path is broken would lose the
++ * authority for good and freeze every wallet. Every upgrade is therefore
++ * rehearsed first, and `upgrade` refuses a candidate without both records:
++ *
++ *   rehearse-upgrade  on a throwaway copy deployed from the ELF the live
++ *             program serves (LIVE_ELF_PATH, default target/fixtures/live,
++ *             from `node scripts/fetch-live-elf.mjs`), with the live
++ *             ProgramData capacity: PQ + Guardian authority -> ExtendProgram
++ *             if the candidate is larger (at least 10,240 B, the loader's
++ *             minimum) -> upgrade to the candidate signed under the live code
++ *             -> the candidate upgrades itself again, signed under its own
++ *             code -> a PQ transfer under the candidate -> authority back to
++ *             the Ed25519 key -> close the copy. Records
++ *             `upgradeRehearsals[<candidate sha>]` in the evidence file.
++ *   upgrade   the live program, only if docs/assurance/upgrade-rehearsal.json
++ *             (LiteSVM, CI) and the Devnet rehearsal record both name the
++ *             live hash as `from` and the candidate as `candidate`. Requires
++ *             CONFIRM_UPGRADE=<program id> and the governance seed in
++ *             SEEDS_FILE; extends the ProgramData first if needed.
++ *   handoff-to-squads  stage 2: PQ + guardian SetAuthority(program -> the
++ *             Squads vault created by `self-governance:devnet setup`, whose
++ *             seeds are in SQUADS_SEEDS_FILE). Refused unless the multisig on
++ *             chain is 2-of-3, has a time lock of at least 86,400 s, has no
++ *             config authority, and its members are PQ wallets of this
++ *             program. Requires CONFIRM_SQUADS_HANDOFF=<program id>.
++ *
++ * Env: RPC_URL (default Devnet; mainnet refused), PAYER_KEYPAIR (current
++ * upgrade authority, fee payer and guardian), PROGRAM_ID, ELF_PATH,
++ * EXPECTED_SHA256, SEEDS_FILE (the governance master seed is written there,
++ * mode 600, before anything is sent; never commit it). Evidence is written to
++ * docs/pq-governance-evidence.json.
++ */
++import { existsSync, readFileSync, writeFileSync } from 'node:fs';
++import { dirname, resolve } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import {
++  ComputeBudgetProgram,
++  Keypair,
++  PublicKey,
++  SystemProgram,
++  Transaction,
++  TransactionInstruction,
++  type Signer,
++} from '@solana/web3.js';
++import {
++  createConnection,
++  decodeProgramError,
++  explorerAddressUrl,
++  explorerTxUrl,
++  PqWallet,
++  PqWalletClient,
++  randomBytes,
++  sha256v,
++  squadsMultisigPda,
++  squadsVaultPda,
++  SQUADS_V4_PROGRAM_ID,
++  toHex,
++  type SendResult,
++} from '../src/index.js';
++import {
++  BUFFER_METADATA_BYTES,
++  closeIx,
++  createBufferAccountIx,
++  deployWithMaxDataLenIx,
++  fetchProgramGovernance,
++  initializeBufferIx,
++  LOADER_V3_ID,
++  PROGRAM_ACCOUNT_BYTES,
++  PROGRAMDATA_METADATA_BYTES,
++  PqUpgradeAuthority,
++  programDataAddress,
++  setAuthorityIx,
++  upgradeIx,
++  writeBufferIx,
++  WRITE_CHUNK_BYTES,
++} from '../src/governance.js';
++
++const here = dirname(fileURLToPath(import.meta.url));
++const evidencePath = resolve(here, '../../../docs/pq-governance-evidence.json');
++const rpc = process.env.RPC_URL ?? 'https://api.devnet.solana.com';
++if (/mainnet/i.test(rpc)) throw new Error('refusing to run against mainnet');
++const conn = createConnection(rpc);
++const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
++const loadKey = (path: string) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, 'utf8')) as number[]));
++const payer = loadKey(process.env.PAYER_KEYPAIR ?? `${process.env.HOME}/.config/solana/id.json`);
++const LIVE_PROGRAM = new PublicKey(process.env.PROGRAM_ID ?? 'PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp');
++
++interface Evidence {
++  step: string;
++  signature: string;
++  explorer: string;
++  ok: boolean;
++  txBytes?: number;
++  computeUnits?: number | null;
++  error?: string;
++  note?: string;
++}
++
++const evidence: Evidence[] = [];
++function log(e: Evidence) {
++  evidence.push(e);
++  const m = e.txBytes ? ` | ${e.txBytes} B | ${e.computeUnits ?? '?'} CU` : '';
++  console.log(`${e.ok ? 'OK  ' : 'FAIL'} ${e.step}${m}${e.error ? ` | ${e.error}` : ''}\n     ${e.explorer}`);
++  if (!e.ok) throw new Error(`step failed: ${e.step}`);
++}
++const record = (step: string, r: Pick<SendResult, 'signature' | 'txBytes' | 'computeUnits'>) =>
++  log({ step, signature: r.signature, explorer: explorerTxUrl(r.signature), ok: true, txBytes: r.txBytes, computeUnits: r.computeUnits });
++
++/** Retry an RPC read on rate limits and transient network errors. */
++async function rpcRetry<T>(f: () => Promise<T>): Promise<T> {
++  for (let attempt = 0; ; attempt++) {
++    try {
++      return await f();
++    } catch (e) {
++      if (attempt >= 8 || !/429|fetch failed|timed? ?out|ECONNRESET|socket/i.test(String(e))) throw e;
++      await sleep(1_500 * (attempt + 1));
++    }
++  }
++}
++
++let cachedHash: { blockhash: string; lastValidBlockHeight: number; at: number } | null = null;
++async function recentBlockhash() {
++  if (!cachedHash || Date.now() - cachedHash.at > 20_000) {
++    cachedHash = { ...(await rpcRetry(() => conn.getLatestBlockhash('confirmed'))), at: Date.now() };
++  }
++  return cachedHash;
++}
++
++/**
++ * Confirm by polling signature status (no websocket subscriptions, which the
++ * public Devnet RPC rate-limits) and rebroadcast until the blockhash expires.
++ * Returns the transaction error, or null.
++ */
++async function confirmPolling(signature: string, raw: Buffer, lastValidBlockHeight: number): Promise<unknown> {
++  for (let i = 0; ; i++) {
++    await sleep(1_500);
++    const st = (await rpcRetry(() => conn.getSignatureStatuses([signature]))).value[0];
++    if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) return st.err;
++    if (i % 3 === 2) {
++      const height = await rpcRetry(() => conn.getBlockHeight('confirmed'));
++      if (height > lastValidBlockHeight) throw new Error(`blockhash expired before ${signature} confirmed`);
++      await conn.sendRawTransaction(raw, { skipPreflight: true }).catch(() => undefined);
++    }
++  }
++}
++
++/** An Ed25519-only legacy transaction paid by the payer, with retries on transient RPC errors. */
++async function sendPlain(ixs: TransactionInstruction[], signers: Signer[] = [], cuLimit?: number) {
++  for (let attempt = 0; ; attempt++) {
++    try {
++      const { blockhash, lastValidBlockHeight } = await recentBlockhash();
++      const tx = new Transaction({ feePayer: payer.publicKey, blockhash, lastValidBlockHeight });
++      if (cuLimit) tx.add(ComputeBudgetProgram.setComputeUnitLimit({ units: cuLimit }));
++      tx.add(...ixs);
++      tx.sign(payer, ...signers);
++      const raw = tx.serialize();
++      const signature = await conn.sendRawTransaction(raw);
++      const err = await confirmPolling(signature, raw, lastValidBlockHeight);
++      if (err) throw new Error(`transaction ${signature} failed: ${JSON.stringify(err)}`);
++      return { signature, txBytes: raw.length, computeUnits: null };
++    } catch (e) {
++      // Preflight errors from a stale blockhash or rate limits are retried; on-chain failures are not.
++      if (attempt >= 5 || /failed: /.test(String(e)) || !/429|expired|blockhash|fetch failed|timed? ?out/i.test(String(e))) throw e;
++      cachedHash = null;
++      await sleep(2_000 * (attempt + 1));
++    }
++  }
++}
++
++/** Send a transaction that must fail on chain, and record why it failed. */
++async function expectFailure(step: string, ixs: TransactionInstruction[], expect: RegExp, signers: Signer[] = []) {
++  cachedHash = null;
++  const { blockhash, lastValidBlockHeight } = await recentBlockhash();
++  const tx = new Transaction({ feePayer: payer.publicKey, blockhash, lastValidBlockHeight }).add(...ixs);
++  tx.sign(payer, ...signers);
++  const raw = tx.serialize();
++  const sig = await rpcRetry(() => conn.sendRawTransaction(raw, { skipPreflight: true }));
++  let text = 'landed without error';
++  try {
++    const err = await confirmPolling(sig, raw, lastValidBlockHeight);
++    if (err) text = JSON.stringify(err);
++  } catch (e) {
++    text = e instanceof Error ? e.message : String(e);
++  }
++  await sleep(1_500);
++  const landed = await rpcRetry(() => conn.getTransaction(sig, { commitment: 'confirmed', maxSupportedTransactionVersion: 0 }));
++  text += `\n${(landed?.meta?.logMessages ?? []).join('\n')}`;
++  const decoded = decodeProgramError(text);
++  const error = decoded ? `${decoded.name} (0x${decoded.code.toString(16)})` : (/incorrect authority|IncorrectAuthority/i.exec(text)?.[0] ?? text.split('\n')[0]!);
++  log({
++    step,
++    signature: sig,
++    explorer: explorerTxUrl(sig),
++    ok: text !== 'landed without error' && landed?.meta?.err != null && expect.test(text),
++    txBytes: raw.length,
++    computeUnits: landed?.meta?.computeUnitsConsumed ?? null,
++    error,
++    note: 'expected failure',
++  });
++}
++
++async function writeBuffer(elf: Uint8Array, authority: PublicKey): Promise<PublicKey> {
++  const buf = Keypair.generate();
++  const rent = await conn.getMinimumBalanceForRentExemption(BUFFER_METADATA_BYTES + elf.length);
++  await sendPlain([createBufferAccountIx(payer.publicKey, buf.publicKey, elf.length, rent), initializeBufferIx(buf.publicKey, payer.publicKey)], [buf]);
++  for (let o = 0; o < elf.length; o += WRITE_CHUNK_BYTES) {
++    await sendPlain([writeBufferIx(buf.publicKey, payer.publicKey, o, elf.subarray(o, o + WRITE_CHUNK_BYTES))]);
++    await sleep(250);
++  }
++  if (!authority.equals(payer.publicKey)) await sendPlain([setAuthorityIx(buf.publicKey, payer.publicKey, authority)]);
++  console.log(`buffer ${buf.publicKey.toBase58()} (${elf.length} B, authority ${authority.toBase58()})`);
++  return buf.publicKey;
++}
++
++function loadElf() {
++  const elf = readFileSync(resolve(process.env.ELF_PATH ?? resolve(here, '../../../target/deploy/pq_wallet.so')));
++  const sha = toHex(sha256v(elf));
++  const want = process.env.EXPECTED_SHA256;
++  if (!want || sha !== want) throw new Error(`ELF sha256 ${sha} does not match EXPECTED_SHA256 ${want}`);
++  return { elf, sha };
++}
++
++/** The ELF stored in a program's ProgramData, trimmed to `len` bytes. */
++async function deployedSha(program: PublicKey, len: number): Promise<string> {
++  const pd = await conn.getAccountInfo(programDataAddress(program), 'confirmed');
++  if (!pd) throw new Error('ProgramData not found');
++  return toHex(sha256v(pd.data.subarray(PROGRAMDATA_METADATA_BYTES, PROGRAMDATA_METADATA_BYTES + len)));
++}
++
++function newSeed(path: string): Uint8Array {
++  if (existsSync(path)) throw new Error(`${path} exists: refusing to overwrite a governance seed`);
++  const seed = randomBytes(32);
++  writeFileSync(path, JSON.stringify({ purpose: 'Solana PQ Wallet self-governance master seed (Devnet)', programId: '', masterSeedHex: Buffer.from(seed).toString('hex') }) + '\n', { mode: 0o600 });
++  const back = JSON.parse(readFileSync(path, 'utf8')) as { masterSeedHex: string };
++  if (back.masterSeedHex !== Buffer.from(seed).toString('hex')) throw new Error('seed backup did not read back');
++  return seed;
++}
++
++function annotateSeed(path: string, fields: Record<string, string>) {
++  const doc = JSON.parse(readFileSync(path, 'utf8')) as Record<string, string>;
++  writeFileSync(path, JSON.stringify({ ...doc, ...fields }, null, 2) + '\n', { mode: 0o600 });
++}
++
++/**
++ * Shared core: wallet of `program`, guardian on, authority handed to the PDA,
++ * attacks refused, hybrid self-upgrade to the identical ELF.
++ */
++async function govern(program: PublicKey, seed: Uint8Array, elf: Uint8Array, sha: string, label: string, seedsPath: string) {
++  const wallet = PqWallet.fromMasterSeed(seed, program);
++  const client = new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet' });
++  const gov = new PqUpgradeAuthority(client);
++  annotateSeed(seedsPath, { programId: program.toBase58(), walletPda: wallet.address.toBase58(), statePda: wallet.state.toBase58(), guardian: payer.publicKey.toBase58() });
++  console.log(`${label}: governance wallet ${wallet.address.toBase58()} (state ${wallet.state.toBase58()})`);
++
++  record(`${label}: Initialize the PQ governance wallet`, await client.initialize());
++  record(`${label}: SetGuardian: hybrid mode ON, guardian = ${payer.publicKey.toBase58()} (deployer key, fee payer)`, await client.setGuardian(payer));
++  const st = await client.requireState();
++  if (!st.guardian?.equals(payer.publicKey)) throw new Error('guardian not set on chain');
++
++  const before = await fetchProgramGovernance(conn, program);
++  if (!before.authority?.equals(payer.publicKey)) throw new Error(`upgrade authority is ${before.authority?.toBase58()}, not ${payer.publicKey.toBase58()}`);
++  record(
++    `${label}: SetAuthority: upgrade authority ${payer.publicKey.toBase58()} -> PQ wallet PDA ${wallet.address.toBase58()} (last Ed25519-only act)`,
++    await sendPlain([setAuthorityIx(programDataAddress(program), payer.publicKey, wallet.address)]),
++  );
++  const after = await fetchProgramGovernance(conn, program);
++  if (!after.authority?.equals(wallet.address)) throw new Error('hand-off not visible on chain');
++
++  // A buffer with the identical ELF, frozen under the PQ wallet.
++  const buffer = await writeBuffer(elf, wallet.address);
++
++  await expectFailure(
++    `${label}: Attack: the former Ed25519 authority tries to upgrade (expected: incorrect authority)`,
++    [upgradeIx(program, buffer, payer.publicKey, payer.publicKey)],
++    /incorrect authority|IncorrectAuthority|0x/i,
++  );
++  {
++    const { state, leaf, expirySlot } = await client.nextAuth();
++    // The spill is the wallet's own treasury: were the guardian listed (for
++    // example as spill), its fee-payer signature would count as the co-signature.
++    const action = wallet.execute({ epoch: state.epoch, leaf, expirySlot, instruction: upgradeIx(program, buffer, wallet.address, wallet.address) });
++    await client.tracker.markAttempted(wallet.state.toBase58(), state.epoch, leaf);
++    await expectFailure(
++      `${label}: Attack: valid PQ signature without the guardian (expected GuardianSignatureMissing)`,
++      [action.instruction],
++      /custom program error: 0xe|"Custom":14/,
++    );
++  }
++  return { wallet, client, gov, buffer };
++}
++
++async function selfUpgrade(label: string, program: PublicKey, gov: PqUpgradeAuthority, buffer: PublicKey, sha: string, len: number) {
++  const slotBefore = (await fetchProgramGovernance(conn, program)).lastDeploySlot;
++  const up = await gov.upgrade(program, buffer, payer.publicKey, { expectedSha256: sha });
++  record(`${label}: Hybrid PQ-signed self-upgrade (Execute -> loader-v3 Upgrade of this program, XMSS + guardian), ELF ${sha.slice(0, 8)}…`, up);
++  const g = await fetchProgramGovernance(conn, program);
++  if (g.lastDeploySlot <= slotBefore) throw new Error('lastDeploySlot did not advance');
++  const now = await deployedSha(program, len);
++  if (now !== sha) throw new Error(`deployed hash ${now} != ${sha}`);
++  console.log(`deployed hash after self-upgrade ${now}, lastDeploySlot ${g.lastDeploySlot}`);
++}
++
++function writeEvidence(summary: Record<string, unknown>) {
++  const prev = existsSync(evidencePath) ? (JSON.parse(readFileSync(evidencePath, 'utf8')) as Record<string, unknown>) : {};
++  writeFileSync(evidencePath, JSON.stringify({ cluster: 'devnet', ...prev, ...summary }, null, 2) + '\n');
++  console.log(`wrote ${evidencePath}`);
++}
++
++async function rehearse() {
++  const { elf, sha } = loadElf();
++  const seedsFile = process.env.SEEDS_FILE;
++  if (!seedsFile) throw new Error('SEEDS_FILE is required');
++  const seedsPath = `${seedsFile}.rehearsal-${Date.now()}.json`;
++  const seed = newSeed(seedsPath);
++
++  // A copy of the live program: same ELF, ProgramData sized to the ELF exactly.
++  const programKp = Keypair.generate();
++  const program = programKp.publicKey;
++  const buf = await writeBuffer(elf, payer.publicKey);
++  record(
++    'Rehearsal: deploy a copy of the live ELF (max data len = ELF length, like the live program)',
++    await sendPlain(
++      [
++        SystemProgram.createAccount({
++          fromPubkey: payer.publicKey,
++          newAccountPubkey: program,
++          lamports: await conn.getMinimumBalanceForRentExemption(PROGRAM_ACCOUNT_BYTES),
++          space: PROGRAM_ACCOUNT_BYTES,
++          programId: LOADER_V3_ID,
++        }),
++        deployWithMaxDataLenIx({ payer: payer.publicKey, program, buffer: buf, authority: payer.publicKey, maxDataLen: elf.length }),
++      ],
++      [programKp],
++      1_400_000,
++    ),
++  );
++  console.log(`rehearsal program ${program.toBase58()}`);
++  await sleep(3_000);
++
++  const { client, gov, buffer, wallet } = await govern(program, seed, elf, sha, 'Rehearsal', seedsPath);
++
++  // Anyone may extend ProgramData (loader-v3 ExtendProgram has no authority account).
++  const extend = new TransactionInstruction({
++    programId: LOADER_V3_ID,
++    keys: [
++      { pubkey: programDataAddress(program), isSigner: false, isWritable: true },
++      { pubkey: program, isSigner: false, isWritable: true },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++      { pubkey: payer.publicKey, isSigner: true, isWritable: true },
++    ],
++    data: Buffer.from([6, 0, 0, 0, ...new Uint8Array(new Uint32Array([10_240]).buffer)]),
++  });
++  record('Rehearsal: ExtendProgram +10,240 B while a PQ PDA holds the authority (room for a larger build)', await sendPlain([extend]));
++  await sleep(2_000);
++
++  await selfUpgrade('Rehearsal', program, gov, buffer, sha, elf.length);
++  await sleep(3_000);
++
++  // The upgraded copy still verifies PQ signatures: a second wallet initializes and rotates nothing.
++  const probe = PqWallet.fromMasterSeed(randomBytes(32), program);
++  record('Rehearsal: the self-upgraded copy still executes (Initialize a new wallet)', await new PqWalletClient(conn, probe, payer, { cluster: 'devnet' }).initialize());
++
++  // Emergency path: PQ + guardian hand the authority back to an Ed25519 key.
++  record('Rehearsal: hybrid PQ-signed SetAuthority back to the Ed25519 key (emergency path)', await gov.setAuthority(program, payer.publicKey));
++  const back = await fetchProgramGovernance(conn, program);
++  if (!back.authority?.equals(payer.publicKey)) throw new Error('return of the authority not visible');
++  record('Rehearsal: close the copy, rent back to the payer', await sendPlain([closeIx(programDataAddress(program), payer.publicKey, payer.publicKey, program)]));
++  void client;
++  writeEvidence({
++    rehearsal: {
++      program: program.toBase58(),
++      governanceWallet: wallet.address.toBase58(),
++      elfSha256: sha,
++      ranAt: new Date().toISOString(),
++      evidence: [...evidence],
++    },
++  });
++}
++
++async function handoff() {
++  const program = LIVE_PROGRAM;
++  if (process.env.CONFIRM_HANDOFF !== program.toBase58()) throw new Error(`set CONFIRM_HANDOFF=${program.toBase58()}`);
++  const { elf, sha } = loadElf();
++  const live = await deployedSha(program, elf.length);
++  if (live !== sha) throw new Error(`live program hash ${live} != ELF ${sha}: refusing`);
++  const seedsFile = process.env.SEEDS_FILE;
++  if (!seedsFile) throw new Error('SEEDS_FILE is required');
++  const seed = newSeed(seedsFile);
++
++  const { wallet, gov, buffer } = await govern(program, seed, elf, sha, 'PqV5', seedsFile);
++  await sleep(2_000);
++  await selfUpgrade('PqV5', program, gov, buffer, sha, elf.length);
++  const g = await fetchProgramGovernance(conn, program);
++  const handoffTx = evidence.find((e) => e.step.includes('SetAuthority: upgrade authority'))!.signature;
++  writeEvidence({
++    program: program.toBase58(),
++    programData: programDataAddress(program).toBase58(),
++    programExplorer: explorerAddressUrl(program.toBase58()),
++    governanceWallet: wallet.address.toBase58(),
++    governanceState: wallet.state.toBase58(),
++    guardian: payer.publicKey.toBase58(),
++    setAuthorityTx: handoffTx,
++    elfSha256: await deployedSha(program, elf.length),
++    upgradeAuthority: g.authority?.toBase58() ?? null,
++    lastDeploySlot: g.lastDeploySlot.toString(),
++    ranAt: new Date().toISOString(),
++    evidence: [...evidence],
++  });
++}
++
++async function status() {
++  const g = await fetchProgramGovernance(conn, LIVE_PROGRAM);
++  console.log(`program ${LIVE_PROGRAM.toBase58()} authority ${g.authority?.toBase58() ?? 'none (frozen)'} lastDeploySlot ${g.lastDeploySlot}`);
++}
++
++/** Smallest ExtendProgram the loader accepts (measured in upgrade_rehearsal.rs). */
++const MIN_EXTEND_BYTES = 10_240;
++
++function extendIx(program: PublicKey, bytes: number): TransactionInstruction {
++  return new TransactionInstruction({
++    programId: LOADER_V3_ID,
++    keys: [
++      { pubkey: programDataAddress(program), isSigner: false, isWritable: true },
++      { pubkey: program, isSigner: false, isWritable: true },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++      { pubkey: payer.publicKey, isSigner: true, isWritable: true },
++    ],
++    data: Buffer.from([6, 0, 0, 0, ...new Uint8Array(new Uint32Array([bytes]).buffer)]),
++  });
++}
++
++/** Bytes of ELF the ProgramData of `program` can hold. */
++async function capacity(program: PublicKey): Promise<number> {
++  const pd = await rpcRetry(() => conn.getAccountInfo(programDataAddress(program), 'confirmed'));
++  if (!pd) throw new Error('ProgramData not found');
++  return pd.data.length - PROGRAMDATA_METADATA_BYTES;
++}
++
++/** Extend `program` so it can hold `elfLen` bytes (no authority needed). */
++async function ensureCapacity(label: string, program: PublicKey, elfLen: number) {
++  const have = await capacity(program);
++  if (elfLen <= have) return;
++  const bytes = Math.max(elfLen - have, MIN_EXTEND_BYTES);
++  record(`${label}: ExtendProgram +${bytes} B (needs ${elfLen - have}; the loader's minimum is ${MIN_EXTEND_BYTES})`, await sendPlain([extendIx(program, bytes)]));
++  await sleep(2_000);
++}
++
++function loadLive(): { elf: Uint8Array; sha: string } {
++  const elf = readFileSync(resolve(process.env.LIVE_ELF_PATH ?? resolve(here, '../../../target/fixtures/live/pq_wallet.so')));
++  return { elf, sha: toHex(sha256v(elf)) };
++}
++
++async function rehearseUpgrade() {
++  const { elf: candidate, sha } = loadElf();
++  const live = loadLive();
++  const liveOnChain = await deployedSha(LIVE_PROGRAM, live.elf.length);
++  if (liveOnChain !== live.sha) throw new Error(`LIVE_ELF ${live.sha} is not what ${LIVE_PROGRAM.toBase58()} serves (${liveOnChain})`);
++  const seedsFile = process.env.SEEDS_FILE;
++  if (!seedsFile) throw new Error('SEEDS_FILE is required');
++  const seedsPath = `${seedsFile}.upgrade-rehearsal-${Date.now()}.json`;
++  const seed = newSeed(seedsPath);
++  const liveCapacity = await capacity(LIVE_PROGRAM);
++
++  // A copy of the live program: the live ELF, the live ProgramData capacity.
++  const programKp = Keypair.generate();
++  const program = programKp.publicKey;
++  const buf = await writeBuffer(live.elf, payer.publicKey);
++  record(
++    `Upgrade rehearsal: deploy a copy of the live ELF ${live.sha.slice(0, 8)}… (capacity ${liveCapacity} B, like the live program)`,
++    await sendPlain(
++      [
++        SystemProgram.createAccount({
++          fromPubkey: payer.publicKey,
++          newAccountPubkey: program,
++          lamports: await conn.getMinimumBalanceForRentExemption(PROGRAM_ACCOUNT_BYTES),
++          space: PROGRAM_ACCOUNT_BYTES,
++          programId: LOADER_V3_ID,
++        }),
++        deployWithMaxDataLenIx({ payer: payer.publicKey, program, buffer: buf, authority: payer.publicKey, maxDataLen: liveCapacity }),
++      ],
++      [programKp],
++      1_400_000,
++    ),
++  );
++  console.log(`rehearsal copy ${program.toBase58()}`);
++  await sleep(3_000);
++
++  // PQ + Guardian authority of the copy, attacks refused (same as the hand-off).
++  // The buffer it writes holds the candidate and is used by the first upgrade.
++  const { client, gov, wallet, buffer: b1 } = await govern(program, seed, candidate, sha, 'Upgrade rehearsal', seedsPath);
++  await ensureCapacity('Upgrade rehearsal', program, candidate.length);
++  // Signed under the live code, then under the candidate's own code.
++  await selfUpgrade('Upgrade rehearsal (signed under the live ELF)', program, gov, b1, sha, candidate.length);
++  await sleep(3_000);
++  const b2 = await writeBuffer(candidate, wallet.address);
++  await selfUpgrade('Upgrade rehearsal (signed under the candidate)', program, gov, b2, sha, candidate.length);
++  await sleep(3_000);
++  // The candidate still authorizes ordinary PQ actions of the governance wallet.
++  record(
++    'Upgrade rehearsal: PQ + guardian transfer under the candidate',
++    await client.transferSol(payer.publicKey, 1n),
++  );
++  record('Upgrade rehearsal: hybrid PQ-signed SetAuthority back to the Ed25519 key', await gov.setAuthority(program, payer.publicKey));
++  record('Upgrade rehearsal: close the copy, rent back to the payer', await sendPlain([closeIx(programDataAddress(program), payer.publicKey, payer.publicKey, program)]));
++  const prev = existsSync(evidencePath) ? (JSON.parse(readFileSync(evidencePath, 'utf8')) as { upgradeRehearsals?: Record<string, unknown> }) : {};
++  writeEvidence({
++    upgradeRehearsals: {
++      ...(prev.upgradeRehearsals ?? {}),
++      [sha]: { fromElfSha256: live.sha, candidateElfSha256: sha, copy: program.toBase58(), passed: true, ranAt: new Date().toISOString(), evidence: [...evidence] },
++    },
++  });
++}
++
++async function upgrade() {
++  const program = LIVE_PROGRAM;
++  if (process.env.CONFIRM_UPGRADE !== program.toBase58()) throw new Error(`set CONFIRM_UPGRADE=${program.toBase58()}`);
++  const { elf, sha } = loadElf();
++  const live = loadLive();
++  const liveOnChain = await deployedSha(program, live.elf.length);
++  if (liveOnChain !== live.sha) throw new Error(`the live program no longer serves ${live.sha}: fetch the live ELF and rehearse again`);
++  // Both rehearsals must cover exactly this transition.
++  const lite = JSON.parse(readFileSync(resolve(here, '../../../docs/assurance/upgrade-rehearsal.json'), 'utf8')) as Record<string, unknown>;
++  if (lite.passed !== true || lite.fromElfSha256 !== live.sha || lite.candidateElfSha256 !== sha) {
++    throw new Error(`docs/assurance/upgrade-rehearsal.json does not cover ${live.sha.slice(0, 8)} -> ${sha.slice(0, 8)}: run the LiteSVM rehearsal`);
++  }
++  const dev = (JSON.parse(readFileSync(evidencePath, 'utf8')) as { upgradeRehearsals?: Record<string, { fromElfSha256: string; passed: boolean }> })
++    .upgradeRehearsals?.[sha];
++  if (!dev?.passed || dev.fromElfSha256 !== live.sha) {
++    throw new Error(`no passing Devnet rehearsal of ${live.sha.slice(0, 8)} -> ${sha.slice(0, 8)}: run rehearse-upgrade first`);
++  }
++  const seedsFile = process.env.SEEDS_FILE;
++  if (!seedsFile) throw new Error('SEEDS_FILE is required (the governance seed)');
++  const doc = JSON.parse(readFileSync(seedsFile, 'utf8')) as { masterSeedHex: string; programId: string };
++  if (doc.programId !== program.toBase58()) throw new Error(`${seedsFile} is not the governance seed of ${program.toBase58()}`);
++  const wallet = PqWallet.fromMasterSeed(Uint8Array.from(Buffer.from(doc.masterSeedHex, 'hex')), program);
++  const client = new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet' });
++  const gov = new PqUpgradeAuthority(client);
++  const g = await fetchProgramGovernance(conn, program);
++  if (!g.authority?.equals(wallet.address)) throw new Error(`upgrade authority is ${g.authority?.toBase58()}, not the governance wallet`);
++
++  await ensureCapacity('PqV5', program, elf.length);
++  const buffer = await writeBuffer(elf, wallet.address);
++  await selfUpgrade('PqV5 upgrade', program, gov, buffer, sha, elf.length);
++  writeEvidence({ lastUpgrade: { fromElfSha256: live.sha, toElfSha256: sha, ranAt: new Date().toISOString(), evidence: [...evidence] } });
++}
++
++/** Fields of a Squads v4 `Multisig` account this hand-off depends on. */
++function parseMultisig(d: Uint8Array) {
++  const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
++  const configAuthority = new PublicKey(d.subarray(40, 72));
++  const threshold = v.getUint16(72, true);
++  const timeLock = v.getUint32(74, true);
++  let o = 94; // after transaction_index and stale_transaction_index
++  o += d[o] === 1 ? 33 : 1; // rent_collector: Option<Pubkey>
++  o += 1; // bump
++  const n = v.getUint32(o, true);
++  o += 4;
++  const members: PublicKey[] = [];
++  for (let i = 0; i < n; i++, o += 33) members.push(new PublicKey(d.subarray(o, o + 32)));
++  return { configAuthority, threshold, timeLock, members };
++}
++
++async function handoffToSquads() {
++  const program = LIVE_PROGRAM;
++  if (process.env.CONFIRM_SQUADS_HANDOFF !== program.toBase58()) throw new Error(`set CONFIRM_SQUADS_HANDOFF=${program.toBase58()}`);
++  const squadsFile = process.env.SQUADS_SEEDS_FILE;
++  if (!squadsFile) throw new Error('SQUADS_SEEDS_FILE is required (written by self-governance:devnet setup)');
++  const sq = JSON.parse(readFileSync(squadsFile, 'utf8')) as { createKey: number[]; seeds: string[] };
++  const createKey = Keypair.fromSecretKey(Uint8Array.from(sq.createKey)).publicKey;
++  const multisig = squadsMultisigPda(createKey);
++  const vault = squadsVaultPda(multisig, 0);
++  const acc = await rpcRetry(() => conn.getAccountInfo(multisig, 'confirmed'));
++  if (!acc || !acc.owner.equals(SQUADS_V4_PROGRAM_ID)) throw new Error(`multisig ${multisig.toBase58()} not found`);
++  const m = parseMultisig(acc.data);
++  const expected = sq.seeds.map((h) => PqWallet.fromMasterSeed(Uint8Array.from(Buffer.from(h, 'hex')), program).address.toBase58()).sort();
++  const actual = m.members.map((k) => k.toBase58()).sort();
++  if (m.threshold !== 2 || m.members.length !== 3) throw new Error(`multisig is ${m.threshold}-of-${m.members.length}, expected 2-of-3`);
++  if (m.timeLock < 86_400) throw new Error(`time lock is ${m.timeLock} s, expected at least 86,400 s`);
++  if (!m.configAuthority.equals(PublicKey.default)) throw new Error(`multisig has a config authority (${m.configAuthority.toBase58()}): it must be autonomous`);
++  if (JSON.stringify(expected) !== JSON.stringify(actual)) throw new Error('multisig members are not the PQ wallets of SQUADS_SEEDS_FILE under this program');
++
++  const seedsFile = process.env.SEEDS_FILE;
++  if (!seedsFile) throw new Error('SEEDS_FILE is required (the stage-1 governance seed)');
++  const doc = JSON.parse(readFileSync(seedsFile, 'utf8')) as { masterSeedHex: string; programId: string };
++  if (doc.programId !== program.toBase58()) throw new Error(`${seedsFile} is not the governance seed of ${program.toBase58()}`);
++  const wallet = PqWallet.fromMasterSeed(Uint8Array.from(Buffer.from(doc.masterSeedHex, 'hex')), program);
++  const gov = new PqUpgradeAuthority(new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet' }));
++  const g = await fetchProgramGovernance(conn, program);
++  if (!g.authority?.equals(wallet.address)) throw new Error(`upgrade authority is ${g.authority?.toBase58()}, not the stage-1 governance wallet`);
++  record(
++    `Stage 2: PQ + guardian SetAuthority(program -> Squads vault ${vault.toBase58()}, 2-of-3 PQ wallets, time lock ${m.timeLock} s)`,
++    await gov.setAuthority(program, vault),
++  );
++  const after = await fetchProgramGovernance(conn, program);
++  if (!after.authority?.equals(vault)) throw new Error('stage-2 hand-off not visible on chain');
++  writeEvidence({
++    stage2: { multisig: multisig.toBase58(), vault: vault.toBase58(), members: actual, threshold: 2, timeLockSeconds: m.timeLock, ranAt: new Date().toISOString(), evidence: [...evidence] },
++  });
++}
++
++const cmd = process.argv[2];
++const commands: Record<string, () => Promise<void>> = {
++  rehearse,
++  handoff,
++  status,
++  'rehearse-upgrade': rehearseUpgrade,
++  upgrade,
++  'handoff-to-squads': handoffToSquads,
++};
++(commands[cmd ?? ''] ?? (() => Promise.reject(new Error(`usage: ${Object.keys(commands).join(' | ')}`))))().catch(
++  (e) => {
++    console.error(e instanceof Error ? e.message : e);
++    if (evidence.length) console.error(JSON.stringify(evidence, null, 2));
++    process.exit(1);
++  },
++);
+diff --git a/packages/sdk/scripts/self-governance-devnet.ts b/packages/sdk/scripts/self-governance-devnet.ts
+new file mode 100644
+index 0000000..6517395
+--- /dev/null
++++ b/packages/sdk/scripts/self-governance-devnet.ts
+@@ -0,0 +1,216 @@
++/**
++ * Self-governance on Devnet (gap 4 / SR-06): move the Solana PQ Wallet
++ * program's own loader-v3 upgrade authority from one Ed25519 key to a 2-of-3
++ * Squads v4 multisig whose members are three PQ wallet PDAs, with a Squads
++ * time lock. From then on an upgrade (or the final freeze) needs two PQ
++ * signatures and the time lock; no Ed25519 key can change the program.
++ *
++ * NEVER run on mainnet. Every subcommand spends Devnet SOL and needs the
++ * operator's explicit approval. `handoff` is irreversible for the Ed25519 key.
++ *
++ *   setup             create 3 PQ wallets (seeds -> SEEDS_FILE, mode 600) and the multisig
++ *   handoff           SetAuthority(program -> Squads vault), signed by the current authority
++ *                     while that is an Ed25519 key (requires CONFIRM_HANDOFF=<program id>).
++ *                     Since the stage-1 hand-off (PQ + Guardian), use
++ *                     `pq-governance:devnet handoff-to-squads` instead.
++ *   propose-upgrade   write ELF_PATH to a buffer, give it to the vault, check its SHA-256,
++ *                     wallet 1 proposes the upgrade and approves it; refused unless
++ *                     docs/assurance/upgrade-rehearsal.json passed for live -> ELF_PATH
++ *   propose-freeze    wallet 1 proposes SetAuthority(program -> none) and approves it
++ *   approve <index>   wallet 2 approves proposal <index>
++ *   execute <index>   wallet 1 executes proposal <index> after the time lock
++ *
++ * Env: RPC_URL (default Devnet), PAYER_KEYPAIR (fees and rent),
++ * UPGRADE_AUTHORITY_KEYPAIR (current authority, for `handoff`; default
++ * PAYER_KEYPAIR), PROGRAM_ID (default the Devnet program), SEEDS_FILE,
++ * TIME_LOCK_SECONDS (default 86,400), ELF_PATH. Evidence is appended to
++ * docs/self-governance-evidence.json.
++ */
++import { existsSync, readFileSync, writeFileSync } from 'node:fs';
++import { dirname, resolve } from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { Keypair, PublicKey, Transaction, type TransactionInstruction } from '@solana/web3.js';
++import {
++  checkUpgradeBuffer,
++  createBufferAccountIx,
++  createConnection,
++  explorerTxUrl,
++  fetchProgramGovernance,
++  initializeBufferIx,
++  inspectBuffer,
++  MemoryLeafTracker,
++  PROGRAM_ID,
++  PqWallet,
++  PqWalletClient,
++  programDataAddress,
++  randomBytes,
++  setAuthorityIx,
++  sha256v,
++  squadsMultisigCreateIx,
++  squadsMultisigPda,
++  squadsProgramConfigPda,
++  squadsProposalApproveIx,
++  squadsProposalCreateIx,
++  squadsTransactionIndex,
++  squadsTreasuryFromConfig,
++  squadsVaultMessage,
++  squadsVaultPda,
++  squadsVaultTransactionCreateIx,
++  squadsVaultTransactionExecuteIx,
++  toHex,
++  upgradeIx,
++  writeBufferIx,
++  type SendResult,
++} from '../src/index.js';
++
++const here = dirname(fileURLToPath(import.meta.url));
++const evidencePath = resolve(here, '../../../docs/self-governance-evidence.json');
++const rpc = process.env.RPC_URL ?? 'https://api.devnet.solana.com';
++if (/mainnet/i.test(rpc)) throw new Error('refusing to run against mainnet');
++const conn = createConnection(rpc);
++const program = new PublicKey(process.env.PROGRAM_ID ?? PROGRAM_ID.toBase58());
++const loadKey = (path: string) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, 'utf8')) as number[]));
++const payer = loadKey(process.env.PAYER_KEYPAIR ?? `${process.env.HOME}/.config/solana/id.json`);
++const seedsFile = process.env.SEEDS_FILE;
++if (!seedsFile) throw new Error('SEEDS_FILE is required (where the three PQ master seeds are kept; never commit it)');
++
++interface Seeds {
++  createKey: number[];
++  seeds: string[];
++}
++function loadSeeds(): Seeds {
++  return JSON.parse(readFileSync(seedsFile!, 'utf8')) as Seeds;
++}
++
++function evidence(step: string, res: Pick<SendResult, 'signature' | 'txBytes' | 'computeUnits'> & { format?: string }, extra: Record<string, unknown> = {}) {
++  const doc = existsSync(evidencePath) ? (JSON.parse(readFileSync(evidencePath, 'utf8')) as { evidence: unknown[] }) : { evidence: [] };
++  const entry = { step, signature: res.signature, explorer: explorerTxUrl(res.signature), txBytes: res.txBytes, computeUnits: res.computeUnits, format: res.format, ...extra };
++  doc.evidence.push(entry);
++  writeFileSync(evidencePath, JSON.stringify({ cluster: 'devnet', program: program.toBase58(), ...doc }, null, 2) + '\n');
++  console.log(`OK   ${step}\n     ${entry.explorer}`);
++}
++
++async function sendLegacy(ixs: TransactionInstruction[], signers: Keypair[]) {
++  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
++  const tx = new Transaction({ feePayer: payer.publicKey, blockhash, lastValidBlockHeight }).add(...ixs);
++  tx.sign(payer, ...signers);
++  const raw = tx.serialize();
++  const signature = await conn.sendRawTransaction(raw);
++  await conn.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
++  return { signature, txBytes: raw.length, computeUnits: null };
++}
++
++function wallets() {
++  const s = loadSeeds();
++  const ws = s.seeds.map((hex) => PqWallet.fromMasterSeed(Uint8Array.from(Buffer.from(hex, 'hex')), program));
++  const createKey = Keypair.fromSecretKey(Uint8Array.from(s.createKey));
++  const multisig = squadsMultisigPda(createKey.publicKey);
++  return { ws, createKey, multisig, vault: squadsVaultPda(multisig, 0) };
++}
++
++/** Each PQ wallet signs its Squads calls with PQ-signed Execute in v1 transactions. */
++const client = (w: PqWallet) => new PqWalletClient(conn, w, payer, { tracker: new MemoryLeafTracker(), txFormat: 'v1', cluster: 'devnet' });
++
++async function nextIndex(multisig: PublicKey): Promise<bigint> {
++  const acc = await conn.getAccountInfo(multisig, 'confirmed');
++  if (!acc) throw new Error('multisig not found: run setup first');
++  return squadsTransactionIndex(acc.data) + 1n;
++}
++
++async function propose(label: string, ixs: TransactionInstruction[]) {
++  const { ws, multisig, vault } = wallets();
++  const index = await nextIndex(multisig);
++  const { message } = squadsVaultMessage(vault, ixs);
++  const a = client(ws[0]!);
++  evidence(`${label}: PQ wallet 1 creates vault transaction ${index}`, await a.execute(squadsVaultTransactionCreateIx({ multisig, index, creator: ws[0]!.address, rentPayer: payer.publicKey, message })));
++  evidence(`${label}: PQ wallet 1 creates proposal ${index}`, await a.execute(squadsProposalCreateIx({ multisig, index, creator: ws[0]!.address, rentPayer: payer.publicKey })));
++  evidence(`${label}: PQ wallet 1 approves proposal ${index} (1 of 2)`, await a.execute(squadsProposalApproveIx({ multisig, index, member: ws[0]!.address })));
++  writeFileSync(`${seedsFile}.proposal-${index}.json`, JSON.stringify({ index: index.toString(), ixs: ixs.map((ix) => ({ programId: ix.programId.toBase58(), keys: ix.keys.map((k) => ({ ...k, pubkey: k.pubkey.toBase58() })), data: toHex(ix.data) })) }, null, 2));
++  console.log(`proposal ${index} needs a second approval: approve ${index}`);
++}
++
++async function main() {
++  const [cmd, arg] = process.argv.slice(2);
++  if (cmd === 'setup') {
++    if (existsSync(seedsFile!)) throw new Error(`${seedsFile} exists: refusing to overwrite PQ seeds`);
++    const createKey = Keypair.generate();
++    const seeds = [0, 1, 2].map(() => Buffer.from(randomBytes(32)).toString('hex'));
++    writeFileSync(seedsFile!, JSON.stringify({ createKey: [...createKey.secretKey], seeds }), { mode: 0o600 });
++    const { ws, multisig, vault } = wallets();
++    for (const [i, w] of ws.entries()) evidence(`Initialize PQ wallet ${i + 1} (${w.address.toBase58()})`, await client(w).initialize());
++    const cfg = await conn.getAccountInfo(squadsProgramConfigPda(), 'confirmed');
++    if (!cfg) throw new Error('Squads ProgramConfig not found on this cluster');
++    const timeLock = Number(process.env.TIME_LOCK_SECONDS ?? 86_400);
++    const ix = squadsMultisigCreateIx({
++      treasury: squadsTreasuryFromConfig(cfg.data),
++      createKey: createKey.publicKey,
++      creator: payer.publicKey,
++      members: ws.map((w) => w.address),
++      threshold: 2,
++      timeLockSeconds: timeLock,
++    });
++    evidence(`Create 2-of-3 Squads multisig of PQ wallets, time lock ${timeLock} s (vault ${vault.toBase58()})`, await sendLegacy([ix], [createKey]), { multisig: multisig.toBase58(), vault: vault.toBase58(), members: ws.map((w) => w.address.toBase58()), timeLockSeconds: timeLock });
++    return;
++  }
++  if (cmd === 'handoff') {
++    if (process.env.CONFIRM_HANDOFF !== program.toBase58()) throw new Error(`set CONFIRM_HANDOFF=${program.toBase58()} to hand the upgrade authority to the Squads vault`);
++    const authority = loadKey(process.env.UPGRADE_AUTHORITY_KEYPAIR ?? process.env.PAYER_KEYPAIR ?? `${process.env.HOME}/.config/solana/id.json`);
++    const { vault } = wallets();
++    const before = await fetchProgramGovernance(conn, program);
++    if (!before.authority?.equals(authority.publicKey)) throw new Error(`upgrade authority is ${before.authority?.toBase58()}, not ${authority.publicKey.toBase58()}`);
++    evidence(`SetAuthority: program upgrade authority ${authority.publicKey.toBase58()} -> Squads vault ${vault.toBase58()} (last Ed25519 act)`, await sendLegacy([setAuthorityIx(programDataAddress(program), authority.publicKey, vault)], [authority]));
++    const after = await fetchProgramGovernance(conn, program);
++    if (!after.authority?.equals(vault)) throw new Error('hand-off did not land');
++    return;
++  }
++  if (cmd === 'propose-upgrade') {
++    const elf = readFileSync(process.env.ELF_PATH ?? resolve(here, '../../../target/deploy/pq_wallet.so'));
++    const { vault } = wallets();
++    const buffer = Keypair.generate();
++    const lamports = await conn.getMinimumBalanceForRentExemption(37 + elf.length);
++    await sendLegacy([createBufferAccountIx(payer.publicKey, buffer.publicKey, elf.length, lamports), initializeBufferIx(buffer.publicKey, payer.publicKey)], [buffer]);
++    for (let off = 0; off < elf.length; off += 950) await sendLegacy([writeBufferIx(buffer.publicKey, payer.publicKey, off, elf.subarray(off, off + 950))], []);
++    await sendLegacy([setAuthorityIx(buffer.publicKey, payer.publicKey, vault)], []);
++    const expected = toHex(sha256v(elf));
++    // Item 13: the members sign through the program they govern, so a build
++    // whose self-upgrade path is broken would freeze it. Require the LiteSVM
++    // rehearsal (live ELF -> candidate -> candidate) for exactly this pair.
++    const reh = JSON.parse(readFileSync(resolve(here, '../../../docs/assurance/upgrade-rehearsal.json'), 'utf8')) as Record<string, unknown>;
++    const pd = await conn.getAccountInfo(programDataAddress(program), 'confirmed');
++    const liveLen = Number(reh.fromElfBytes);
++    const liveSha = pd ? toHex(sha256v(pd.data.subarray(45, 45 + liveLen))) : '';
++    if (reh.passed !== true || reh.candidateElfSha256 !== expected || reh.fromElfSha256 !== liveSha) {
++      throw new Error(`no passing upgrade rehearsal of ${liveSha.slice(0, 8)} -> ${expected.slice(0, 8)} (docs/assurance/upgrade-rehearsal.json)`);
++    }
++    const b = checkUpgradeBuffer(await inspectBuffer(conn, buffer.publicKey, 'confirmed'), vault, expected);
++    console.log(`buffer ${buffer.publicKey.toBase58()} holds SHA-256 ${b.sha256}, authority = vault`);
++    await propose(`Upgrade to ${expected.slice(0, 16)}`, [upgradeIx(program, buffer.publicKey, payer.publicKey, vault)]);
++    return;
++  }
++  if (cmd === 'propose-freeze') {
++    const { vault } = wallets();
++    await propose('Freeze the program (SetAuthority -> none)', [setAuthorityIx(programDataAddress(program), vault, null)]);
++    return;
++  }
++  if (cmd === 'approve' || cmd === 'execute') {
++    const index = BigInt(arg ?? NaN);
++    const { ws, multisig } = wallets();
++    if (cmd === 'approve') {
++      evidence(`PQ wallet 2 approves proposal ${index} (2 of 2)`, await client(ws[1]!).execute(squadsProposalApproveIx({ multisig, index, member: ws[1]!.address })));
++      return;
++    }
++    const saved = JSON.parse(readFileSync(`${seedsFile}.proposal-${index}.json`, 'utf8')) as { ixs: { programId: string; keys: { pubkey: string; isSigner: boolean; isWritable: boolean }[]; data: string }[] };
++    const { TransactionInstruction: Ix } = await import('@solana/web3.js');
++    const ixs = saved.ixs.map((i) => new Ix({ programId: new PublicKey(i.programId), keys: i.keys.map((k) => ({ ...k, pubkey: new PublicKey(k.pubkey) })), data: Buffer.from(i.data, 'hex') }));
++    const { remaining } = squadsVaultMessage(wallets().vault, ixs);
++    evidence(`PQ wallet 1 executes proposal ${index} after the time lock`, await client(ws[0]!).execute(squadsVaultTransactionExecuteIx({ multisig, index, member: ws[0]!.address, remaining })));
++    console.log(JSON.stringify(await fetchProgramGovernance(conn, program), (_k, v) => (v instanceof PublicKey ? v.toBase58() : v), 2));
++    return;
++  }
++  throw new Error('usage: setup | handoff | propose-upgrade | propose-freeze | approve <index> | execute <index>');
++}
++
++main().catch((e) => {
++  console.error(e instanceof Error ? e.message : e);
++  process.exit(1);
++});
+diff --git a/packages/sdk/src/client.ts b/packages/sdk/src/client.ts
+index b2be572..ede4fb9 100644
+--- a/packages/sdk/src/client.ts
++++ b/packages/sdk/src/client.ts
+@@ -12,6 +12,7 @@ import {
+   PublicKey,
+   Transaction,
+   TransactionInstruction,
++  type AddressLookupTableAccount,
+   type Commitment,
+   type Signer,
+ } from '@solana/web3.js';
+@@ -22,6 +23,9 @@ import {
+   TOKEN_PROGRAM_ID,
+ } from '@solana/spl-token';
+ import {
++  CONFIRM_LEAF,
++  DEFAULT_EXPIRY_SLOTS,
++  PENDING_LEN,
+   PROGRAM_ERRORS,
+   ROTATION_FALLBACK_LEAVES,
+   ROTATION_LEAF,
+@@ -29,19 +33,39 @@ import {
+   TX_PACKET_LIMIT,
+ } from './constants.js';
+ import { Buffer } from 'buffer';
+-import { fromHex, toHex } from './bytes.js';
++import { bytesEqual, fromHex, toHex } from './bytes.js';
+ import {
+   LeafStateError,
+   MemoryLeafTracker,
+   pickNextLeaf,
+   reserveLeaf,
++  withLeafLock,
+   type LeafTracker,
+   type PendingIntent,
+ } from './leaf-tracker.js';
+ import { scanLeafExposures, type HistoryScanResult } from './history.js';
+-import { decodeState, isLeafSpent, type WalletState } from './state.js';
+-import type { PqWallet, SignedAction } from './wallet.js';
++import {
++  decodeEscapePolicy,
++  decodePending,
++  decodeState,
++  isLeafSpent,
++  type EscapePolicy,
++  type PendingRotation,
++  type WalletState,
++} from './state.js';
++import { expiryFrom, type PqWallet, type SignedAction } from './wallet.js';
+ import type { TransactionSubmitter } from './relay.js';
++import {
++  buildTransaction,
++  serializeTransaction,
++  signTransaction,
++  transactionId,
++  TX_LIMITS,
++  type TxFormat,
++  type V1Config,
++} from './tx-format.js';
++
++const SYSVAR_CLOCK = new PublicKey('SysvarC1ock11111111111111111111111111111111');
+ 
+ /** A local Ed25519 fee payer, or a remote submitter that adds the fee-payer signature. */
+ export type FeePayer = Signer | TransactionSubmitter;
+@@ -73,12 +97,26 @@ export interface ClientOptions {
+   historyScan?: boolean;
+   /** Delay between confirmation polls, in milliseconds (default 1,500). */
+   pollIntervalMs?: number;
++  /**
++   * Transaction format (gap 6): `legacy` (default, 1,232 B), `v0` with
++   * `lookupTables` (1,232 B, lookup tables shrink account lists), or `v1`
++   * (SIMD-0385, 4,096 B, no lookup tables; needed for n = 24 and large
++   * `Execute` calls). With `v1`, a rotation is staged and confirmed in one
++   * atomic transaction.
++   */
++  txFormat?: TxFormat;
++  /** Address lookup tables for `v0`. */
++  lookupTables?: AddressLookupTableAccount[];
++  /** v1 configuration (compute-unit and loaded-data limits default to 400,000 and 256 KiB). */
++  v1Config?: V1Config;
+ }
+ 
+ export interface SendResult {
+   signature: string;
+-  /** Serialized transaction size in bytes (limit: 1,232). */
++  /** Serialized transaction size in bytes (limit: 1,232 legacy / v0, 4,096 v1). */
+   txBytes: number;
++  /** Transaction format that was sent. */
++  format?: TxFormat;
+   /** Compute units consumed by the whole transaction, as reported by the RPC. */
+   computeUnits: number | null;
+   slot: number | null;
+@@ -132,6 +170,9 @@ export class PqWalletClient {
+   readonly expirySlots: number;
+   readonly historyScan: boolean;
+   readonly pollIntervalMs: number;
++  readonly txFormat: TxFormat;
++  readonly lookupTables: AddressLookupTableAccount[];
++  readonly v1Config: V1Config | undefined;
+   guardian: Signer | undefined;
+   /** Trees already scanned by this instance (for trackers without `historySynced`). */
+   private readonly scannedEpochs = new Set<number>();
+@@ -146,9 +187,12 @@ export class PqWalletClient {
+     this.tracker = opts.tracker ?? new MemoryLeafTracker();
+     this.commitment = opts.commitment ?? 'confirmed';
+     this.cluster = opts.cluster ?? 'devnet';
+-    this.expirySlots = opts.expirySlots ?? 300;
++    this.expirySlots = opts.expirySlots ?? DEFAULT_EXPIRY_SLOTS;
+     this.historyScan = opts.historyScan ?? true;
+     this.pollIntervalMs = opts.pollIntervalMs ?? 1500;
++    this.txFormat = opts.txFormat ?? 'legacy';
++    this.lookupTables = opts.lookupTables ?? [];
++    this.v1Config = opts.v1Config;
+     this.guardian = opts.guardian;
+   }
+ 
+@@ -177,6 +221,35 @@ export class PqWalletClient {
+     return st;
+   }
+ 
++  /** The staged rotation, if `RotateRoot` landed and `ConfirmRotation` has not. */
++  async fetchPending(): Promise<PendingRotation | null> {
++    const acc = await this.connection.getAccountInfo(this.wallet.pending, this.commitment);
++    if (!acc || !acc.owner.equals(this.wallet.programId) || acc.lamports === 0) return null;
++    try {
++      return decodePending(acc.data);
++    } catch {
++      return null;
++    }
++  }
++
++  /** The escape opt-in (protocol v4), if owner and guardian made one. */
++  async fetchEscapePolicy(): Promise<EscapePolicy | null> {
++    const acc = await this.connection.getAccountInfo(this.wallet.escape, this.commitment);
++    if (!acc || !acc.owner.equals(this.wallet.programId) || acc.lamports === 0) return null;
++    try {
++      return decodeEscapePolicy(acc.data);
++    } catch {
++      return null;
++    }
++  }
++
++  /** The cluster clock's unix timestamp (Clock sysvar), which the escape timer uses. */
++  async clusterUnixTime(): Promise<bigint> {
++    const acc = await this.connection.getAccountInfo(SYSVAR_CLOCK, this.commitment);
++    if (!acc || acc.data.length < 40) throw new PqWalletError('cannot read the Clock sysvar', null);
++    return Buffer.from(acc.data).readBigInt64LE(32);
++  }
++
+   async getBalance(): Promise<number> {
+     return this.connection.getBalance(this.wallet.address, this.commitment);
+   }
+@@ -197,7 +270,9 @@ export class PqWalletClient {
+    * Regular actions leave the top `ROTATION_FALLBACK_LEAVES` regular leaves
+    * free for rotation retries. A rotation uses leaf 63 first, then those.
+    */
+-  async nextAuth(opts: { rotation?: boolean } = {}): Promise<{ state: WalletState; leaf: number; expirySlot: bigint }> {
++  async nextAuth(
++    opts: { rotation?: boolean; replacePending?: boolean } = {},
++  ): Promise<{ state: WalletState; leaf: number; expirySlot: bigint }> {
+     const state = await this.requireState();
+     await this.syncLeafHistory(state);
+     return { state, ...(await this.reserveAuth(state, opts)) };
+@@ -250,13 +325,18 @@ export class PqWalletClient {
+     return res;
+   }
+ 
+-  private async reserveAuth(state: WalletState, opts: { rotation?: boolean }): Promise<{ leaf: number; expirySlot: bigint }> {
++  private async reserveAuth(
++    state: WalletState,
++    opts: { rotation?: boolean; replacePending?: boolean },
++  ): Promise<{ leaf: number; expirySlot: bigint }> {
+     const slot = await this.connection.getSlot(this.commitment);
+     const leaf = await reserveLeaf(this.tracker, this.wallet.state.toBase58(), state.epoch, (attempted) => {
+       if (!opts.rotation) return pickNextLeaf(state.spent, attempted, ROTATION_FALLBACK_LEAVES);
+-      return !isLeafSpent(state.spent, ROTATION_LEAF) && !attempted.includes(ROTATION_LEAF)
+-        ? ROTATION_LEAF
+-        : pickNextLeaf(state.spent, attempted);
++      const leaf63Free = !isLeafSpent(state.spent, ROTATION_LEAF) && !attempted.includes(ROTATION_LEAF);
++      // Protocol v4 (I7): a leaf-63 stage cannot replace a pending rotation
++      // unless 63 is the last leaf, so replacing one uses a spare leaf first.
++      if (opts.replacePending) return pickNextLeaf(state.spent, attempted) ?? (leaf63Free ? ROTATION_LEAF : null);
++      return leaf63Free ? ROTATION_LEAF : pickNextLeaf(state.spent, attempted);
+     });
+     if (leaf === null) {
+       throw new PqWalletError(
+@@ -266,12 +346,15 @@ export class PqWalletClient {
+         null,
+       );
+     }
+-    // A rotation is signed with expiry 0 (never expires): its digest then
++    // A leaf-63 rotation stage is signed with expiry 0: its digest then
+     // depends only on the seed, the tree and the leaf, so a retry on any
+     // device, with or without the local record, re-signs byte-identical
+     // bytes instead of a second message on the same one-time key (SR-01).
+-    // Landing it late can only move the owner to their own next tree.
+-    return { leaf, expirySlot: opts.rotation ? 0n : BigInt(slot + this.expirySlots) };
++    // Landing it late can only stage the owner's own next tree, and never
++    // replace a pending rotation (protocol v4, I7). Every other leaf, a spare
++    // rotation leaf included, signs with an expiry (required since v4).
++    const noExpiry = opts.rotation && leaf === ROTATION_LEAF;
++    return { leaf, expirySlot: noExpiry ? 0n : expiryFrom(slot, this.expirySlots) };
+   }
+ 
+   async transferSol(destination: PublicKey, lamports: bigint): Promise<SendResult> {
+@@ -290,6 +373,8 @@ export class PqWalletClient {
+     amount: bigint;
+     decimals?: number;
+     tokenProgram?: PublicKey;
++    /** Token-2022 transfer-hook accounts (see `PqWallet.transferToken`). */
++    hookAccounts?: { pubkey: PublicKey; isWritable: boolean }[];
+   }): Promise<SendResult> {
+     const tokenProgram = p.tokenProgram ?? TOKEN_PROGRAM_ID;
+     const decimals = p.decimals ?? (await getMint(this.connection, p.mint, this.commitment, tokenProgram)).decimals;
+@@ -312,11 +397,13 @@ export class PqWalletClient {
+       amount: p.amount,
+       decimals,
+       tokenProgram,
++      hookAccounts: p.hookAccounts,
+     });
+     const signers = this.guardianSigners(state.guardian);
+     // Bundle the ATA creation when it fits in one packet, otherwise send it first.
+-    const bundled = await this.buildTx([createAta, action.instruction], signers);
+-    if (wireSize(bundled) <= TX_PACKET_LIMIT) return this.sendAction(action, [createAta], signers);
++    if ((await this.sizeOf([createAta, action.instruction], signers)) <= TX_LIMITS[this.txFormat]) {
++      return this.sendAction(action, [createAta], signers);
++    }
+     await this.send([createAta]);
+     return this.sendAction(action, [], signers);
+   }
+@@ -332,41 +419,180 @@ export class PqWalletClient {
+   }
+ 
+   /**
+-   * Replenish keys: move to the next 64-leaf tree, same wallet address.
++   * Replenish keys: move to the next 64-leaf tree, same wallet address
++   * (protocol v3, two phases).
++   *
++   * 1. `RotateRoot` stages the next tree, signed with expiry 0 on leaf 63
++   *    (falling back to 62 and 61, with an expiry, if 63 already carries
++   *    another signature or a foreign tree is staged, which a leaf-63 stage
++   *    cannot replace in protocol v4), so its bytes are the same on every
++   *    attempt and device. The intent is
++   *    persisted before broadcast and resent byte for byte on retry, with the
++   *    current guardian (not part of the digest). A rotation intent stored by
++   *    v0.3.x (same digest, v2 account list) is resent with the v3 accounts.
++   * 2. `ConfirmRotation`, signed by leaf 0 of the new tree, installs it: the
++   *    program checks this proof of possession (SR-11). If a staged tree is
++   *    not ours (for example a client bug), it is restaged from a spare leaf.
+    *
+-   * The rotation is signed with expiry 0 on leaf 63 (falling back to leaves
+-   * 62 and 61 only if leaf 63 already carries another signature), so its
+-   * PQ-signed bytes are the same on every attempt and every device. The
+-   * intent is persisted before broadcast and resent byte for byte on retry,
+-   * with the current guardian (the guardian is not part of the digest). It
+-   * is cleared only once an independent read of the state account shows
+-   * the epoch has advanced: a relayer's or RPC node's word that the
+-   * transaction confirmed is not enough (security review SR-02).
++   * With `txFormat: 'v1'` both steps go in one atomic transaction. The whole
++   * flow holds a lock and needs a tracker that stores the pending intent
++   * (SR-14). The pending intent is cleared only when an independent read of
++   * the state shows the epoch has advanced (SR-02).
+    */
+-  async rotateRoot(): Promise<SendResult & { nextEpoch: number; resumed: boolean }> {
+-    const state = await this.requireState();
+-    await this.syncLeafHistory(state);
++  async rotateRoot(): Promise<SendResult & { nextEpoch: number; resumed: boolean; staged: SendResult | null }> {
++    if (!this.tracker.savePendingRotation || !this.tracker.loadPendingRotation) {
++      throw new PqWalletError('rotateRoot needs a leaf tracker that stores the pending rotation intent (SR-14)', null);
++    }
+     const stateKey = this.wallet.state.toBase58();
+-    const signers = this.guardianSigners(state.guardian);
+-    const nextEpoch = state.epoch + 1;
+-
+-    const pending = await this.tracker.loadPendingRotation?.(stateKey);
+-    if (pending) {
+-      if (await this.pendingStillValid(pending, state)) {
+-        const res = await this.send([pendingToInstruction(pending, state.guardian)], signers);
+-        await this.confirmRotation(stateKey, state.epoch);
+-        return { ...res, nextEpoch, resumed: true };
++    return withLeafLock(`pqw-rotate:${stateKey}`, async () => {
++      const state = await this.requireState();
++      await this.syncLeafHistory(state);
++      const signers = this.guardianSigners(state.guardian);
++      const nextEpoch = state.epoch + 1;
++      const expected = this.wallet.keys(nextEpoch);
++      const onChain = await this.fetchPending();
++      const ours =
++        !!onChain &&
++        onChain.nextEpoch === nextEpoch &&
++        bytesEqual(onChain.root, expected.root) &&
++        bytesEqual(onChain.pubSeed, expected.pubSeed);
++      const confirm = this.wallet.confirmRotation({ epoch: state.epoch, guardian: state.guardian, expirySlot: 0n });
++
++      let staged: SendResult | null = null;
++      let resumed = false;
++      if (!ours) {
++        const stored = await this.tracker.loadPendingRotation!(stateKey);
++        let stage: TransactionInstruction;
++        if (stored && (await this.pendingStillValid(stored, state))) {
++          stage = this.pendingInstruction(stored, state.guardian);
++          resumed = true;
++        } else {
++          if (stored) await this.clearPendingRotation(stateKey);
++          if (!onChain) await this.requirePendingRent();
++          const { leaf, expirySlot } = await this.reserveAuth(state, { rotation: true, replacePending: !!onChain });
++          const action = this.wallet.rotateRoot({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian });
++          // Persist before the signature leaves this process; a failed write aborts.
++          await this.tracker.savePendingRotation!(stateKey, actionToPending(action));
++          await this.tracker.markAttempted(stateKey, action.epoch, action.leaf);
++          stage = action.instruction;
++        }
++        if (this.txFormat === 'v1') {
++          await this.tracker.markAttempted(stateKey, nextEpoch, CONFIRM_LEAF);
++          const res = await this.send([stage, confirm.instruction], signers);
++          await this.confirmRotation(stateKey, state.epoch);
++          return { ...res, action: confirm, nextEpoch, resumed, staged: null };
++        }
++        staged = await this.send([stage], signers);
++        await this.waitForStaged(nextEpoch, expected.root);
+       }
+-      await this.clearPendingRotation(stateKey);
++      await this.tracker.markAttempted(stateKey, nextEpoch, CONFIRM_LEAF);
++      const res = await this.send([confirm.instruction], signers);
++      await this.confirmRotation(stateKey, state.epoch);
++      return { ...res, action: confirm, nextEpoch, resumed, staged };
++    });
++  }
++
++  /** The wallet pays the pending account's rent; check before signing anything. */
++  private async requirePendingRent(): Promise<void> {
++    const [rent, balance] = await Promise.all([
++      this.connection.getMinimumBalanceForRentExemption(PENDING_LEN, this.commitment),
++      this.connection.getBalance(this.wallet.address, this.commitment),
++    ]);
++    if (balance < rent) {
++      throw new PqWalletError(
++        `rotation needs ${rent} lamports in the wallet for the pending account (refunded on confirmation); it holds ${balance}`,
++        null,
++      );
++    }
++  }
++
++  /** Independent read: the staged tree on chain is ours. */
++  private async waitForStaged(nextEpoch: number, root: Uint8Array): Promise<void> {
++    for (let i = 0; i < 5; i++) {
++      const p = await this.fetchPending();
++      if (p && p.nextEpoch === nextEpoch && bytesEqual(p.root, root)) return;
++      if (i < 4) await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+     }
++    throw new PqWalletError('rotation stage reported as confirmed, but the staged tree is not on chain: the next rotateRoot() resends it', null);
++  }
+ 
+-    const { leaf, expirySlot } = await this.reserveAuth(state, { rotation: true });
+-    const action = this.wallet.rotateRoot({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian });
+-    // Persist before the signature leaves this process; a failed write aborts.
+-    await this.tracker.savePendingRotation?.(stateKey, actionToPending(action));
+-    const res = await this.sendAction(action, [], signers);
+-    await this.confirmRotation(stateKey, state.epoch);
+-    return { ...res, nextEpoch: action.nextEpoch, resumed: false };
++  /**
++   * Revoke leaves of the current tree whose signatures may be public but did
++   * not land (gap 9): the program burns them, so those signatures can never
++   * land later and the leaves are never signed again on any device. Signed
++   * by a fresh leaf with expiry 0.
++   */
++  async revokeLeaves(leaves: number[]): Promise<SendResult> {
++    const { state, leaf } = await this.nextAuth();
++    const action = this.wallet.revokeLeaves({ epoch: state.epoch, leaf, expirySlot: 0n, guardian: state.guardian, leaves });
++    return this.sendAction(action, [], this.guardianSigners(state.guardian));
++  }
++
++  /**
++   * Leaves this client attempted in the current tree that are not spent on
++   * chain (excluding the rotation reserve 61-63): candidates for
++   * `revokeLeaves`. Every one of them may have a public signature.
++   */
++  async exposedLeaves(): Promise<number[]> {
++    const state = await this.requireState();
++    const attempted = await this.tracker.attempted(this.wallet.state.toBase58(), state.epoch);
++    return attempted.filter((l) => l < ROTATION_LEAF - ROTATION_FALLBACK_LEAVES && !isLeafSpent(state.spent, l));
++  }
++
++  /**
++   * Guardian escape (gap 10), PQ-only, on a wallet whose owner and current
++   * guardian opted in (`setEscapeDelay`, protocol v4): the first call starts
++   * the timer, a call after `state.escapeAfter` (unix seconds of the cluster
++   * clock) removes the guardian. Throws before signing if there is no valid
++   * opt-in or the delay has not passed.
++   */
++  async guardianEscape(): Promise<SendResult & { completed: boolean }> {
++    const state = await this.requireState();
++    if (!state.guardian) throw new PqWalletError('the wallet has no guardian', null);
++    const policy = await this.fetchEscapePolicy();
++    if (!policy || !policy.guardian.equals(state.guardian)) {
++      throw new PqWalletError('guardian escape is off: owner and the current guardian never opted in (setEscapeDelay)', null);
++    }
++    if (state.escapeAfter !== 0n) {
++      const now = await this.clusterUnixTime();
++      if (now < state.escapeAfter) {
++        throw new PqWalletError(`guardian escape completes at unix time ${state.escapeAfter} (cluster clock now ${now})`, null);
++      }
++    }
++    const { leaf, expirySlot } = await this.nextAuth();
++    const action = this.wallet.guardianEscape({ epoch: state.epoch, leaf, expirySlot, currentGuardian: state.guardian });
++    const res = await this.sendAction(action);
++    return { ...res, completed: state.escapeAfter !== 0n };
++  }
++
++  /**
++   * Opt into the guardian escape with `delaySecs` (1 to 365 days), change the
++   * delay, or turn it off with 0n (protocol v4). The current guardian must
++   * co-sign. Turning it on means the PQ seed alone can remove the guardian
++   * after `delaySecs` unless the guardian co-signs any action first: run
++   * `scripts/escape-watch.ts` so the guardian learns when an escape starts.
++   */
++  async setEscapeDelay(delaySecs: bigint): Promise<SendResult> {
++    const { state, leaf, expirySlot } = await this.nextAuth();
++    if (!state.guardian) throw new PqWalletError('the wallet has no guardian', null);
++    const action = this.wallet.setEscapeDelay({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian, delaySecs });
++    return this.sendAction(action, [], this.guardianSigners(state.guardian));
++  }
++
++  /** Rebuild a stored stage intent with the current guardian and the v3 accounts. */
++  private pendingInstruction(p: PendingIntent, guardian: PublicKey | null): TransactionInstruction {
++    const ix = pendingToInstruction(p, guardian);
++    if (p.tag !== Tag.RotateRoot) return ix;
++    // v0.3.x stored RotateRoot with only the state account: same signed bytes,
++    // v3 account list.
++    const keys = [
++      { pubkey: this.wallet.state, isSigner: false, isWritable: true },
++      { pubkey: this.wallet.pending, isSigner: false, isWritable: true },
++      { pubkey: this.wallet.address, isSigner: false, isWritable: true },
++      { pubkey: new PublicKey('11111111111111111111111111111111'), isSigner: false, isWritable: false },
++      ...(guardian ? [{ pubkey: guardian, isSigner: true, isWritable: false }] : []),
++    ];
++    return new TransactionInstruction({ programId: ix.programId, keys, data: ix.data });
+   }
+ 
+   /**
+@@ -392,7 +618,7 @@ export class PqWalletClient {
+     );
+   }
+ 
+-  /** A stored rotation can be resent if its program, tree, leaf and expiry still match the chain. */
++  /** A stored stage intent can be resent if its program, tree, leaf and expiry still match the chain. */
+   private async pendingStillValid(p: PendingIntent, state: WalletState): Promise<boolean> {
+     if (p.tag !== Tag.RotateRoot || p.epoch !== state.epoch || isLeafSpent(state.spent, p.leaf)) return false;
+     if (p.programId !== this.wallet.programId.toBase58()) return false;
+@@ -461,8 +687,26 @@ export class PqWalletClient {
+     return tx;
+   }
+ 
++  /** Serialized size `ixs` would have in this client's transaction format. */
++  async sizeOf(ixs: TransactionInstruction[], extraSigners: Signer[] = []): Promise<number> {
++    if (this.txFormat === 'legacy') return wireSize(await this.buildTx(ixs, extraSigners));
++    const { blockhash } = await this.connection.getLatestBlockhash(this.commitment);
++    return serializeTransaction(this.compile(ixs, blockhash)).length;
++  }
++
++  private compile(ixs: TransactionInstruction[], blockhash: string) {
++    return buildTransaction(ixs, {
++      format: this.txFormat,
++      feePayer: this.feePayer.publicKey,
++      recentBlockhash: blockhash,
++      lookupTables: this.lookupTables,
++      v1: this.v1Config,
++    });
++  }
++
+   /** Sign (fee payer plus optional extra Ed25519 signers: new accounts, guardian), send and confirm. */
+   async send(ixs: TransactionInstruction[], extraSigners: Signer[] = []): Promise<SendResult> {
++    if (this.txFormat !== 'legacy') return this.sendVersioned(ixs, extraSigners);
+     const tx = await this.buildTx(ixs, extraSigners);
+     const size = wireSize(tx);
+     if (size > TX_PACKET_LIMIT) {
+@@ -478,16 +722,48 @@ export class PqWalletClient {
+         ({ signature, raw } = await this.feePayer.submit(tx));
+       }
+     } catch (e) {
+-      if (e instanceof PqWalletError) throw e;
+-      const err = e as { message?: string; logs?: string[]; getLogs?: () => Promise<string[]> };
+-      const logs = err.logs ?? [];
+-      const text = `${err.message ?? String(e)}\n${logs.join('\n')}`;
+-      const decoded = decodeProgramError(text);
+-      throw new PqWalletError(decoded ? `${decoded.name}: ${decoded.message}` : (err.message ?? String(e)), decoded, logs);
++      throw this.wrapSendError(e);
+     }
+     await this.confirmWithRebroadcast(signature, raw, tx.lastValidBlockHeight!);
+     const { computeUnits, slot } = await this.measure(signature);
+-    return { signature, txBytes: raw.length, computeUnits, slot, explorerUrl: explorerTxUrl(signature, this.cluster) };
++    return { signature, txBytes: raw.length, format: 'legacy', computeUnits, slot, explorerUrl: explorerTxUrl(signature, this.cluster) };
++  }
++
++  /** v0 / v1 path: compile with tx-format.ts, sign locally, submit raw bytes. */
++  private async sendVersioned(ixs: TransactionInstruction[], extraSigners: Signer[]): Promise<SendResult> {
++    const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash(this.commitment);
++    const local = [...(isLocalSigner(this.feePayer) ? [this.feePayer] : []), ...extraSigners];
++    const built = signTransaction(this.compile(ixs, blockhash), local);
++    const size = serializeTransaction(built).length;
++    const limit = TX_LIMITS[this.txFormat];
++    if (size > limit) throw new PqWalletError(`${this.txFormat} transaction is ${size} bytes, above the ${limit}-byte limit`, null);
++    let signature: string;
++    let raw: Uint8Array;
++    try {
++      if (isLocalSigner(this.feePayer)) {
++        raw = serializeTransaction(built);
++        signature = await this.connection.sendRawTransaction(raw, { preflightCommitment: this.commitment });
++        if (signature !== transactionId(built)) throw new PqWalletError('RPC returned a different signature', null);
++      } else if (this.feePayer.submitBuilt) {
++        ({ signature, raw } = await this.feePayer.submitBuilt(built));
++      } else {
++        throw new PqWalletError(`the remote fee payer does not accept ${this.txFormat} transactions`, null);
++      }
++    } catch (e) {
++      throw this.wrapSendError(e);
++    }
++    await this.confirmWithRebroadcast(signature, raw, lastValidBlockHeight);
++    const { computeUnits, slot } = await this.measure(signature);
++    return { signature, txBytes: raw.length, format: this.txFormat, computeUnits, slot, explorerUrl: explorerTxUrl(signature, this.cluster) };
++  }
++
++  private wrapSendError(e: unknown): PqWalletError {
++    if (e instanceof PqWalletError) return e;
++    const err = e as { message?: string; logs?: string[] };
++    const logs = err.logs ?? [];
++    const text = `${err.message ?? String(e)}\n${logs.join('\n')}`;
++    const decoded = decodeProgramError(text);
++    return new PqWalletError(decoded ? `${decoded.name}: ${decoded.message}` : (err.message ?? String(e)), decoded, logs);
+   }
+ 
+   /**
+@@ -539,10 +815,13 @@ export class PqWalletClient {
+ 
+   private async measure(signature: string): Promise<{ computeUnits: number | null; slot: number | null }> {
+     for (let i = 0; i < 10; i++) {
+-      const tx = await this.connection.getTransaction(signature, {
+-        commitment: 'confirmed',
+-        maxSupportedTransactionVersion: 0,
+-      });
++      const tx = await this.connection
++        .getTransaction(signature, {
++          commitment: 'confirmed',
++          // v1 transactions are reported as version 1 (SR-45).
++          maxSupportedTransactionVersion: (this.txFormat === 'v1' ? 1 : 0) as 0,
++        })
++        .catch(() => null);
+       if (tx?.meta) return { computeUnits: tx.meta.computeUnitsConsumed ?? null, slot: tx.slot };
+       await new Promise((r) => setTimeout(r, 800));
+     }
+@@ -572,10 +851,12 @@ export function actionToPending(action: SignedAction): PendingIntent {
+  * the signed digest, so the PQ-signed data stays byte-identical.
+  */
+ export function pendingToInstruction(p: PendingIntent, guardian?: PublicKey | null): TransactionInstruction {
++  // v3 RotateRoot: state, pending, wallet, system (+ guardian); v0.3.x: state.
++  const fixed = p.keys.filter((k) => !k.isSigner).length >= 4 ? 4 : 1;
+   const keys =
+     guardian !== undefined && p.tag === Tag.RotateRoot && p.keys[0]
+       ? [
+-          { pubkey: new PublicKey(p.keys[0].pubkey), isSigner: false, isWritable: true },
++          ...p.keys.slice(0, fixed).map((k) => ({ pubkey: new PublicKey(k.pubkey), isSigner: false, isWritable: k.isWritable })),
+           ...(guardian ? [{ pubkey: guardian, isSigner: true, isWritable: false }] : []),
+         ]
+       : p.keys.map((k) => ({ pubkey: new PublicKey(k.pubkey), isSigner: k.isSigner, isWritable: k.isWritable }));
+diff --git a/packages/sdk/src/constants.ts b/packages/sdk/src/constants.ts
+index eda3ebc..a9e1db3 100644
+--- a/packages/sdk/src/constants.ts
++++ b/packages/sdk/src/constants.ts
+@@ -30,10 +30,19 @@ export const ROTATION_LEAF = LEAVES - 1;
+ export const ROTATION_FALLBACK_LEAVES = 2;
+ /**
+  * @deprecated Validity of a `RotateRoot` intent signed by SDK v0.3.0 (about
+- * 24 hours of 400 ms slots). Since v0.3.1 rotations are signed with expiry 0
+- * so every retry re-signs identical bytes; kept to recognise older intents.
++ * 24 hours of 400 ms slots). Since v0.3.1 a leaf-63 rotation is signed with
++ * expiry 0 so every retry re-signs identical bytes; kept to recognise older
++ * intents.
+  */
+ export const ROTATION_EXPIRY_SLOTS = 216_000;
++/**
++ * Default validity of a signed intent, in slots (300 slots, about two
++ * minutes at 400 ms). Applies to every action that needs an expiry,
++ * including a rotation stage from a spare leaf. A leaf whose signature was
++ * published stays burned after its intent expires: expiry bounds when the
++ * signature can land, not whether its one-time key may sign again (never).
++ */
++export const DEFAULT_EXPIRY_SLOTS = 300;
+ /** WOTS+ signature size in bytes. */
+ export const SIG_BYTES = LEN * N;
+ /** Merkle authentication path size in bytes. */
+@@ -42,14 +51,34 @@ export const AUTH_PATH_BYTES = HEIGHT * N;
+ export const RANDOMIZER_BYTES = N;
+ /** `tag || leaf || expiry || R || signature || auth_path`. */
+ export const AUTH_HEADER_BYTES = 1 + 4 + 8 + RANDOMIZER_BYTES + SIG_BYTES + AUTH_PATH_BYTES;
+-/** Solana transaction packet limit (IPv6 MTU minus headers). */
++/** Legacy / v0 transaction packet limit (IPv6 MTU minus headers). */
+ export const TX_PACKET_LIMIT = 1232;
++/** v1 transaction size limit (SIMD-0385). */
++export const TX_V1_LIMIT = 4096;
+ /** Maximum accounts of an inner instruction wrapped by `Execute`. */
+ export const MAX_EXEC_ACCOUNTS = 16;
+-/** Size of the on-chain state account (v2). */
++/** Size of the on-chain state account (same 128-byte layout in v2, v3 and v4). */
+ export const STATE_LEN = 128;
+-/** On-chain state layout version. */
+-export const STATE_VERSION = 2;
++/** State version written by the protocol v4 program. */
++export const STATE_VERSION = 4;
++/** State versions the v4 program reads (v2 and v3 are relabeled on their first action). */
++export const SUPPORTED_STATE_VERSIONS: readonly number[] = [2, 3, 4];
++/** First state version whose `escapeAfter` is a unix timestamp (v3 stored a slot). */
++export const ESCAPE_TIMESTAMP_VERSION = 4;
++/** Size of the escape-policy account (protocol v4). */
++export const ESCAPE_POLICY_LEN = 48;
++/** Shortest guardian-escape delay a wallet may opt into, in seconds (1 day). */
++export const MIN_ESCAPE_DELAY_SECS = 86_400;
++/** Longest guardian-escape delay, in seconds (365 days). */
++export const MAX_ESCAPE_DELAY_SECS = 31_536_000;
++/** Size of the pending-rotation account (`RotateRoot` stage). */
++export const PENDING_LEN = 8 + 2 * 16;
++/** Leaf of the new tree the SDK uses for `ConfirmRotation` (burned in the new tree). */
++export const CONFIRM_LEAF = 0;
++/** Longest validity window the program accepts, in slots (7 days at 400 ms). */
++export const MAX_EXPIRY_HORIZON_SLOTS = 1_512_000;
++/** Most Token-2022 transfer-hook accounts `TransferToken` forwards. */
++export const MAX_HOOK_ACCOUNTS = 8;
+ /** Size of the hash address (tweak). */
+ export const ADRS_BYTES = 16;
+ 
+@@ -61,6 +90,8 @@ export const PUB_SEED_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/pub-seed');
+ export const RANDOMIZER_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/msg-rand');
+ export const STATE_SEED = enc.encode('pq-state');
+ export const WALLET_SEED = enc.encode('pq-wallet');
++export const PENDING_SEED = enc.encode('pq-pending');
++export const ESCAPE_SEED = enc.encode('pq-escape');
+ 
+ export const Tag = {
+   Initialize: 0,
+@@ -69,9 +100,23 @@ export const Tag = {
+   Execute: 3,
+   RotateRoot: 4,
+   SetGuardian: 5,
++  RevokeLeaves: 6,
++  ConfirmRotation: 7,
++  GuardianEscape: 8,
++  SetEscapeDelay: 9,
+ } as const;
+ export type Tag = (typeof Tag)[keyof typeof Tag];
+ 
++/**
++ * Whether the program accepts `tag` signed by `leaf` without an expiry slot
++ * (protocol v4, mirror of `policy::allows_no_expiry`): `ConfirmRotation`,
++ * `RevokeLeaves`, and a `RotateRoot` on the rotation leaf 63 only.
++ */
++export function allowsNoExpiry(tag: number, leaf: number): boolean {
++  if (tag === Tag.ConfirmRotation || tag === Tag.RevokeLeaves) return true;
++  return tag === Tag.RotateRoot && leaf === ROTATION_LEAF;
++}
++
+ /** Hash address types (first byte of ADRS). */
+ export const AdrsType = {
+   WotsHash: 0,
+@@ -98,4 +143,17 @@ export const PROGRAM_ERRORS: Record<number, { name: string; message: string }> =
+   13: { name: 'InvalidAccountFlags', message: 'Unknown account flag bits' },
+   14: { name: 'GuardianSignatureMissing', message: 'Hybrid mode: the Ed25519 guardian must co-sign' },
+   15: { name: 'InvalidGuardian', message: 'The guardian cannot be the wallet PDA, the state PDA or the program' },
++  16: { name: 'ExpiryRequired', message: 'Only ConfirmRotation, RevokeLeaves and a leaf-63 RotateRoot may omit the expiry slot' },
++  17: { name: 'ExpiryTooFar', message: 'The expiry slot is more than 1,512,000 slots ahead' },
++  18: { name: 'InvalidRevocation', message: 'Revocation mask is empty or includes the rotation leaf' },
++  19: { name: 'InvalidPendingRotation', message: 'No valid staged rotation for this wallet' },
++  20: { name: 'InvalidRotation', message: 'Rotation would install the current tree or an all-zero root' },
++  21: { name: 'NoGuardian', message: 'The wallet has no guardian to escape from' },
++  22: { name: 'EscapeNotReady', message: 'The guardian-escape delay has not passed' },
++  23: { name: 'UnsupportedStateVersion', message: 'The state account version is not readable by this program' },
++  24: { name: 'TooManyHookAccounts', message: 'TransferToken supports at most 8 transfer-hook accounts' },
++  25: { name: 'EscapeDisabled', message: 'Owner and guardian have not opted into the guardian escape (SetEscapeDelay)' },
++  26: { name: 'InvalidEscapeDelay', message: 'The escape delay must be 0 (off) or between 1 and 365 days' },
++  27: { name: 'InvalidEscapePolicy', message: 'The escape-policy account is missing, malformed or not this wallet\'s' },
++  28: { name: 'RotationAlreadyPending', message: 'A leaf-63 RotateRoot cannot replace a pending rotation: restage from another leaf' },
+ };
+diff --git a/packages/sdk/src/governance.ts b/packages/sdk/src/governance.ts
+index 0c9bb8e..9dcfdc6 100644
+--- a/packages/sdk/src/governance.ts
++++ b/packages/sdk/src/governance.ts
+@@ -13,224 +13,22 @@
+  *
+  *   import { PqUpgradeAuthority } from '@0xcf02/solana-pq/governance';
+  */
++import type { PublicKey } from '@solana/web3.js';
++import type { PqWalletClient, SendResult } from './client.js';
+ import {
+-  PublicKey,
+-  SystemProgram,
+-  SYSVAR_CLOCK_PUBKEY,
+-  SYSVAR_RENT_PUBKEY,
+-  TransactionInstruction,
+-  type Commitment,
+-  type Connection,
+-} from '@solana/web3.js';
+-import { Buffer } from 'buffer';
+-import { sha256v, toHex } from './bytes.js';
+-import { PqWalletError, type PqWalletClient, type SendResult } from './client.js';
+-
+-export const LOADER_V3_ID = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
+-/** Buffer account header: tag (u32) + Option<authority>. */
+-export const BUFFER_METADATA_BYTES = 37;
+-/** Program account size. */
+-export const PROGRAM_ACCOUNT_BYTES = 36;
+-/** ProgramData header: tag (u32) + slot (u64) + Option<authority>. */
+-export const PROGRAMDATA_METADATA_BYTES = 45;
+-/** Bytes of ELF that fit in one `Write` transaction. */
+-export const WRITE_CHUNK_BYTES = 950;
+-
+-const u32 = (n: number) => {
+-  const b = Buffer.alloc(4);
+-  b.writeUInt32LE(n);
+-  return b;
+-};
+-const u64 = (n: number | bigint) => {
+-  const b = Buffer.alloc(8);
+-  b.writeBigUInt64LE(BigInt(n));
+-  return b;
+-};
+-
+-export function programDataAddress(program: PublicKey): PublicKey {
+-  return PublicKey.findProgramAddressSync([program.toBytes()], LOADER_V3_ID)[0];
+-}
+-
+-/**
+- * `InitializeBuffer`: the authority does not sign, so it can be a PDA.
+- *
+- * `state`, when given, is the PQ wallet's state PDA, appended as a third,
+- * read-only account. The loader reads only the first two accounts; a
+- * sponsoring relayer reads the third to check that the authority is that
+- * state's wallet PDA before it pays the buffer's rent.
+- */
+-export function initializeBufferIx(buffer: PublicKey, authority: PublicKey, state?: PublicKey): TransactionInstruction {
+-  return new TransactionInstruction({
+-    programId: LOADER_V3_ID,
+-    keys: [
+-      { pubkey: buffer, isSigner: false, isWritable: true },
+-      { pubkey: authority, isSigner: false, isWritable: false },
+-      ...(state ? [{ pubkey: state, isSigner: false, isWritable: false }] : []),
+-    ],
+-    data: u32(0),
+-  });
+-}
+-
+-/** System `CreateAccount` for a loader-v3 buffer holding `elfBytes`. */
+-export function createBufferAccountIx(payer: PublicKey, buffer: PublicKey, elfBytes: number, lamports: number): TransactionInstruction {
+-  return SystemProgram.createAccount({
+-    fromPubkey: payer,
+-    newAccountPubkey: buffer,
+-    lamports,
+-    space: BUFFER_METADATA_BYTES + elfBytes,
+-    programId: LOADER_V3_ID,
+-  });
+-}
+-
+-export function writeBufferIx(buffer: PublicKey, authority: PublicKey, offset: number, bytes: Uint8Array): TransactionInstruction {
+-  return new TransactionInstruction({
+-    programId: LOADER_V3_ID,
+-    keys: [
+-      { pubkey: buffer, isSigner: false, isWritable: true },
+-      { pubkey: authority, isSigner: true, isWritable: false },
+-    ],
+-    data: Buffer.concat([u32(1), u32(offset), u64(bytes.length), Buffer.from(bytes)]),
+-  });
+-}
+-
+-export function deployWithMaxDataLenIx(p: {
+-  payer: PublicKey;
+-  program: PublicKey;
+-  buffer: PublicKey;
+-  authority: PublicKey;
+-  maxDataLen: number;
+-}): TransactionInstruction {
+-  return new TransactionInstruction({
+-    programId: LOADER_V3_ID,
+-    keys: [
+-      { pubkey: p.payer, isSigner: true, isWritable: true },
+-      { pubkey: programDataAddress(p.program), isSigner: false, isWritable: true },
+-      { pubkey: p.program, isSigner: false, isWritable: true },
+-      { pubkey: p.buffer, isSigner: false, isWritable: true },
+-      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+-      { pubkey: SYSVAR_CLOCK_PUBKEY, isSigner: false, isWritable: false },
+-      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+-      { pubkey: p.authority, isSigner: true, isWritable: false },
+-    ],
+-    data: Buffer.concat([u32(2), u64(p.maxDataLen)]),
+-  });
+-}
+-
+-/** `Upgrade` `program` from `buffer`; the rent of the buffer goes to `spill`. */
+-export function upgradeIx(program: PublicKey, buffer: PublicKey, spill: PublicKey, authority: PublicKey): TransactionInstruction {
+-  return new TransactionInstruction({
+-    programId: LOADER_V3_ID,
+-    keys: [
+-      { pubkey: programDataAddress(program), isSigner: false, isWritable: true },
+-      { pubkey: program, isSigner: false, isWritable: true },
+-      { pubkey: buffer, isSigner: false, isWritable: true },
+-      { pubkey: spill, isSigner: false, isWritable: true },
+-      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
+-      { pubkey: SYSVAR_CLOCK_PUBKEY, isSigner: false, isWritable: false },
+-      { pubkey: authority, isSigner: true, isWritable: false },
+-    ],
+-    data: u32(3),
+-  });
+-}
+-
+-/**
+- * `SetAuthority` on a ProgramData or buffer account. `newAuthority = null`
+- * makes a program immutable (not allowed for buffers).
+- */
+-export function setAuthorityIx(account: PublicKey, current: PublicKey, newAuthority: PublicKey | null): TransactionInstruction {
+-  const keys = [
+-    { pubkey: account, isSigner: false, isWritable: true },
+-    { pubkey: current, isSigner: true, isWritable: false },
+-  ];
+-  if (newAuthority) keys.push({ pubkey: newAuthority, isSigner: false, isWritable: false });
+-  return new TransactionInstruction({ programId: LOADER_V3_ID, keys, data: u32(4) });
+-}
+-
+-/** `Close` a buffer (or a program, with `program`) and send its lamports to `recipient`. */
+-export function closeIx(account: PublicKey, recipient: PublicKey, authority: PublicKey, program?: PublicKey): TransactionInstruction {
+-  const keys = [
+-    { pubkey: account, isSigner: false, isWritable: true },
+-    { pubkey: recipient, isSigner: false, isWritable: true },
+-    { pubkey: authority, isSigner: true, isWritable: false },
+-  ];
+-  if (program) keys.push({ pubkey: program, isSigner: false, isWritable: true });
+-  return new TransactionInstruction({ programId: LOADER_V3_ID, keys, data: u32(5) });
+-}
+-
+-export type UpgradeableAccount =
+-  | { kind: 'uninitialized' }
+-  | { kind: 'buffer'; authority: PublicKey | null }
+-  | { kind: 'program'; programData: PublicKey }
+-  | { kind: 'programdata'; slot: bigint; authority: PublicKey | null; elfBytes: number };
+-
+-export function decodeUpgradeableAccount(data: Uint8Array): UpgradeableAccount {
+-  const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
+-  const tag = v.getUint32(0, true);
+-  const opt = (at: number) => (data[at] === 1 ? new PublicKey(data.slice(at + 1, at + 33)) : null);
+-  switch (tag) {
+-    case 0:
+-      return { kind: 'uninitialized' };
+-    case 1:
+-      return { kind: 'buffer', authority: opt(4) };
+-    case 2:
+-      return { kind: 'program', programData: new PublicKey(data.slice(4, 36)) };
+-    case 3:
+-      return {
+-        kind: 'programdata',
+-        slot: v.getBigUint64(4, true),
+-        authority: opt(12),
+-        elfBytes: data.length - PROGRAMDATA_METADATA_BYTES,
+-      };
+-    default:
+-      throw new Error(`unknown loader-v3 account tag ${tag}`);
+-  }
+-}
+-
+-export interface ProgramGovernance {
+-  program: PublicKey;
+-  programData: PublicKey;
+-  /** Current upgrade authority, or null if the program is immutable. */
+-  authority: PublicKey | null;
+-  /** Slot of the last deployment or upgrade. */
+-  lastDeploySlot: bigint;
+-  elfBytes: number;
+-}
+-
+-export async function fetchProgramGovernance(connection: Connection, program: PublicKey): Promise<ProgramGovernance> {
+-  const programData = programDataAddress(program);
+-  const acc = await connection.getAccountInfo(programData);
+-  if (!acc || !acc.owner.equals(LOADER_V3_ID)) throw new Error(`${program.toBase58()} is not a loader-v3 program`);
+-  const d = decodeUpgradeableAccount(acc.data);
+-  if (d.kind !== 'programdata') throw new Error('unexpected ProgramData layout');
+-  return { program, programData, authority: d.authority, lastDeploySlot: d.slot, elfBytes: d.elfBytes };
+-}
+-
+-/** What a loader-v3 buffer holds, read from the chain. */
+-export interface BufferInspection {
+-  buffer: PublicKey;
+-  /** Buffer authority: the only key that can still `Write` to it (null: none). */
+-  authority: PublicKey | null;
+-  /** Bytes after the 37-byte header (the ELF, when the buffer was sized for it). */
+-  elfBytes: number;
+-  /** SHA-256 of those bytes, lowercase hex: compare it with `sha256sum` of the audited ELF. */
+-  sha256: string;
+-}
+-
+-/**
+- * Read a loader-v3 buffer: its authority and the SHA-256 of its contents.
+- * Buffers sized exactly for their ELF (as `createBufferAccountIx` and
+- * `solana program write-buffer` make them) hash to `sha256(ELF)`.
+- */
+-export async function inspectBuffer(connection: Connection, buffer: PublicKey, commitment?: Commitment): Promise<BufferInspection> {
+-  const acc = await connection.getAccountInfo(buffer, commitment);
+-  if (!acc || !acc.owner.equals(LOADER_V3_ID)) throw new PqWalletError(`${buffer.toBase58()} is not a loader-v3 account`, null);
+-  const data = Uint8Array.from(acc.data);
+-  if (data.length < BUFFER_METADATA_BYTES) throw new PqWalletError(`${buffer.toBase58()} is too short to be a buffer`, null);
+-  const d = decodeUpgradeableAccount(data);
+-  if (d.kind !== 'buffer') throw new PqWalletError(`${buffer.toBase58()} is a ${d.kind} account, not a buffer`, null);
+-  const elf = data.subarray(BUFFER_METADATA_BYTES);
+-  return { buffer, authority: d.authority, elfBytes: elf.length, sha256: toHex(sha256v(elf)) };
+-}
++  closeIx,
++  fetchProgramGovernance,
++  programDataAddress,
++  setAuthorityIx,
++  upgradeIx,
++  verifyUpgradeBuffer,
++  type BufferInspection,
++  type ProgramGovernance,
++} from './loader-v3.js';
++
++// The loader-v3 builders and every pre-signing check live in the Apache-2.0
++// core (`loader-v3.ts`); they are re-exported here for compatibility.
++export * from './loader-v3.js';
+ 
+ /**
+  * Upgrade-authority operations of a program governed by a PQ wallet. Every
+@@ -259,18 +57,7 @@ export class PqUpgradeAuthority {
+    * operator can compare the hash with the audited ELF before signing.
+    */
+   async verifyBuffer(buffer: PublicKey, expectedSha256?: string): Promise<BufferInspection> {
+-    const b = await inspectBuffer(this.client.connection, buffer, this.client.commitment);
+-    if (!b.authority?.equals(this.authority)) {
+-      throw new PqWalletError(
+-        `buffer authority is ${b.authority?.toBase58() ?? 'none'}, not this PQ wallet (${this.authority.toBase58()}): ` +
+-          'whoever holds that authority can still rewrite the buffer, so the upgrade was not signed',
+-        null,
+-      );
+-    }
+-    if (expectedSha256 !== undefined && expectedSha256.trim().toLowerCase().replace(/^0x/, '') !== b.sha256) {
+-      throw new PqWalletError(`buffer SHA-256 is ${b.sha256}, expected ${expectedSha256}: the upgrade was not signed`, null);
+-    }
+-    return b;
++    return verifyUpgradeBuffer(this.client.connection, buffer, this.authority, expectedSha256, this.client.commitment);
+   }
+ 
+   /**
+diff --git a/packages/sdk/src/history.ts b/packages/sdk/src/history.ts
+index eaff141..1512c7e 100644
+--- a/packages/sdk/src/history.ts
++++ b/packages/sdk/src/history.ts
+@@ -11,9 +11,18 @@
+  *
+  * `scanLeafExposures` rebuilds that record from the chain: it walks the
+  * state PDA's transaction history for the current tree (failed
+- * transactions included) back to the `RotateRoot` that installed it, and
+- * reports every leaf of the current tree that carries a signature made by
+- * this wallet's key. A look-alike instruction from anyone else is ignored,
++ * transactions included) back to the rotation that installed it (the
++ * successful `ConfirmRotation` of protocol v3 and later, or a protocol v2
++ * `RotateRoot`), and reports every leaf of the current tree that carries a
++ * signature made by this wallet's key, whatever the instruction (every
++ * PQ-authorized tag, including `RevokeLeaves`, `GuardianEscape` and
++ * `SetEscapeDelay`).
++ *
++ * Before v0.5.0 the scan ignored tags above `SetGuardian` (a leaf exposed by
++ * a failed `RevokeLeaves` or `GuardianEscape` stayed invisible to a fresh
++ * install) and stopped at the newest successful `RotateRoot`, which since
++ * protocol v3 only *stages* a tree: with a rotation pending, exposures of the
++ * current tree older than the stage were missed. A look-alike instruction from anyone else is ignored,
+  * because only the secret seed can produce values on the leaf's WOTS+
+  * chains (`XmssKeypair.revealedDigits`). Any RPC failure aborts the scan,
+  * so the client refuses to sign rather than trust a partial history.
+@@ -64,6 +73,9 @@ export interface HistoryScanOptions {
+ 
+ const SIG_OFFSET = 1 + 4 + 8 + RANDOMIZER_BYTES;
+ 
++/** Every instruction tag that carries a PQ authorization header. */
++const PQ_TAGS: ReadonlySet<number> = new Set(Object.values(Tag).filter((t) => t !== Tag.Initialize));
++
+ /**
+  * Leaves of `wallet`'s tree `epoch` whose signatures are public on chain,
+  * from the state PDA's history (newest first, back to the `RotateRoot` that
+@@ -83,7 +95,7 @@ export async function scanLeafExposures(
+   const exposures: LeafExposure[] = [];
+   let scanned = 0;
+   let before: string | undefined;
+-  /** Slot of the newest successful `RotateRoot`: older transactions belong to an earlier tree. */
++  /** Slot of the newest rotation that installed a tree: older transactions belong to an earlier tree. */
+   let boundarySlot: number | null = null;
+ 
+   for (;;) {
+@@ -109,7 +121,7 @@ export async function scanLeafExposures(
+         if (!tx?.meta) throw new HistoryScanError(`leaf history scan: transaction ${info.signature} is not available from the RPC node`);
+         scanned++;
+         const found = examine(tx, info.signature, wallet, keys);
+-        if (found.rotatedSuccessfully && (boundarySlot === null || info.slot > boundarySlot)) boundarySlot = info.slot;
++        if (found.installedTree && (boundarySlot === null || info.slot > boundarySlot)) boundarySlot = info.slot;
+         exposures.push(...found.exposures);
+       }
+     }
+@@ -125,9 +137,9 @@ function examine(
+   signature: string,
+   wallet: PqWallet,
+   keys: ReturnType<PqWallet['keys']>,
+-): { exposures: LeafExposure[]; rotatedSuccessfully: boolean } {
++): { exposures: LeafExposure[]; installedTree: boolean } {
+   const out: LeafExposure[] = [];
+-  let rotatedSuccessfully = false;
++  let installedTree = false;
+   const msg = tx.transaction.message;
+   const accountKeys = msg.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses ?? undefined });
+   const failed = tx.meta?.err !== null;
+@@ -136,15 +148,16 @@ function examine(
+     if (!programId?.equals(wallet.programId)) continue;
+     const data = Uint8Array.from(ci.data);
+     const tag = data[0];
+-    if (tag === undefined || tag === Tag.Initialize || tag > Tag.SetGuardian) continue;
++    if (tag === undefined || !PQ_TAGS.has(tag)) continue;
+     const accounts = ci.accountKeyIndexes.map((i) => accountKeys.get(i));
+     if (!accounts[0]?.equals(wallet.state) || data.length < AUTH_HEADER_BYTES) continue;
+-    // Only a valid signature of the then-current tree succeeds, so a successful
+-    // RotateRoot of this state is the one that ended an earlier tree.
+-    if (tag === Tag.RotateRoot && !failed) {
+-      rotatedSuccessfully = true;
+-      continue;
+-    }
++    // Only a valid signature succeeds, so a successful ConfirmRotation (v3+)
++    // or a v2 RotateRoot (state account only: it installed the tree directly)
++    // started a tree later than everything before it. A v3+ RotateRoot only
++    // stages: the tree it was signed under stays current.
++    const v2Rotation = tag === Tag.RotateRoot && accounts.length === 1;
++    if (!failed && (tag === Tag.ConfirmRotation || v2Rotation)) installedTree = true;
++    if (!failed && v2Rotation) continue;
+     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+     const leaf = view.getUint32(1, true);
+     if (leaf >= LEAVES) continue;
+@@ -158,8 +171,9 @@ function examine(
+       slot: tx.slot,
+       failed,
+       expirySlot,
++      // A stage that landed needs no resend: only a failed one is kept.
+       intent:
+-        tag === Tag.RotateRoot
++        tag === Tag.RotateRoot && failed
+           ? {
+               tag,
+               epoch: keys.epoch,
+@@ -176,5 +190,5 @@ function examine(
+           : null,
+     });
+   }
+-  return { exposures: out, rotatedSuccessfully };
++  return { exposures: out, installedTree };
+ }
+diff --git a/packages/sdk/src/index.ts b/packages/sdk/src/index.ts
+index fbe7550..3d13964 100644
+--- a/packages/sdk/src/index.ts
++++ b/packages/sdk/src/index.ts
+@@ -21,4 +21,8 @@ export * from './jupiter.js';
+ export * from './budget.js';
+ export * from './fee-payer.js';
+ export * from './connection.js';
++export * from './tx-format.js';
++export * from './squads.js';
++export * from './loader-v3.js';
++export * from './monitor.js';
+ export { default as bs58 } from './bs58.js';
+diff --git a/packages/sdk/src/leaf-tracker.ts b/packages/sdk/src/leaf-tracker.ts
+index 5a75e63..032990d 100644
+--- a/packages/sdk/src/leaf-tracker.ts
++++ b/packages/sdk/src/leaf-tracker.ts
+@@ -172,6 +172,32 @@ export class MemoryLeafTracker implements LeafTracker {
+ export interface KeyValueStore {
+   getItem(key: string): Promise<string | null> | string | null;
+   setItem(key: string, value: string): Promise<void> | void;
++  /**
++   * Atomic compare-and-set: write `next` only if the stored value is still
++   * `expected` (null = absent), and report whether it did. With it, leaf
++   * reservation is safe across processes and hosts that share the store
++   * (security review SR-16). Without it, a `StorageLeafTracker` is safe only
++   * within one runtime (in-process lock) or one browser origin (Web Locks):
++   * use one host per seed, and rely on the on-chain `RevokeLeaves` for any
++   * leaf whose signature may have leaked.
++   */
++  compareAndSet?(key: string, expected: string | null, next: string): Promise<boolean> | boolean;
++}
++
++/** In-memory `KeyValueStore` with `compareAndSet` (reference and tests). */
++export class MemoryKeyValueStore implements KeyValueStore {
++  private readonly map = new Map<string, string>();
++  getItem(key: string): string | null {
++    return this.map.get(key) ?? null;
++  }
++  setItem(key: string, value: string): void {
++    this.map.set(key, value);
++  }
++  compareAndSet(key: string, expected: string | null, next: string): boolean {
++    if ((this.map.get(key) ?? null) !== expected) return false;
++    this.map.set(key, next);
++    return true;
++  }
+ }
+ 
+ export class StorageLeafTracker implements LeafTracker {
+@@ -193,7 +219,10 @@ export class StorageLeafTracker implements LeafTracker {
+   }
+ 
+   private async read(stateKey: string, epoch: number): Promise<number[]> {
+-    const raw = await this.store.getItem(this.leavesKey(stateKey, epoch));
++    return this.parse(await this.store.getItem(this.leavesKey(stateKey, epoch)));
++  }
++
++  private parse(raw: string | null): number[] {
+     if (!raw) return [];
+     const parsed = JSON.parse(raw) as unknown;
+     if (!Array.isArray(parsed) || !parsed.every((n) => Number.isInteger(n))) {
+@@ -210,28 +239,36 @@ export class StorageLeafTracker implements LeafTracker {
+     }
+   }
+ 
+-  private async add(stateKey: string, epoch: number, cur: number[], leaf: number): Promise<void> {
+-    const next = [...new Set([...cur, leaf])].sort((a, b) => a - b);
+-    await this.writeVerified(this.leavesKey(stateKey, epoch), JSON.stringify(next));
+-  }
+-
+   async attempted(stateKey: string, epoch: number): Promise<number[]> {
+     return this.read(stateKey, epoch);
+   }
+ 
+   async markAttempted(stateKey: string, epoch: number, leaf: number): Promise<void> {
+-    await withLeafLock(lockName(stateKey), async () => {
+-      const cur = await this.read(stateKey, epoch);
+-      if (!cur.includes(leaf)) await this.add(stateKey, epoch, cur, leaf);
+-    });
++    await this.reserve(stateKey, epoch, () => leaf);
+   }
+ 
++  /**
++   * Pick and record a leaf in one step. With `compareAndSet` the record is
++   * re-read and the pick repeated until an atomic write succeeds, so two
++   * hosts can never both reserve the same leaf; otherwise the lock covers
++   * one runtime and the write is read back.
++   */
+   async reserve(stateKey: string, epoch: number, pick: (attempted: number[]) => number | null): Promise<number | null> {
++    const key = this.leavesKey(stateKey, epoch);
+     return withLeafLock(lockName(stateKey), async () => {
+-      const cur = await this.read(stateKey, epoch);
+-      const leaf = pick(cur);
+-      if (leaf !== null && !cur.includes(leaf)) await this.add(stateKey, epoch, cur, leaf);
+-      return leaf;
++      for (let attempt = 0; attempt < 16; attempt++) {
++        const raw = await this.store.getItem(key);
++        const cur = this.parse(raw);
++        const leaf = pick(cur);
++        if (leaf === null || cur.includes(leaf)) return leaf;
++        const next = JSON.stringify([...new Set([...cur, leaf])].sort((a, b) => a - b));
++        if (!this.store.compareAndSet) {
++          await this.writeVerified(key, next);
++          return leaf;
++        }
++        if (await this.store.compareAndSet(key, raw, next)) return leaf;
++      }
++      throw new LeafStateError('leaf tracker: concurrent writers kept changing the leaf record; refusing to sign');
+     });
+   }
+ 
+diff --git a/packages/sdk/src/loader-v3.ts b/packages/sdk/src/loader-v3.ts
+new file mode 100644
+index 0000000..29fc7ee
+--- /dev/null
++++ b/packages/sdk/src/loader-v3.ts
+@@ -0,0 +1,259 @@
++// SPDX-License-Identifier: Apache-2.0
++/**
++ * Loader-v3 (`BPFLoaderUpgradeable`) instruction builders, account decoding
++ * and the safety checks that must pass before a PQ wallet signs an upgrade.
++ *
++ * Apache-2.0 core (gap 5 of the v0.4.0 review): every check that protects
++ * the wallet owner lives here, in the open trust anchor. The BSL module
++ * `governance.ts` only adds the operator workflow (`PqUpgradeAuthority`)
++ * on top and re-exports this module.
++ */
++import {
++  PublicKey,
++  SystemProgram,
++  SYSVAR_CLOCK_PUBKEY,
++  SYSVAR_RENT_PUBKEY,
++  TransactionInstruction,
++  type Commitment,
++  type Connection,
++} from '@solana/web3.js';
++import { Buffer } from 'buffer';
++import { sha256v, toHex } from './bytes.js';
++import { PqWalletError } from './client.js';
++
++export const LOADER_V3_ID = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
++/** Buffer account header: tag (u32) + Option<authority>. */
++export const BUFFER_METADATA_BYTES = 37;
++/** Program account size. */
++export const PROGRAM_ACCOUNT_BYTES = 36;
++/** ProgramData header: tag (u32) + slot (u64) + Option<authority>. */
++export const PROGRAMDATA_METADATA_BYTES = 45;
++/** Bytes of ELF that fit in one `Write` transaction. */
++export const WRITE_CHUNK_BYTES = 950;
++
++const u32 = (n: number) => {
++  const b = Buffer.alloc(4);
++  b.writeUInt32LE(n);
++  return b;
++};
++const u64 = (n: number | bigint) => {
++  const b = Buffer.alloc(8);
++  b.writeBigUInt64LE(BigInt(n));
++  return b;
++};
++
++export function programDataAddress(program: PublicKey): PublicKey {
++  return PublicKey.findProgramAddressSync([program.toBytes()], LOADER_V3_ID)[0];
++}
++
++/**
++ * `InitializeBuffer`: the authority does not sign, so it can be a PDA.
++ *
++ * `state`, when given, is the PQ wallet's state PDA, appended as a third,
++ * read-only account. The loader reads only the first two accounts; a
++ * sponsoring relayer reads the third to check that the authority is that
++ * state's wallet PDA before it pays the buffer's rent.
++ */
++export function initializeBufferIx(buffer: PublicKey, authority: PublicKey, state?: PublicKey): TransactionInstruction {
++  return new TransactionInstruction({
++    programId: LOADER_V3_ID,
++    keys: [
++      { pubkey: buffer, isSigner: false, isWritable: true },
++      { pubkey: authority, isSigner: false, isWritable: false },
++      ...(state ? [{ pubkey: state, isSigner: false, isWritable: false }] : []),
++    ],
++    data: u32(0),
++  });
++}
++
++/** System `CreateAccount` for a loader-v3 buffer holding `elfBytes`. */
++export function createBufferAccountIx(payer: PublicKey, buffer: PublicKey, elfBytes: number, lamports: number): TransactionInstruction {
++  return SystemProgram.createAccount({
++    fromPubkey: payer,
++    newAccountPubkey: buffer,
++    lamports,
++    space: BUFFER_METADATA_BYTES + elfBytes,
++    programId: LOADER_V3_ID,
++  });
++}
++
++export function writeBufferIx(buffer: PublicKey, authority: PublicKey, offset: number, bytes: Uint8Array): TransactionInstruction {
++  return new TransactionInstruction({
++    programId: LOADER_V3_ID,
++    keys: [
++      { pubkey: buffer, isSigner: false, isWritable: true },
++      { pubkey: authority, isSigner: true, isWritable: false },
++    ],
++    data: Buffer.concat([u32(1), u32(offset), u64(bytes.length), Buffer.from(bytes)]),
++  });
++}
++
++export function deployWithMaxDataLenIx(p: {
++  payer: PublicKey;
++  program: PublicKey;
++  buffer: PublicKey;
++  authority: PublicKey;
++  maxDataLen: number;
++}): TransactionInstruction {
++  return new TransactionInstruction({
++    programId: LOADER_V3_ID,
++    keys: [
++      { pubkey: p.payer, isSigner: true, isWritable: true },
++      { pubkey: programDataAddress(p.program), isSigner: false, isWritable: true },
++      { pubkey: p.program, isSigner: false, isWritable: true },
++      { pubkey: p.buffer, isSigner: false, isWritable: true },
++      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
++      { pubkey: SYSVAR_CLOCK_PUBKEY, isSigner: false, isWritable: false },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++      { pubkey: p.authority, isSigner: true, isWritable: false },
++    ],
++    data: Buffer.concat([u32(2), u64(p.maxDataLen)]),
++  });
++}
++
++/** `Upgrade` `program` from `buffer`; the rent of the buffer goes to `spill`. */
++export function upgradeIx(program: PublicKey, buffer: PublicKey, spill: PublicKey, authority: PublicKey): TransactionInstruction {
++  return new TransactionInstruction({
++    programId: LOADER_V3_ID,
++    keys: [
++      { pubkey: programDataAddress(program), isSigner: false, isWritable: true },
++      { pubkey: program, isSigner: false, isWritable: true },
++      { pubkey: buffer, isSigner: false, isWritable: true },
++      { pubkey: spill, isSigner: false, isWritable: true },
++      { pubkey: SYSVAR_RENT_PUBKEY, isSigner: false, isWritable: false },
++      { pubkey: SYSVAR_CLOCK_PUBKEY, isSigner: false, isWritable: false },
++      { pubkey: authority, isSigner: true, isWritable: false },
++    ],
++    data: u32(3),
++  });
++}
++
++/**
++ * `SetAuthority` on a ProgramData or buffer account. `newAuthority = null`
++ * makes a program immutable (not allowed for buffers).
++ */
++export function setAuthorityIx(account: PublicKey, current: PublicKey, newAuthority: PublicKey | null): TransactionInstruction {
++  const keys = [
++    { pubkey: account, isSigner: false, isWritable: true },
++    { pubkey: current, isSigner: true, isWritable: false },
++  ];
++  if (newAuthority) keys.push({ pubkey: newAuthority, isSigner: false, isWritable: false });
++  return new TransactionInstruction({ programId: LOADER_V3_ID, keys, data: u32(4) });
++}
++
++/** `Close` a buffer (or a program, with `program`) and send its lamports to `recipient`. */
++export function closeIx(account: PublicKey, recipient: PublicKey, authority: PublicKey, program?: PublicKey): TransactionInstruction {
++  const keys = [
++    { pubkey: account, isSigner: false, isWritable: true },
++    { pubkey: recipient, isSigner: false, isWritable: true },
++    { pubkey: authority, isSigner: true, isWritable: false },
++  ];
++  if (program) keys.push({ pubkey: program, isSigner: false, isWritable: true });
++  return new TransactionInstruction({ programId: LOADER_V3_ID, keys, data: u32(5) });
++}
++
++export type UpgradeableAccount =
++  | { kind: 'uninitialized' }
++  | { kind: 'buffer'; authority: PublicKey | null }
++  | { kind: 'program'; programData: PublicKey }
++  | { kind: 'programdata'; slot: bigint; authority: PublicKey | null; elfBytes: number };
++
++export function decodeUpgradeableAccount(data: Uint8Array): UpgradeableAccount {
++  const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
++  const tag = v.getUint32(0, true);
++  const opt = (at: number) => (data[at] === 1 ? new PublicKey(data.slice(at + 1, at + 33)) : null);
++  switch (tag) {
++    case 0:
++      return { kind: 'uninitialized' };
++    case 1:
++      return { kind: 'buffer', authority: opt(4) };
++    case 2:
++      return { kind: 'program', programData: new PublicKey(data.slice(4, 36)) };
++    case 3:
++      return {
++        kind: 'programdata',
++        slot: v.getBigUint64(4, true),
++        authority: opt(12),
++        elfBytes: data.length - PROGRAMDATA_METADATA_BYTES,
++      };
++    default:
++      throw new Error(`unknown loader-v3 account tag ${tag}`);
++  }
++}
++
++export interface ProgramGovernance {
++  program: PublicKey;
++  programData: PublicKey;
++  /** Current upgrade authority, or null if the program is immutable. */
++  authority: PublicKey | null;
++  /** Slot of the last deployment or upgrade. */
++  lastDeploySlot: bigint;
++  elfBytes: number;
++}
++
++export async function fetchProgramGovernance(connection: Connection, program: PublicKey): Promise<ProgramGovernance> {
++  const programData = programDataAddress(program);
++  const acc = await connection.getAccountInfo(programData);
++  if (!acc || !acc.owner.equals(LOADER_V3_ID)) throw new Error(`${program.toBase58()} is not a loader-v3 program`);
++  const d = decodeUpgradeableAccount(acc.data);
++  if (d.kind !== 'programdata') throw new Error('unexpected ProgramData layout');
++  return { program, programData, authority: d.authority, lastDeploySlot: d.slot, elfBytes: d.elfBytes };
++}
++
++/** What a loader-v3 buffer holds, read from the chain. */
++export interface BufferInspection {
++  buffer: PublicKey;
++  /** Buffer authority: the only key that can still `Write` to it (null: none). */
++  authority: PublicKey | null;
++  /** Bytes after the 37-byte header (the ELF, when the buffer was sized for it). */
++  elfBytes: number;
++  /** SHA-256 of those bytes, lowercase hex: compare it with `sha256sum` of the audited ELF. */
++  sha256: string;
++}
++
++/**
++ * Read a loader-v3 buffer: its authority and the SHA-256 of its contents.
++ * Buffers sized exactly for their ELF (as `createBufferAccountIx` and
++ * `solana program write-buffer` make them) hash to `sha256(ELF)`.
++ */
++export async function inspectBuffer(connection: Connection, buffer: PublicKey, commitment?: Commitment): Promise<BufferInspection> {
++  const acc = await connection.getAccountInfo(buffer, commitment);
++  if (!acc || !acc.owner.equals(LOADER_V3_ID)) throw new PqWalletError(`${buffer.toBase58()} is not a loader-v3 account`, null);
++  const data = Uint8Array.from(acc.data);
++  if (data.length < BUFFER_METADATA_BYTES) throw new PqWalletError(`${buffer.toBase58()} is too short to be a buffer`, null);
++  const d = decodeUpgradeableAccount(data);
++  if (d.kind !== 'buffer') throw new PqWalletError(`${buffer.toBase58()} is a ${d.kind} account, not a buffer`, null);
++  const elf = data.subarray(BUFFER_METADATA_BYTES);
++  return { buffer, authority: d.authority, elfBytes: elf.length, sha256: toHex(sha256v(elf)) };
++}
++
++/**
++ * SR-05, checked before an upgrade is signed: the PQ signature covers the
++ * buffer's address, not its contents, so the buffer's authority must
++ * already be the signing wallet (no Ed25519 key can rewrite it) and, when
++ * given, its SHA-256 must equal the audited ELF's. Throws `PqWalletError`.
++ */
++export function checkUpgradeBuffer(b: BufferInspection, authority: PublicKey, expectedSha256?: string): BufferInspection {
++  if (!b.authority?.equals(authority)) {
++    throw new PqWalletError(
++      `buffer authority is ${b.authority?.toBase58() ?? 'none'}, not this PQ wallet (${authority.toBase58()}): ` +
++        'whoever holds that authority can still rewrite the buffer, so the upgrade was not signed',
++      null,
++    );
++  }
++  if (expectedSha256 !== undefined && expectedSha256.trim().toLowerCase().replace(/^0x/, '') !== b.sha256) {
++    throw new PqWalletError(`buffer SHA-256 is ${b.sha256}, expected ${expectedSha256}: the upgrade was not signed`, null);
++  }
++  return b;
++}
++
++/** Read a buffer and apply `checkUpgradeBuffer`. */
++export async function verifyUpgradeBuffer(
++  connection: Connection,
++  buffer: PublicKey,
++  authority: PublicKey,
++  expectedSha256?: string,
++  commitment?: Commitment,
++): Promise<BufferInspection> {
++  return checkUpgradeBuffer(await inspectBuffer(connection, buffer, commitment), authority, expectedSha256);
++}
+diff --git a/packages/sdk/src/message.ts b/packages/sdk/src/message.ts
+index 4be7935..f2918a0 100644
+--- a/packages/sdk/src/message.ts
++++ b/packages/sdk/src/message.ts
+@@ -15,7 +15,7 @@
+  * expiry slot and made single-use by its leaf.
+  */
+ import type { PublicKey, TransactionInstruction } from '@solana/web3.js';
+-import { MAX_EXEC_ACCOUNTS, MESSAGE_DOMAIN, N, Tag } from './constants.js';
++import { MAX_EXEC_ACCOUNTS, MAX_HOOK_ACCOUNTS, MESSAGE_DOMAIN, N, Tag } from './constants.js';
+ import { concat, sha256v, u16le, u32le, u64le } from './bytes.js';
+ 
+ export function messageDigest(
+@@ -93,7 +93,51 @@ export function rotateRootBody(newRoot: Uint8Array, newPubSeed: Uint8Array): Uin
+   return concat(newRoot, newPubSeed);
+ }
+ 
++/**
++ * `TransferToken` arguments and signed body with Token-2022 transfer-hook
++ * accounts: `args = amount || decimals [|| n || flags]`, body =
++ * `token_program || source || mint || destination || args || hook keys`.
++ * Without hooks it is byte-identical to `transferTokenBody` (protocol v2).
++ */
++export function transferTokenArgsAndBody(
++  tokenProgram: PublicKey,
++  source: PublicKey,
++  mint: PublicKey,
++  destination: PublicKey,
++  amount: bigint,
++  decimals: number,
++  hooks: { pubkey: PublicKey; isWritable: boolean }[] = [],
++): { args: Uint8Array; body: Uint8Array } {
++  if (hooks.length > MAX_HOOK_ACCOUNTS) throw new Error(`at most ${MAX_HOOK_ACCOUNTS} transfer-hook accounts`);
++  const base = concat(u64le(amount), Uint8Array.of(decimals));
++  const args = hooks.length
++    ? concat(base, Uint8Array.of(hooks.length), Uint8Array.from(hooks.map((h) => (h.isWritable ? 1 : 0))))
++    : base;
++  const body = concat(tokenProgram.toBytes(), source.toBytes(), mint.toBytes(), destination.toBytes(), args, ...hooks.map((h) => h.pubkey.toBytes()));
++  return { args, body };
++}
++
++/** `mask_le64` (RevokeLeaves). */
++export function revokeLeavesBody(mask: bigint): Uint8Array {
++  return u64le(mask);
++}
++
++/** `current_root || current_pub_seed` (ConfirmRotation, signed by the staged tree). */
++export function confirmRotationBody(currentRoot: Uint8Array, currentPubSeed: Uint8Array): Uint8Array {
++  return concat(currentRoot, currentPubSeed);
++}
++
++/** `current_guardian` (GuardianEscape). */
++export function guardianEscapeBody(guardian: PublicKey): Uint8Array {
++  return guardian.toBytes();
++}
++
+ /** `new_guardian` (32 zero bytes disables hybrid mode). */
+ export function setGuardianBody(newGuardian: PublicKey | null): Uint8Array {
+   return newGuardian ? newGuardian.toBytes() : new Uint8Array(32);
+ }
++
++/** `SetEscapeDelay` body and arguments: `delay_secs (u64 le)` (protocol v4). */
++export function setEscapeDelayBody(delaySecs: bigint): Uint8Array {
++  return u64le(delaySecs);
++}
+diff --git a/packages/sdk/src/monitor.ts b/packages/sdk/src/monitor.ts
+new file mode 100644
+index 0000000..5e1669e
+--- /dev/null
++++ b/packages/sdk/src/monitor.ts
+@@ -0,0 +1,193 @@
++/**
++ * Wallet monitoring (protocol v4, second review item 7).
++ *
++ * With the guardian escape turned on (`setEscapeDelay`), whoever holds the
++ * PQ seed alone can remove the guardian after the opted-in delay, unless the
++ * guardian co-signs any action first. That protection is only as good as the
++ * guardian's chance of noticing, so every key-management transition is
++ * emitted by the program with `sol_log_data` and decoded here:
++ *
++ * | Event                         | Fields after the name                 | Severity |
++ * |-------------------------------|---------------------------------------|----------|
++ * | `pq:guardian-escape-started`  | ready_at (u64, unix s), guardian (32) | critical |
++ * | `pq:guardian-escaped`         | guardian (32)                         | critical |
++ * | `pq:escape-delay-set`         | delay (u64, s; 0 = off), guardian     | warn     |
++ * | `pq:guardian-set`             | new guardian (32; zero = none)        | warn     |
++ * | `pq:rotation-staged`          | next epoch (u32), root                | info     |
++ * | `pq:rotation-confirmed`       | new epoch (u32), root                 | info     |
++ * | `pq:leaves-revoked`           | mask (u64)                            | info     |
++ *
++ * `checkWalletAlerts` also reads the state account, so a watcher started
++ * after an escape began still reports it. `scripts/escape-watch.ts` runs
++ * both in a loop and posts alerts to a webhook.
++ */
++import { PublicKey, type Commitment, type Connection, type Finality } from '@solana/web3.js';
++import { Buffer } from 'buffer';
++import { decodeState } from './state.js';
++
++export type EventSeverity = 'critical' | 'warn' | 'info';
++
++export interface WalletEvent {
++  name: string;
++  severity: EventSeverity;
++  /** Raw fields after the name. */
++  fields: Uint8Array[];
++  /** Decoded fields, where the event has them. */
++  readyAt?: bigint;
++  delaySecs?: bigint;
++  guardian?: PublicKey | null;
++  epoch?: number;
++  mask?: bigint;
++}
++
++const SEVERITY: Record<string, EventSeverity> = {
++  'pq:guardian-escape-started': 'critical',
++  'pq:guardian-escaped': 'critical',
++  'pq:escape-delay-set': 'warn',
++  'pq:guardian-set': 'warn',
++  'pq:rotation-staged': 'info',
++  'pq:rotation-confirmed': 'info',
++  'pq:leaves-revoked': 'info',
++};
++
++const key = (b: Uint8Array | undefined): PublicKey | null =>
++  b && b.length === 32 && b.some((x) => x !== 0) ? new PublicKey(b) : null;
++const u64 = (b: Uint8Array | undefined): bigint | undefined =>
++  b && b.length === 8 ? Buffer.from(b).readBigUInt64LE(0) : undefined;
++
++/** Decode one `sol_log_data` record (base64 fields) if it is a wallet event. */
++export function decodeWalletEvent(fields: Uint8Array[]): WalletEvent | null {
++  const name = fields[0] ? Buffer.from(fields[0]).toString('utf8') : '';
++  const severity = SEVERITY[name];
++  if (!severity) return null;
++  const rest = fields.slice(1);
++  const ev: WalletEvent = { name, severity, fields: rest };
++  switch (name) {
++    case 'pq:guardian-escape-started':
++      ev.readyAt = u64(rest[0]);
++      ev.guardian = key(rest[1]);
++      break;
++    case 'pq:guardian-escaped':
++    case 'pq:guardian-set':
++      ev.guardian = key(rest[0]);
++      break;
++    case 'pq:escape-delay-set':
++      ev.delaySecs = u64(rest[0]);
++      ev.guardian = key(rest[1]);
++      break;
++    case 'pq:rotation-staged':
++    case 'pq:rotation-confirmed':
++      ev.epoch = rest[0]?.length === 4 ? Buffer.from(rest[0]).readUInt32LE(0) : undefined;
++      break;
++    case 'pq:leaves-revoked':
++      ev.mask = u64(rest[0]);
++      break;
++  }
++  return ev;
++}
++
++/**
++ * Wallet events in a transaction's log messages. Only `Program data:` lines
++ * written while `programId` is the innermost running program count, so a
++ * program called through `Execute` cannot forge a wallet event.
++ */
++export function parseWalletEvents(logs: readonly string[], programId: PublicKey): WalletEvent[] {
++  const id = programId.toBase58();
++  const stack: string[] = [];
++  const out: WalletEvent[] = [];
++  for (const line of logs) {
++    const invoke = /^Program (\w+) invoke \[\d+\]$/.exec(line);
++    if (invoke) {
++      stack.push(invoke[1]!);
++      continue;
++    }
++    if (/^Program \w+ (success|failed)/.test(line)) {
++      stack.pop();
++      continue;
++    }
++    if (line.startsWith('Program data: ') && stack.at(-1) === id) {
++      const fields = line
++        .slice('Program data: '.length)
++        .split(' ')
++        .filter(Boolean)
++        .map((f) => Uint8Array.from(Buffer.from(f, 'base64')));
++      const ev = decodeWalletEvent(fields);
++      if (ev) out.push(ev);
++    }
++  }
++  return out;
++}
++
++export interface WalletAlert {
++  severity: EventSeverity;
++  message: string;
++  /** Transaction that emitted the event, or null for a state-account finding. */
++  signature: string | null;
++  event: WalletEvent | null;
++}
++
++/** Alert text for an event (only critical and warn events produce one). */
++export function alertFor(ev: WalletEvent, wallet: PublicKey, signature: string | null): WalletAlert | null {
++  const w = wallet.toBase58();
++  switch (ev.name) {
++    case 'pq:guardian-escape-started':
++      return {
++        severity: 'critical',
++        message:
++          `Guardian escape STARTED on ${w}: the PQ key alone will remove guardian ${ev.guardian?.toBase58() ?? '?'} ` +
++          `at unix time ${ev.readyAt ?? '?'}. If this was not the owner, co-sign any action with the guardian now to cancel it.`,
++        signature,
++        event: ev,
++      };
++    case 'pq:guardian-escaped':
++      return { severity: 'critical', message: `Guardian ${ev.guardian?.toBase58() ?? '?'} was REMOVED from ${w} by an escape.`, signature, event: ev };
++    case 'pq:escape-delay-set':
++      return {
++        severity: 'warn',
++        message: ev.delaySecs === 0n ? `Guardian escape turned off on ${w}.` : `Guardian escape enabled on ${w} with a ${ev.delaySecs}-second delay.`,
++        signature,
++        event: ev,
++      };
++    case 'pq:guardian-set':
++      return { severity: 'warn', message: `Guardian of ${w} set to ${ev.guardian?.toBase58() ?? 'none'}.`, signature, event: ev };
++    default:
++      return null;
++  }
++}
++
++/**
++ * Alerts for one wallet: a running escape timer in the state account (found
++ * whatever the history), plus every critical or warn event in its
++ * transactions newer than `until` (a signature), newest first.
++ */
++export async function checkWalletAlerts(
++  connection: Connection,
++  p: { programId: PublicKey; state: PublicKey; wallet: PublicKey; until?: string; limit?: number; commitment?: Commitment },
++): Promise<{ alerts: WalletAlert[]; newest: string | undefined }> {
++  const commitment: Finality = p.commitment === 'finalized' ? 'finalized' : 'confirmed';
++  const alerts: WalletAlert[] = [];
++  const acc = await connection.getAccountInfo(p.state, commitment);
++  if (acc && acc.owner.equals(p.programId)) {
++    const st = decodeState(acc.data);
++    if (st.escapeAfter !== 0n && st.guardian) {
++      alerts.push({
++        severity: 'critical',
++        message:
++          `Guardian escape IN PROGRESS on ${p.wallet.toBase58()}: guardian ${st.guardian.toBase58()} is removed at unix time ` +
++          `${st.escapeAfter} unless it co-signs an action before then.`,
++        signature: null,
++        event: null,
++      });
++    }
++  }
++  const sigs = await connection.getSignaturesForAddress(p.state, { until: p.until, limit: p.limit ?? 100 }, commitment);
++  for (const s of sigs) {
++    if (s.err) continue;
++    const tx = await connection.getTransaction(s.signature, { commitment, maxSupportedTransactionVersion: 0 });
++    for (const ev of parseWalletEvents(tx?.meta?.logMessages ?? [], p.programId)) {
++      const a = alertFor(ev, p.wallet, s.signature);
++      if (a) alerts.push(a);
++    }
++  }
++  return { alerts, newest: sigs[0]?.signature ?? p.until };
++}
+diff --git a/packages/sdk/src/paymaster.ts b/packages/sdk/src/paymaster.ts
+index 8c0e6fb..c02bdac 100644
+--- a/packages/sdk/src/paymaster.ts
++++ b/packages/sdk/src/paymaster.ts
+@@ -9,7 +9,8 @@
+  * Metering is bookkeeping only. The relayer still signs as fee payer and
+  * nothing else: no fee is ever moved on chain by the paymaster, and a tier
+  * never relaxes the anti-drain policy. A metered event is priced as
+- * `action fee + network cost x (1 + gas admin %)`, with `RotateRoot` free.
++ * `action fee + network cost x (1 + gas admin %)`, with key rotation
++ * (`RotateRoot` and `ConfirmRotation`) free.
+  *
+  * Exported at `@0xcf02/solana-pq/paymaster`.
+  */
+@@ -108,11 +109,18 @@ export const PQ_ACTION_NAMES: Readonly<Record<number, string>> = {
+   [Tag.TransferToken]: 'TransferToken',
+   [Tag.Execute]: 'Execute',
+   [Tag.RotateRoot]: 'RotateRoot',
++  [Tag.ConfirmRotation]: 'ConfirmRotation',
++  [Tag.RevokeLeaves]: 'RevokeLeaves',
++  [Tag.GuardianEscape]: 'GuardianEscape',
+   [Tag.SetGuardian]: 'SetGuardian',
++  [Tag.SetEscapeDelay]: 'SetEscapeDelay',
+ };
+ 
+-/** PQ actions that are metered at a $0 action fee (root rotations, one per tree). */
+-export const FREE_PQ_ACTIONS: ReadonlySet<number> = new Set([Tag.RotateRoot]);
++/**
++ * PQ actions metered at a $0 action fee: key rotation, both protocol v3
++ * steps (stage and confirm), once per tree.
++ */
++export const FREE_PQ_ACTIONS: ReadonlySet<number> = new Set([Tag.RotateRoot, Tag.ConfirmRotation]);
+ 
+ export interface MeteredActions {
+   /** Names of the PQ actions in the transaction, in order. */
+diff --git a/packages/sdk/src/relay.ts b/packages/sdk/src/relay.ts
+index a4c9020..9b3ce91 100644
+--- a/packages/sdk/src/relay.ts
++++ b/packages/sdk/src/relay.ts
+@@ -29,6 +29,7 @@
+  * off-chain metering headers (`METERING_HEADERS`), exposed as `telemetry`.
+  */
+ import { PublicKey, Transaction } from '@solana/web3.js';
++import { decodeTransaction, serializeTransaction, verifySignatures, type BuiltTransaction, type DecodedTransaction } from './tx-format.js';
+ import { Buffer } from 'buffer';
+ import bs58 from './bs58.js';
+ import { bytesEqual } from './bytes.js';
+@@ -38,6 +39,8 @@ import { decodeProgramError, PqWalletError } from './client.js';
+ export interface TransactionSubmitter {
+   readonly publicKey: PublicKey;
+   submit(tx: Transaction): Promise<{ signature: string; raw: Uint8Array }>;
++  /** Any format (legacy, v0, v1): the submitter adds the fee-payer signature. */
++  submitBuilt?(tx: BuiltTransaction): Promise<{ signature: string; raw: Uint8Array }>;
+ }
+ 
+ export interface RelayInfo {
+@@ -177,6 +180,20 @@ export class RelayFeePayer implements TransactionSubmitter {
+     };
+   }
+ 
++  /** Submit a legacy, v0 or v1 transaction (see `tx-format.ts`); same checks as `submit`. */
++  async submitBuilt(tx: BuiltTransaction): Promise<{ signature: string; raw: Uint8Array; telemetry?: PaymasterTelemetry }> {
++    if (!tx.signers[0]?.equals(this.publicKey)) throw new Error('transaction fee payer must be the relayer');
++    const { json: out, headers } = await call<{ signature: string; transaction: string }>(
++      this.fetchImpl,
++      this.url,
++      { transaction: Buffer.from(serializeTransaction(tx)).toString('base64') },
++      this.apiKey,
++    );
++    const raw = verifyBuiltRelayReply(tx, this.publicKey, out);
++    this.lastTelemetry = parsePaymasterTelemetry(headers);
++    return { signature: out.signature, raw, ...(this.lastTelemetry ? { telemetry: this.lastTelemetry } : {}) };
++  }
++
+   /** Ask the relayer to send a little Devnet SOL to an initialized PQ wallet (state PDA + wallet PDA). */
+   async drip(state: PublicKey, wallet: PublicKey): Promise<{ signature: string; lamports: number }> {
+     const { json } = await call<{ signature: string; lamports: number }>(
+@@ -229,3 +246,37 @@ export function verifyRelayReply(
+   if (bs58.encode(fee!.signature!) !== reply.signature) bad('the reported signature is not this transaction\'s');
+   return raw;
+ }
++
++/**
++ * `verifyRelayReply` for any transaction format: the reply must be the same
++ * format with a byte-identical message, the relayer's fee-payer signature
++ * first and valid, the client's signatures unchanged, every signature valid,
++ * and the reported signature equal to the fee-payer signature.
++ */
++export function verifyBuiltRelayReply(
++  submitted: BuiltTransaction,
++  relayer: PublicKey,
++  reply: { signature?: unknown; transaction?: unknown },
++): Uint8Array {
++  const bad = (why: string): never => {
++    throw new PqWalletError(`relay reply rejected: ${why}`, null);
++  };
++  if (typeof reply.signature !== 'string' || typeof reply.transaction !== 'string') bad('missing signature or transaction');
++  const raw = Uint8Array.from(Buffer.from(reply.transaction as string, 'base64'));
++  let returned: DecodedTransaction;
++  try {
++    returned = decodeTransaction(raw);
++  } catch {
++    return bad('the returned transaction does not deserialize');
++  }
++  if (returned.format !== submitted.format) bad('the relayer changed the transaction format');
++  if (!bytesEqual(returned.message, submitted.message)) bad('the relayer changed the transaction message');
++  if (!returned.signers[0]?.equals(relayer)) bad('the fee payer is not the relayer');
++  submitted.signatures.forEach((mine, i) => {
++    if (mine.every((b) => b === 0)) return;
++    if (!bytesEqual(returned.signatures[i] ?? new Uint8Array(0), mine)) bad(`the signature of ${submitted.signers[i]!.toBase58()} was altered`);
++  });
++  if (!verifySignatures(returned, true)) bad('a signature is missing or does not verify');
++  if (bs58.encode(returned.signatures[0]!) !== reply.signature) bad("the reported signature is not this transaction's");
++  return raw;
++}
+diff --git a/packages/sdk/src/squads.ts b/packages/sdk/src/squads.ts
+new file mode 100644
+index 0000000..87b0e05
+--- /dev/null
++++ b/packages/sdk/src/squads.ts
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: Apache-2.0
++/**
++ * Squads v4 composition (gaps 2, 4 and 10): instruction builders for a
++ * Squads multisig whose members are PQ wallet PDAs (each Squads call wrapped
++ * in a PQ-signed `Execute`), and for a Squads vault acting as a PQ wallet's
++ * hybrid guardian.
++ *
++ * Built from the Squads v4 IDL and sources (program
++ * SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf, immutable on mainnet). The
++ * bytes match the Rust builders that `tests/integration/tests/squads.rs`
++ * executes against the real program (`test/squads-vectors.json`).
++ *
++ * Squads accepts any signer as a member: `proposal_approve` takes the member
++ * as a writable `Signer`, `vault_transaction_execute` as a `Signer`. A PQ
++ * wallet PDA signs them only through `Execute`, so every approval is a PQ
++ * signature.
++ */
++import { PublicKey, SystemProgram, TransactionInstruction, type AccountMeta } from '@solana/web3.js';
++import { Buffer } from 'buffer';
++import { concat, sha256v, u16le, u32le, u64le } from './bytes.js';
++import { compileKeys } from './tx-format.js';
++import { MAX_EXPIRY_HORIZON_SLOTS } from './constants.js';
++
++export const SQUADS_V4_PROGRAM_ID = new PublicKey('SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf');
++/** Permission bits: Initiate | Vote | Execute. */
++export const SQUADS_PERMISSIONS_ALL = 0b111;
++
++const enc = new TextEncoder();
++const seed = (s: string) => enc.encode(s);
++
++/** Anchor instruction discriminator: `sha256("global:" + name)[..8]`. */
++export function squadsDiscriminator(name: string): Uint8Array {
++  return sha256v(seed(`global:${name}`)).slice(0, 8);
++}
++
++export function squadsProgramConfigPda(programId = SQUADS_V4_PROGRAM_ID): PublicKey {
++  return PublicKey.findProgramAddressSync([seed('multisig'), seed('program_config')], programId)[0];
++}
++export function squadsMultisigPda(createKey: PublicKey, programId = SQUADS_V4_PROGRAM_ID): PublicKey {
++  return PublicKey.findProgramAddressSync([seed('multisig'), seed('multisig'), createKey.toBytes()], programId)[0];
++}
++export function squadsVaultPda(multisig: PublicKey, index = 0, programId = SQUADS_V4_PROGRAM_ID): PublicKey {
++  return PublicKey.findProgramAddressSync([seed('multisig'), multisig.toBytes(), seed('vault'), Uint8Array.of(index)], programId)[0];
++}
++export function squadsTransactionPda(multisig: PublicKey, index: bigint, programId = SQUADS_V4_PROGRAM_ID): PublicKey {
++  return PublicKey.findProgramAddressSync([seed('multisig'), multisig.toBytes(), seed('transaction'), u64le(index)], programId)[0];
++}
++export function squadsProposalPda(multisig: PublicKey, index: bigint, programId = SQUADS_V4_PROGRAM_ID): PublicKey {
++  return PublicKey.findProgramAddressSync(
++    [seed('multisig'), multisig.toBytes(), seed('transaction'), u64le(index), seed('proposal')],
++    programId,
++  )[0];
++}
++
++/** Treasury recorded in the ProgramConfig account (offset 48). */
++export function squadsTreasuryFromConfig(data: Uint8Array): PublicKey {
++  return new PublicKey(data.slice(48, 80));
++}
++
++/** `multisig_create_v2`: an autonomous multisig (no config authority). */
++export function squadsMultisigCreateIx(p: {
++  treasury: PublicKey;
++  createKey: PublicKey;
++  creator: PublicKey;
++  members: PublicKey[];
++  threshold: number;
++  timeLockSeconds: number;
++  programId?: PublicKey;
++}): TransactionInstruction {
++  const programId = p.programId ?? SQUADS_V4_PROGRAM_ID;
++  const data = concat(
++    squadsDiscriminator('multisig_create_v2'),
++    Uint8Array.of(0),
++    u16le(p.threshold),
++    u32le(p.members.length),
++    ...p.members.map((m) => concat(m.toBytes(), Uint8Array.of(SQUADS_PERMISSIONS_ALL))),
++    u32le(p.timeLockSeconds),
++    Uint8Array.of(0, 0),
++  );
++  return new TransactionInstruction({
++    programId,
++    keys: [
++      { pubkey: squadsProgramConfigPda(programId), isSigner: false, isWritable: false },
++      { pubkey: p.treasury, isSigner: false, isWritable: true },
++      { pubkey: squadsMultisigPda(p.createKey, programId), isSigner: false, isWritable: true },
++      { pubkey: p.createKey, isSigner: true, isWritable: false },
++      { pubkey: p.creator, isSigner: true, isWritable: true },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++    ],
++    data: Buffer.from(data),
++  });
++}
++
++/**
++ * Compile `instructions`, with the vault as their only signer, into a Squads
++ * `TransactionMessage` (account ordering of Rust `solana-message`), plus the
++ * remaining accounts `vault_transaction_execute` expects.
++ */
++export function squadsVaultMessage(vault: PublicKey, instructions: TransactionInstruction[]): { message: Uint8Array; remaining: AccountMeta[] } {
++  const c = compileKeys(vault, instructions);
++  const [signers, roSigned, roUnsigned] = c.header;
++  const n = c.keys.length;
++  const message = concat(
++    Uint8Array.of(signers, signers - roSigned, n - signers - roUnsigned, n),
++    ...c.keys.map((k) => k.toBytes()),
++    Uint8Array.of(c.instructions.length),
++    ...c.instructions.map((ix) => concat(Uint8Array.of(ix.programIndex, ix.accounts.length), Uint8Array.from(ix.accounts), u16le(ix.data.length), ix.data)),
++    Uint8Array.of(0),
++  );
++  const writable = (i: number) => (i < signers ? i < signers - roSigned : i < n - roUnsigned);
++  const remaining = c.keys.map((k, i) => ({ pubkey: k, isSigner: false, isWritable: writable(i) }));
++  return { message, remaining };
++}
++
++export function squadsVaultTransactionCreateIx(p: {
++  multisig: PublicKey;
++  index: bigint;
++  creator: PublicKey;
++  rentPayer: PublicKey;
++  message: Uint8Array;
++  vaultIndex?: number;
++  programId?: PublicKey;
++}): TransactionInstruction {
++  const programId = p.programId ?? SQUADS_V4_PROGRAM_ID;
++  const data = concat(
++    squadsDiscriminator('vault_transaction_create'),
++    Uint8Array.of(p.vaultIndex ?? 0, 0),
++    u32le(p.message.length),
++    p.message,
++    Uint8Array.of(0),
++  );
++  return new TransactionInstruction({
++    programId,
++    keys: [
++      { pubkey: p.multisig, isSigner: false, isWritable: true },
++      { pubkey: squadsTransactionPda(p.multisig, p.index, programId), isSigner: false, isWritable: true },
++      { pubkey: p.creator, isSigner: true, isWritable: false },
++      { pubkey: p.rentPayer, isSigner: true, isWritable: true },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++    ],
++    data: Buffer.from(data),
++  });
++}
++
++export function squadsProposalCreateIx(p: { multisig: PublicKey; index: bigint; creator: PublicKey; rentPayer: PublicKey; programId?: PublicKey }): TransactionInstruction {
++  const programId = p.programId ?? SQUADS_V4_PROGRAM_ID;
++  return new TransactionInstruction({
++    programId,
++    keys: [
++      { pubkey: p.multisig, isSigner: false, isWritable: false },
++      { pubkey: squadsProposalPda(p.multisig, p.index, programId), isSigner: false, isWritable: true },
++      { pubkey: p.creator, isSigner: true, isWritable: false },
++      { pubkey: p.rentPayer, isSigner: true, isWritable: true },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++    ],
++    data: Buffer.from(concat(squadsDiscriminator('proposal_create'), u64le(p.index), Uint8Array.of(0))),
++  });
++}
++
++export function squadsProposalApproveIx(p: { multisig: PublicKey; index: bigint; member: PublicKey; programId?: PublicKey }): TransactionInstruction {
++  const programId = p.programId ?? SQUADS_V4_PROGRAM_ID;
++  return new TransactionInstruction({
++    programId,
++    keys: [
++      { pubkey: p.multisig, isSigner: false, isWritable: false },
++      { pubkey: p.member, isSigner: true, isWritable: true },
++      { pubkey: squadsProposalPda(p.multisig, p.index, programId), isSigner: false, isWritable: true },
++    ],
++    data: Buffer.from(concat(squadsDiscriminator('proposal_approve'), Uint8Array.of(0))),
++  });
++}
++
++export function squadsVaultTransactionExecuteIx(p: {
++  multisig: PublicKey;
++  index: bigint;
++  member: PublicKey;
++  remaining: AccountMeta[];
++  programId?: PublicKey;
++}): TransactionInstruction {
++  const programId = p.programId ?? SQUADS_V4_PROGRAM_ID;
++  return new TransactionInstruction({
++    programId,
++    keys: [
++      { pubkey: p.multisig, isSigner: false, isWritable: false },
++      { pubkey: squadsProposalPda(p.multisig, p.index, programId), isSigner: false, isWritable: true },
++      { pubkey: squadsTransactionPda(p.multisig, p.index, programId), isSigner: false, isWritable: false },
++      { pubkey: p.member, isSigner: true, isWritable: false },
++      ...p.remaining,
++    ],
++    data: Buffer.from(squadsDiscriminator('vault_transaction_execute')),
++  });
++}
++
++/** Squads `Multisig` account: the next transaction index (offset 8+32+32+2+4 = 78). */
++export function squadsTransactionIndex(multisigData: Uint8Array): bigint {
++  return new DataView(multisigData.buffer, multisigData.byteOffset, multisigData.byteLength).getBigUint64(78, true);
++}
++
++/**
++ * Slot duration assumed when a Squads time lock (seconds) is converted into a
++ * PQ expiry (slots): below the 400 ms target on purpose, because faster slots
++ * would make the expiry arrive before the time lock ends.
++ */
++export const SQUADS_GUARDIAN_SLOT_MS = 350;
++
++/**
++ * Expiry for a PQ action that a Squads vault co-signs as guardian (second
++ * review, item 10). The PQ-signed instruction is stored in the Squads
++ * transaction account when it is proposed, so its signature is public from
++ * then on; it must execute after approvals and the time lock but before its
++ * expiry, or it fails with `SignatureExpired` and its leaf must be revoked
++ * (another Squads proposal). The expiry covers `timeLockSeconds` plus
++ * `votingWindowSeconds` at `SQUADS_GUARDIAN_SLOT_MS` per slot, and must fit
++ * the program's 1,512,000-slot horizon: about 6.1 days of time lock plus
++ * voting in total. Throws if it does not.
++ */
++export function squadsGuardianExpiry(p: { currentSlot: number | bigint; timeLockSeconds: number; votingWindowSeconds: number }): bigint {
++  const secs = p.timeLockSeconds + p.votingWindowSeconds;
++  if (!Number.isFinite(secs) || secs < 0) throw new Error('time lock and voting window must be non-negative seconds');
++  const slots = Math.ceil((secs * 1000) / SQUADS_GUARDIAN_SLOT_MS);
++  if (slots > MAX_EXPIRY_HORIZON_SLOTS) {
++    throw new Error(
++      `time lock + voting window (${secs} s, ${slots} slots at ${SQUADS_GUARDIAN_SLOT_MS} ms) exceed the ${MAX_EXPIRY_HORIZON_SLOTS}-slot expiry horizon: ` +
++        'a PQ action co-signed by this Squads vault would always expire before it could execute',
++    );
++  }
++  return BigInt(p.currentSlot) + BigInt(Math.max(1, slots));
++}
+diff --git a/packages/sdk/src/state.ts b/packages/sdk/src/state.ts
+index 6151e34..5a5c99c 100644
+--- a/packages/sdk/src/state.ts
++++ b/packages/sdk/src/state.ts
+@@ -1,7 +1,16 @@
+ import { PublicKey } from '@solana/web3.js';
+-import { LEAVES, ROTATION_LEAF, STATE_LEN, STATE_VERSION } from './constants.js';
++import {
++  ESCAPE_POLICY_LEN,
++  ESCAPE_TIMESTAMP_VERSION,
++  LEAVES,
++  N,
++  PENDING_LEN,
++  ROTATION_LEAF,
++  STATE_LEN,
++  SUPPORTED_STATE_VERSIONS,
++} from './constants.js';
+ 
+-/** Decoded 128-byte (v2) state account. */
++/** Decoded 128-byte state account (protocol v2, v3 or v4; same layout). */
+ export interface WalletState {
+   version: number;
+   stateBump: number;
+@@ -17,12 +26,47 @@ export interface WalletState {
+   pubSeed: Uint8Array;
+   /** Hybrid mode: Ed25519 co-signer required on every PQ action, or null. */
+   guardian: PublicKey | null;
++  /**
++   * Unix time (seconds) from which a started guardian escape can complete;
++   * 0n = none. A v3 state stored a slot here, which the v4 program never
++   * reads as a timer, so it is reported as 0n.
++   */
++  escapeAfter: bigint;
++}
++
++/** Decoded escape-policy account (protocol v4). */
++export interface EscapePolicy {
++  bump: number;
++  /** Opted-in delay, seconds. */
++  delaySecs: bigint;
++  /** The guardian the opt-in was made with; it applies only while this is the guardian. */
++  guardian: PublicKey;
++}
++
++export function decodeEscapePolicy(data: Uint8Array): EscapePolicy {
++  if (data.length !== ESCAPE_POLICY_LEN || data[0] !== 0x45 || data[1] !== 1) throw new Error('not an escape-policy account');
++  const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
++  return { bump: data[2]!, delaySecs: v.getBigUint64(8, true), guardian: new PublicKey(data.slice(16, 48)) };
++}
++
++/** Decoded pending-rotation account (between `RotateRoot` and `ConfirmRotation`). */
++export interface PendingRotation {
++  bump: number;
++  nextEpoch: number;
++  root: Uint8Array;
++  pubSeed: Uint8Array;
++}
++
++export function decodePending(data: Uint8Array): PendingRotation {
++  if (data.length !== PENDING_LEN || data[0] !== 0x52 || data[1] !== 1) throw new Error('not a pending-rotation account');
++  const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
++  return { bump: data[2]!, nextEpoch: v.getUint32(4, true), root: data.slice(8, 8 + N), pubSeed: data.slice(8 + N, 8 + 2 * N) };
+ }
+ 
+ export function decodeState(data: Uint8Array): WalletState {
+   if (data.length !== STATE_LEN) throw new Error(`state account must be ${STATE_LEN} bytes`);
+   if (data[0] !== 0x50) throw new Error('not a PQ wallet state account');
+-  if (data[1] !== STATE_VERSION) throw new Error(`unsupported state version ${data[1]}`);
++  if (!SUPPORTED_STATE_VERSIONS.includes(data[1]!)) throw new Error(`unsupported state version ${data[1]}`);
+   const guardian = data.slice(88, 120);
+   const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
+   return {
+@@ -36,6 +80,7 @@ export function decodeState(data: Uint8Array): WalletState {
+     root: data.slice(56, 72),
+     pubSeed: data.slice(72, 88),
+     guardian: guardian.every((b) => b === 0) ? null : new PublicKey(guardian),
++    escapeAfter: data[1]! < ESCAPE_TIMESTAMP_VERSION ? 0n : v.getBigUint64(120, true),
+   };
+ }
+ 
+diff --git a/packages/sdk/src/swap-checks.ts b/packages/sdk/src/swap-checks.ts
+new file mode 100644
+index 0000000..dca51a0
+--- /dev/null
++++ b/packages/sdk/src/swap-checks.ts
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: Apache-2.0
++/**
++ * Pre-signing checks of a Jupiter `/build` swap against its quote (gap 5:
++ * Apache-2.0 core). A wallet runs them before a swap is PQ-signed: the swap
++ * must target the Jupiter v6 program, carry exactly the quoted platform fee
++ * to the quoted fee account, follow a direct route when one was asked for,
++ * and fit one `Execute`. The BSL `swap-fee.ts` builds quotes and re-exports
++ * this module.
++ */
++import { PublicKey, TransactionInstruction } from '@solana/web3.js';
++import { Buffer } from 'buffer';
++import { estimateExecuteTransactionBytes, type ExecuteBudget } from './budget.js';
++import { decodeJupiterSwap, JUPITER_V6_PROGRAM, type JupiterSwapInfo } from './jupiter.js';
++
++/** The quoted terms a build is checked against (a subset of `JupiterSwapFeeQuote`). */
++export interface SwapQuoteTerms {
++  tier: string;
++  platformFeeBps: number;
++  feeAccount: string;
++  onlyDirectRoutes: boolean;
++}
++
++export interface JupiterBuildInstruction {
++  programId: string;
++  accounts: { pubkey: string; isSigner: boolean; isWritable: boolean }[];
++  /** base64 */
++  data: string;
++}
++
++export interface JupiterBuildResponse {
++  inputMint: string;
++  outputMint: string;
++  inAmount: string;
++  outAmount: string;
++  otherAmountThreshold: string;
++  swapMode: string;
++  slippageBps: number;
++  priceImpactPct?: string;
++  routePlan: { swapInfo: { ammKey: string; label?: string; inputMint: string; outputMint: string; inAmount: string; outAmount: string }; percent?: number; bps?: number }[];
++  computeBudgetInstructions?: JupiterBuildInstruction[];
++  setupInstructions?: JupiterBuildInstruction[];
++  swapInstruction: JupiterBuildInstruction;
++  cleanupInstruction?: JupiterBuildInstruction | null;
++  otherInstructions?: JupiterBuildInstruction[];
++  addressesByLookupTableAddress?: Record<string, string[]> | null;
++}
++
++export function toTransactionInstruction(ix: JupiterBuildInstruction): TransactionInstruction {
++  return new TransactionInstruction({
++    programId: new PublicKey(ix.programId),
++    keys: ix.accounts.map((a) => ({ pubkey: new PublicKey(a.pubkey), isSigner: a.isSigner, isWritable: a.isWritable })),
++    data: Buffer.from(ix.data, 'base64'),
++  });
++}
++
++export interface SwapFeePlan<Q extends SwapQuoteTerms = SwapQuoteTerms> {
++  quote: Q;
++  swapInstruction: TransactionInstruction;
++  decoded: JupiterSwapInfo | null;
++  routeSteps: number;
++  budget: ExecuteBudget;
++  /** Setup instructions (e.g. token-account creation) that must land in an earlier transaction. */
++  setupInstructions: number;
++  /** Empty when the swap can be PQ-signed as one `Execute`. */
++  problems: string[];
++  ok: boolean;
++}
++
++/**
++ * Check a `/build` response against the quote before anything is signed:
++ * direct route, the tier's exact fee in the signed bytes, the fee account,
++ * the `Execute` account limit and the 1,232-byte packet budget.
++ */
++export function checkJupiterBuild<Q extends SwapQuoteTerms>(
++  quote: Q,
++  res: JupiterBuildResponse,
++  ctx: { wallet?: PublicKey; state?: PublicKey; feePayer?: PublicKey; guardian?: PublicKey } = {},
++): SwapFeePlan<Q> {
++  const problems: string[] = [];
++  const swap = toTransactionInstruction(res.swapInstruction);
++  const decoded = decodeJupiterSwap(swap);
++  const routeSteps = decoded?.routeSteps ?? res.routePlan.length;
++
++  if (!swap.programId.equals(JUPITER_V6_PROGRAM)) problems.push(`swap instruction targets ${swap.programId.toBase58()}, not the Jupiter v6 program`);
++  if (!decoded) problems.push('swap instruction could not be decoded: the fee cannot be verified');
++  else if (decoded.platformFeeBps !== quote.platformFeeBps) {
++    problems.push(`signed platform fee is ${decoded.platformFeeBps} bps, the ${quote.tier} tier charges ${quote.platformFeeBps} bps`);
++  }
++  if (quote.onlyDirectRoutes && (res.routePlan.length !== 1 || routeSteps !== 1)) {
++    problems.push(`route has ${Math.max(res.routePlan.length, routeSteps)} steps; only direct (single-pool) routes fit one Execute`);
++  }
++  if (quote.platformFeeBps > 0 && !swap.keys.some((k) => k.pubkey.toBase58() === quote.feeAccount)) {
++    problems.push(`fee account ${quote.feeAccount} is not in the swap instruction`);
++  }
++  const budget = estimateExecuteTransactionBytes({
++    instruction: swap,
++    wallet: ctx.wallet,
++    state: ctx.state,
++    feePayer: ctx.feePayer,
++    extraSigners: ctx.guardian ? [ctx.guardian] : [],
++  });
++  problems.push(...budget.reasons);
++  return {
++    quote,
++    swapInstruction: swap,
++    decoded,
++    routeSteps,
++    budget,
++    setupInstructions: res.setupInstructions?.length ?? 0,
++    problems,
++    ok: problems.length === 0,
++  };
++}
+diff --git a/packages/sdk/src/swap-fee.ts b/packages/sdk/src/swap-fee.ts
+index ee9993f..e5762a4 100644
+--- a/packages/sdk/src/swap-fee.ts
++++ b/packages/sdk/src/swap-fee.ts
+@@ -21,12 +21,9 @@
+  *
+  * Exported at `@0xcf02/solana-pq/swap-fee`.
+  */
+-import { PublicKey, TransactionInstruction } from '@solana/web3.js';
++import { PublicKey } from '@solana/web3.js';
+ import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from '@solana/spl-token';
+-import { Buffer } from 'buffer';
+-import { estimateExecuteTransactionBytes, type ExecuteBudget } from './budget.js';
+ import { MAX_EXEC_ACCOUNTS } from './constants.js';
+-import { decodeJupiterSwap, JUPITER_V6_PROGRAM, type JupiterSwapInfo } from './jupiter.js';
+ 
+ export type SwapFeeTierId = 'free' | 'vault-plus' | 'vault-private' | 'treasury-guard-business' | 'enterprise';
+ 
+@@ -140,99 +137,9 @@ export function buildJupiterSwapFeeQuote(i: JupiterSwapFeeQuoteInput): JupiterSw
+   return { url, params, tier: i.tier, platformFeeBps, feeAccount: params.feeAccount!, onlyDirectRoutes: i.onlyDirectRoutes ?? true, maxAccounts };
+ }
+ 
+-// ---------------------------------------------------------------- /build response
+-
+-export interface JupiterBuildInstruction {
+-  programId: string;
+-  accounts: { pubkey: string; isSigner: boolean; isWritable: boolean }[];
+-  /** base64 */
+-  data: string;
+-}
+-
+-export interface JupiterBuildResponse {
+-  inputMint: string;
+-  outputMint: string;
+-  inAmount: string;
+-  outAmount: string;
+-  otherAmountThreshold: string;
+-  swapMode: string;
+-  slippageBps: number;
+-  priceImpactPct?: string;
+-  routePlan: { swapInfo: { ammKey: string; label?: string; inputMint: string; outputMint: string; inAmount: string; outAmount: string }; percent?: number; bps?: number }[];
+-  computeBudgetInstructions?: JupiterBuildInstruction[];
+-  setupInstructions?: JupiterBuildInstruction[];
+-  swapInstruction: JupiterBuildInstruction;
+-  cleanupInstruction?: JupiterBuildInstruction | null;
+-  otherInstructions?: JupiterBuildInstruction[];
+-  addressesByLookupTableAddress?: Record<string, string[]> | null;
+-}
+-
+-export function toTransactionInstruction(ix: JupiterBuildInstruction): TransactionInstruction {
+-  return new TransactionInstruction({
+-    programId: new PublicKey(ix.programId),
+-    keys: ix.accounts.map((a) => ({ pubkey: new PublicKey(a.pubkey), isSigner: a.isSigner, isWritable: a.isWritable })),
+-    data: Buffer.from(ix.data, 'base64'),
+-  });
+-}
+-
+-export interface SwapFeePlan {
+-  quote: JupiterSwapFeeQuote;
+-  swapInstruction: TransactionInstruction;
+-  decoded: JupiterSwapInfo | null;
+-  routeSteps: number;
+-  budget: ExecuteBudget;
+-  /** Setup instructions (e.g. token-account creation) that must land in an earlier transaction. */
+-  setupInstructions: number;
+-  /** Empty when the swap can be PQ-signed as one `Execute`. */
+-  problems: string[];
+-  ok: boolean;
+-}
+-
+-/**
+- * Check a `/build` response against the quote before anything is signed:
+- * direct route, the tier's exact fee in the signed bytes, the fee account,
+- * the `Execute` account limit and the 1,232-byte packet budget.
+- */
+-export function checkJupiterBuild(
+-  quote: JupiterSwapFeeQuote,
+-  res: JupiterBuildResponse,
+-  ctx: { wallet?: PublicKey; state?: PublicKey; feePayer?: PublicKey; guardian?: PublicKey } = {},
+-): SwapFeePlan {
+-  const problems: string[] = [];
+-  const swap = toTransactionInstruction(res.swapInstruction);
+-  const decoded = decodeJupiterSwap(swap);
+-  const routeSteps = decoded?.routeSteps ?? res.routePlan.length;
+-
+-  if (!swap.programId.equals(JUPITER_V6_PROGRAM)) problems.push(`swap instruction targets ${swap.programId.toBase58()}, not the Jupiter v6 program`);
+-  if (!decoded) problems.push('swap instruction could not be decoded: the fee cannot be verified');
+-  else if (decoded.platformFeeBps !== quote.platformFeeBps) {
+-    problems.push(`signed platform fee is ${decoded.platformFeeBps} bps, the ${quote.tier} tier charges ${quote.platformFeeBps} bps`);
+-  }
+-  if (quote.onlyDirectRoutes && (res.routePlan.length !== 1 || routeSteps !== 1)) {
+-    problems.push(`route has ${Math.max(res.routePlan.length, routeSteps)} steps; only direct (single-pool) routes fit one Execute`);
+-  }
+-  if (quote.platformFeeBps > 0 && !swap.keys.some((k) => k.pubkey.toBase58() === quote.feeAccount)) {
+-    problems.push(`fee account ${quote.feeAccount} is not in the swap instruction`);
+-  }
+-  const budget = estimateExecuteTransactionBytes({
+-    instruction: swap,
+-    wallet: ctx.wallet,
+-    state: ctx.state,
+-    feePayer: ctx.feePayer,
+-    extraSigners: ctx.guardian ? [ctx.guardian] : [],
+-  });
+-  problems.push(...budget.reasons);
+-  return {
+-    quote,
+-    swapInstruction: swap,
+-    decoded,
+-    routeSteps,
+-    budget,
+-    setupInstructions: res.setupInstructions?.length ?? 0,
+-    problems,
+-    ok: problems.length === 0,
+-  };
+-}
++// /build checks live in the Apache-2.0 core (swap-checks.ts); re-exported here.
++export * from './swap-checks.js';
++import type { JupiterBuildResponse } from './swap-checks.js';
+ 
+ type FetchLike = (url: string, init?: { headers?: Record<string, string> }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+ 
+diff --git a/packages/sdk/src/tx-format.ts b/packages/sdk/src/tx-format.ts
+new file mode 100644
+index 0000000..8d8cb85
+--- /dev/null
++++ b/packages/sdk/src/tx-format.ts
+@@ -0,0 +1,392 @@
++/**
++ * Transaction formats (gap 6): legacy, v0 with address lookup tables, and v1
++ * (SIMD-0385, 4,096 bytes, no lookup tables).
++ *
++ * `@solana/web3.js` 1.x builds legacy and v0. v1 is encoded here from the
++ * SIMD-0385 layout:
++ *
++ *   0x81 || header(3) || config_mask(u32 le) || lifetime(32) || n_ix(u8)
++ *   || n_keys(u8) || keys(32 n) || config values || ix headers(4 n_ix)
++ *   || ix payloads || signatures(64 * num_required_signatures)
++ *
++ * Accounts are ordered like Rust `solana-message` (fee payer first, then
++ * writable signers, read-only signers, writable and read-only non-signers,
++ * each group sorted by address), so `test/tx-v1-vectors.json`, generated by
++ * the Rust crate that LiteSVM executes, checks the encoder byte for byte.
++ *
++ * v1 configuration replaces Compute Budget instructions, and SIMD-0385
++ * defaults an unset compute-unit limit to 0 and an unset loaded-data limit
++ * to 0 (treated as 32 KiB): this module always sets both.
++ */
++import {
++  MessageV0,
++  PublicKey,
++  Transaction,
++  TransactionInstruction,
++  VersionedTransaction,
++  type AddressLookupTableAccount,
++  type Signer,
++} from '@solana/web3.js';
++import { ed25519 } from '@noble/curves/ed25519';
++import { Buffer } from 'buffer';
++import bs58 from './bs58.js';
++import { concat, u16le, u32le } from './bytes.js';
++
++export type TxFormat = 'legacy' | 'v0' | 'v1';
++
++/** Transaction size limits in bytes. */
++export const TX_LIMITS: Record<TxFormat, number> = { legacy: 1232, v0: 1232, v1: 4096 };
++
++export const V1_PREFIX = 0x81;
++
++/** SIMD-0385 v1 configuration (all values optional on the wire, but see defaults). */
++export interface V1Config {
++  /** Priority fee in lamports (bits 0 and 1). */
++  priorityFeeLamports?: bigint;
++  /** Compute-unit limit (bit 2). Default 400,000; unset on the wire means 0. */
++  computeUnitLimit?: number;
++  /** Loaded-accounts data-size limit in bytes (bit 3). Default 256 KiB. */
++  loadedAccountsDataSizeLimit?: number;
++  /** Heap size in bytes, a multiple of 1 KiB in [32 KiB, 256 KiB] (bit 4). */
++  heapSize?: number;
++}
++
++export const V1_DEFAULT_COMPUTE_UNIT_LIMIT = 400_000;
++/** Covers the 46.8 KB program, SPL Token and their accounts; Token-2022 needs more. */
++export const V1_DEFAULT_LOADED_ACCOUNTS_LIMIT = 256 * 1024;
++
++export interface BuildOptions {
++  format: TxFormat;
++  feePayer: PublicKey;
++  recentBlockhash: string;
++  /** v0 only. */
++  lookupTables?: AddressLookupTableAccount[];
++  /** v1 only. */
++  v1?: V1Config;
++}
++
++/** A compiled, possibly partially signed transaction in any format. */
++export interface BuiltTransaction {
++  format: TxFormat;
++  /** Exact bytes every signature covers. */
++  message: Uint8Array;
++  /** Required signers, in signature order (fee payer first). */
++  signers: PublicKey[];
++  /** One slot per required signer; zero-filled until signed. */
++  signatures: Uint8Array[];
++  recentBlockhash: string;
++}
++
++interface Compiled {
++  header: [number, number, number];
++  keys: PublicKey[];
++  instructions: { programIndex: number; accounts: number[]; data: Uint8Array }[];
++}
++
++/** Account ordering of Rust `CompiledKeys` (payer first, groups sorted by address). */
++export function compileKeys(feePayer: PublicKey, ixs: TransactionInstruction[]): Compiled {
++  const meta = new Map<string, { key: PublicKey; signer: boolean; writable: boolean }>();
++  const touch = (key: PublicKey, signer: boolean, writable: boolean) => {
++    const k = key.toBase58();
++    const m = meta.get(k) ?? { key, signer: false, writable: false };
++    m.signer ||= signer;
++    m.writable ||= writable;
++    meta.set(k, m);
++  };
++  for (const ix of ixs) {
++    touch(ix.programId, false, false);
++    for (const a of ix.keys) touch(a.pubkey, a.isSigner, a.isWritable);
++  }
++  const payer = feePayer.toBase58();
++  meta.delete(payer);
++  const cmp = (a: { key: PublicKey }, b: { key: PublicKey }) => Buffer.compare(a.key.toBuffer(), b.key.toBuffer());
++  const all = [...meta.values()].sort(cmp);
++  const ws = all.filter((m) => m.signer && m.writable);
++  const rs = all.filter((m) => m.signer && !m.writable);
++  const wn = all.filter((m) => !m.signer && m.writable);
++  const rn = all.filter((m) => !m.signer && !m.writable);
++  const keys = [feePayer, ...ws.map((m) => m.key), ...rs.map((m) => m.key), ...wn.map((m) => m.key), ...rn.map((m) => m.key)];
++  if (keys.length > 64) throw new Error(`v1 allows at most 64 accounts, got ${keys.length}`);
++  const index = new Map(keys.map((k, i) => [k.toBase58(), i]));
++  return {
++    header: [1 + ws.length + rs.length, rs.length, rn.length],
++    keys,
++    instructions: ixs.map((ix) => ({
++      programIndex: index.get(ix.programId.toBase58())!,
++      accounts: ix.keys.map((a) => index.get(a.pubkey.toBase58())!),
++      data: Uint8Array.from(ix.data),
++    })),
++  };
++}
++
++function v1ConfigBytes(c: V1Config): { mask: number; values: Uint8Array } {
++  let mask = 0;
++  const parts: Uint8Array[] = [];
++  if (c.priorityFeeLamports !== undefined) {
++    mask |= 0b11;
++    const b = new Uint8Array(8);
++    new DataView(b.buffer).setBigUint64(0, c.priorityFeeLamports, true);
++    parts.push(b);
++  }
++  if (c.computeUnitLimit !== undefined) {
++    mask |= 0b100;
++    parts.push(u32le(c.computeUnitLimit));
++  }
++  if (c.loadedAccountsDataSizeLimit !== undefined) {
++    mask |= 0b1000;
++    parts.push(u32le(c.loadedAccountsDataSizeLimit));
++  }
++  if (c.heapSize !== undefined) {
++    mask |= 0b10000;
++    parts.push(u32le(c.heapSize));
++  }
++  return { mask, values: concat(...parts) };
++}
++
++/** Serialize a v1 message (the bytes every signature covers). */
++export function encodeV1Message(feePayer: PublicKey, ixs: TransactionInstruction[], recentBlockhash: string, config: V1Config): Uint8Array {
++  if (ixs.length > 64) throw new Error('v1 allows at most 64 instructions');
++  const c = compileKeys(feePayer, ixs);
++  const { mask, values } = v1ConfigBytes(config);
++  const headers = c.instructions.map((ix) => {
++    if (ix.data.length > 0xffff) throw new Error('instruction data too long');
++    return concat(Uint8Array.of(ix.programIndex, ix.accounts.length), u16le(ix.data.length));
++  });
++  const payloads = c.instructions.map((ix) => concat(Uint8Array.from(ix.accounts), ix.data));
++  return concat(
++    Uint8Array.of(V1_PREFIX, ...c.header),
++    u32le(mask),
++    bs58.decode(recentBlockhash),
++    Uint8Array.of(c.instructions.length, c.keys.length),
++    ...c.keys.map((k) => k.toBytes()),
++    values,
++    ...headers,
++    ...payloads,
++  );
++}
++
++/** Compile instructions into an unsigned transaction of the requested format. */
++export function buildTransaction(ixs: TransactionInstruction[], o: BuildOptions): BuiltTransaction {
++  let message: Uint8Array;
++  let signers: PublicKey[];
++  if (o.format === 'v1') {
++    const cfg: V1Config = {
++      computeUnitLimit: V1_DEFAULT_COMPUTE_UNIT_LIMIT,
++      loadedAccountsDataSizeLimit: V1_DEFAULT_LOADED_ACCOUNTS_LIMIT,
++      ...o.v1,
++    };
++    message = encodeV1Message(o.feePayer, ixs, o.recentBlockhash, cfg);
++    const c = compileKeys(o.feePayer, ixs);
++    signers = c.keys.slice(0, c.header[0]);
++  } else if (o.format === 'v0') {
++    const m = MessageV0.compile({
++      payerKey: o.feePayer,
++      instructions: ixs,
++      recentBlockhash: o.recentBlockhash,
++      addressLookupTableAccounts: o.lookupTables ?? [],
++    });
++    message = m.serialize();
++    signers = m.staticAccountKeys.slice(0, m.header.numRequiredSignatures);
++  } else {
++    const tx = new Transaction({ feePayer: o.feePayer, recentBlockhash: o.recentBlockhash }).add(...ixs);
++    const m = tx.compileMessage();
++    message = m.serialize();
++    signers = m.accountKeys.slice(0, m.header.numRequiredSignatures);
++  }
++  return {
++    format: o.format,
++    message,
++    signers,
++    signatures: signers.map(() => new Uint8Array(64)),
++    recentBlockhash: o.recentBlockhash,
++  };
++}
++
++/** Add Ed25519 signatures from local keys (ignored if a key is not a required signer). */
++export function signTransaction(tx: BuiltTransaction, keys: Signer[]): BuiltTransaction {
++  const signatures: Uint8Array[] = tx.signatures.map((s) => Uint8Array.from(s));
++  for (const k of keys) {
++    const i = tx.signers.findIndex((s) => s.equals(k.publicKey));
++    if (i < 0) continue;
++    signatures[i] = Uint8Array.from(ed25519.sign(tx.message, k.secretKey.slice(0, 32)));
++  }
++  return { ...tx, signatures };
++}
++
++/** Wire bytes: legacy and v0 put the signatures first, v1 last. */
++export function serializeTransaction(tx: BuiltTransaction): Uint8Array {
++  if (tx.format === 'v1') return concat(tx.message, ...tx.signatures);
++  const count = tx.signatures.length;
++  if (count > 127) throw new Error('too many signatures');
++  return concat(Uint8Array.of(count), ...tx.signatures, tx.message);
++}
++
++export function transactionSize(tx: BuiltTransaction): number {
++  return serializeTransaction(tx).length;
++}
++
++/** Base58 transaction signature (the fee payer's). */
++export function transactionId(tx: BuiltTransaction): string {
++  return bs58.encode(tx.signatures[0]!);
++}
++
++/** Every signature verifies against its signer over the message. */
++export function verifySignatures(tx: BuiltTransaction, requireAll = true): boolean {
++  return tx.signatures.every((s, i) => {
++    if (s.every((b) => b === 0)) return !requireAll;
++    try {
++      return ed25519.verify(s, tx.message, tx.signers[i]!.toBytes());
++    } catch {
++      return false;
++    }
++  });
++}
++
++/** A decoded transaction, any format: what relayer policy and wallets inspect. */
++export interface DecodedTransaction extends BuiltTransaction {
++  feePayer: PublicKey;
++  /** Decompiled instructions (v0: only when every lookup table is supplied). */
++  instructions: TransactionInstruction[];
++  /** v0: lookup tables referenced by the message. */
++  lookupTableAddresses: PublicKey[];
++  v1Config?: V1Config;
++}
++
++/** Detect the format from the wire bytes. */
++export function detectFormat(wire: Uint8Array): TxFormat {
++  if (wire[0] === V1_PREFIX) return 'v1';
++  // legacy / v0: compact-u16 signature count, signatures, then the message,
++  // whose first byte has the high bit set for versioned messages.
++  let n = 0;
++  let shift = 0;
++  let i = 0;
++  for (;;) {
++    const b = wire[i++]!;
++    n |= (b & 0x7f) << shift;
++    if ((b & 0x80) === 0) break;
++    shift += 7;
++  }
++  const first = wire[i + 64 * n];
++  if (first === undefined) throw new Error('truncated transaction');
++  return first & 0x80 ? 'v0' : 'legacy';
++}
++
++function decodeV1(wire: Uint8Array): DecodedTransaction {
++  let o = 0;
++  const need = (n: number) => {
++    if (o + n > wire.length) throw new Error('truncated v1 transaction');
++  };
++  need(4 + 4 + 32 + 2);
++  if (wire[o++] !== V1_PREFIX) throw new Error('not a v1 transaction');
++  const header: [number, number, number] = [wire[o]!, wire[o + 1]!, wire[o + 2]!];
++  o += 3;
++  const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
++  const mask = view.getUint32(o, true);
++  o += 4;
++  if (mask & ~0b11111) throw new Error('unknown v1 config bits');
++  if ((mask & 0b11) === 0b01 || (mask & 0b11) === 0b10) throw new Error('priority fee needs both bits');
++  const recentBlockhash = bs58.encode(wire.subarray(o, o + 32));
++  o += 32;
++  const nIx = wire[o++]!;
++  const nKeys = wire[o++]!;
++  need(32 * nKeys);
++  const keys: PublicKey[] = [];
++  for (let k = 0; k < nKeys; k++, o += 32) keys.push(new PublicKey(wire.subarray(o, o + 32)));
++  const v1Config: V1Config = {};
++  if (mask & 0b11) {
++    need(8);
++    v1Config.priorityFeeLamports = view.getBigUint64(o, true);
++    o += 8;
++  }
++  for (const [bit, field] of [
++    [0b100, 'computeUnitLimit'],
++    [0b1000, 'loadedAccountsDataSizeLimit'],
++    [0b10000, 'heapSize'],
++  ] as const) {
++    if (mask & bit) {
++      need(4);
++      v1Config[field] = view.getUint32(o, true);
++      o += 4;
++    }
++  }
++  need(4 * nIx);
++  const hdrs: { p: number; a: number; d: number }[] = [];
++  for (let k = 0; k < nIx; k++, o += 4) hdrs.push({ p: wire[o]!, a: wire[o + 1]!, d: view.getUint16(o + 2, true) });
++  const instructions: TransactionInstruction[] = [];
++  const signerCount = header[0];
++  const isWritable = (i: number) =>
++    i < signerCount ? i < signerCount - header[1] : i < nKeys - header[2];
++  for (const h of hdrs) {
++    need(h.a + h.d);
++    const accts = [...wire.subarray(o, o + h.a)];
++    o += h.a;
++    const data = wire.slice(o, o + h.d);
++    o += h.d;
++    if (h.p >= nKeys || accts.some((i) => i >= nKeys)) throw new Error('account index out of range');
++    instructions.push(
++      new TransactionInstruction({
++        programId: keys[h.p]!,
++        keys: accts.map((i) => ({ pubkey: keys[i]!, isSigner: i < signerCount, isWritable: isWritable(i) })),
++        data: Buffer.from(data),
++      }),
++    );
++  }
++  const message = wire.slice(0, o);
++  if (wire.length !== o + 64 * signerCount) throw new Error('v1 signature section has the wrong length');
++  const signatures: Uint8Array[] = [];
++  for (let k = 0; k < signerCount; k++, o += 64) signatures.push(wire.slice(o, o + 64));
++  return {
++    format: 'v1',
++    message,
++    signers: keys.slice(0, signerCount),
++    signatures,
++    recentBlockhash,
++    feePayer: keys[0]!,
++    instructions,
++    lookupTableAddresses: [],
++    v1Config,
++  };
++}
++
++/**
++ * Decode wire bytes of any format. v0 instructions are decompiled only when
++ * every referenced lookup table is passed in `lookupTables`; otherwise
++ * `instructions` is empty and `lookupTableAddresses` lists what is missing.
++ */
++export function decodeTransaction(wire: Uint8Array, lookupTables: AddressLookupTableAccount[] = []): DecodedTransaction {
++  const format = detectFormat(wire);
++  if (format === 'v1') return decodeV1(wire);
++  const vtx = VersionedTransaction.deserialize(wire);
++  const m = vtx.message;
++  const signers = m.staticAccountKeys.slice(0, m.header.numRequiredSignatures);
++  const lookupTableAddresses = m.addressTableLookups.map((l) => l.accountKey);
++  let instructions: TransactionInstruction[] = [];
++  const haveAll = lookupTableAddresses.every((a) => lookupTables.some((t) => t.key.equals(a)));
++  if (format === 'legacy') {
++    instructions = Transaction.populate(m as never, vtx.signatures.map((s) => bs58.encode(s))).instructions;
++  } else if (haveAll) {
++    const keys = m.getAccountKeys({ addressLookupTableAccounts: lookupTables });
++    instructions = m.compiledInstructions.map(
++      (ix) =>
++        new TransactionInstruction({
++          programId: keys.get(ix.programIdIndex)!,
++          keys: ix.accountKeyIndexes.map((i) => ({
++            pubkey: keys.get(i)!,
++            isSigner: m.isAccountSigner(i),
++            isWritable: m.isAccountWritable(i),
++          })),
++          data: Buffer.from(ix.data),
++        }),
++    );
++  }
++  return {
++    format,
++    message: m.serialize(),
++    signers,
++    signatures: vtx.signatures.map((s) => Uint8Array.from(s)),
++    recentBlockhash: m.recentBlockhash,
++    feePayer: m.staticAccountKeys[0]!,
++    instructions,
++    lookupTableAddresses,
++  };
++}
+diff --git a/packages/sdk/src/wallet.ts b/packages/sdk/src/wallet.ts
+index c6c43d3..e08198c 100644
+--- a/packages/sdk/src/wallet.ts
++++ b/packages/sdk/src/wallet.ts
+@@ -11,6 +11,13 @@ import {
+ import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from '@solana/spl-token';
+ import { Buffer } from 'buffer';
+ import {
++  allowsNoExpiry,
++  CONFIRM_LEAF,
++  ESCAPE_SEED,
++  MAX_ESCAPE_DELAY_SECS,
++  MAX_EXPIRY_HORIZON_SLOTS,
++  MIN_ESCAPE_DELAY_SECS,
++  PENDING_SEED,
+   PROGRAM_ID,
+   ROTATION_LEAF,
+   STATE_SEED,
+@@ -19,12 +26,16 @@ import {
+ } from './constants.js';
+ import { concat, u32le, u64le } from './bytes.js';
+ import {
++  confirmRotationBody,
+   executeArgsAndBody,
++  guardianEscapeBody,
+   messageDigest,
++  revokeLeavesBody,
+   rotateRootBody,
++  setEscapeDelayBody,
+   setGuardianBody,
+   transferSolBody,
+-  transferTokenBody,
++  transferTokenArgsAndBody,
+ } from './message.js';
+ import { vaultId as computeVaultId, XmssKeypair } from './xmss.js';
+ 
+@@ -48,7 +59,13 @@ export interface AuthParams {
+   epoch: number;
+   /** One-time key to burn. */
+   leaf: number;
+-  /** Last slot at which the intent is valid; 0n = never expires. */
++  /**
++   * Last slot at which the intent is valid. Protocol v4 requires a nonzero
++   * expiry at most 1,512,000 slots ahead for every action except
++   * `ConfirmRotation`, `RevokeLeaves` and a `RotateRoot` signed by leaf 63
++   * (SR-10); a missing or zero expiry on any other action throws before
++   * anything is signed.
++   */
+   expirySlot?: bigint;
+   /**
+    * Hybrid mode: the Ed25519 guardian stored on chain. It is appended as a
+@@ -66,6 +83,35 @@ export function findWalletPda(vaultId: Uint8Array, programId: PublicKey = PROGRA
+   return PublicKey.findProgramAddressSync([WALLET_SEED, vaultId], programId);
+ }
+ 
++/** Pending-rotation PDA (exists between `RotateRoot` and `ConfirmRotation`). */
++export function findPendingPda(vaultId: Uint8Array, programId: PublicKey = PROGRAM_ID): [PublicKey, number] {
++  return PublicKey.findProgramAddressSync([PENDING_SEED, vaultId], programId);
++}
++
++/** Escape-policy PDA (protocol v4; exists while owner and guardian have opted into the escape). */
++export function findEscapePda(vaultId: Uint8Array, programId: PublicKey = PROGRAM_ID): [PublicKey, number] {
++  return PublicKey.findProgramAddressSync([ESCAPE_SEED, vaultId], programId);
++}
++
++/** Program-side expiry rule (mirror of `policy::check_expiry`), checked before signing. */
++export function checkExpiryPolicy(tag: Tag, expirySlot: bigint, leaf = 0): void {
++  if (expirySlot === 0n) {
++    if (!allowsNoExpiry(tag, leaf)) {
++      throw new Error(
++        'expirySlot is required: protocol v4 rejects expiry 0 except for ConfirmRotation, RevokeLeaves and a leaf-63 RotateRoot (SR-10)',
++      );
++    }
++    return;
++  }
++  if (expirySlot < 0n || expirySlot > 0xffffffffffffffffn) throw new Error('expirySlot out of range');
++}
++
++/** Expiry slot `slots` ahead of `currentSlot`, capped at the program's horizon. */
++export function expiryFrom(currentSlot: number | bigint, slots: number): bigint {
++  const ahead = Math.min(Math.max(1, slots), MAX_EXPIRY_HORIZON_SLOTS);
++  return BigInt(currentSlot) + BigInt(ahead);
++}
++
+ export class PqWallet {
+   readonly programId: PublicKey;
+   readonly vaultId: Uint8Array;
+@@ -73,6 +119,10 @@ export class PqWallet {
+   readonly state: PublicKey;
+   /** Persistent, system-owned wallet PDA: the user's address. */
+   readonly address: PublicKey;
++  /** Pending-rotation PDA (protocol v3 two-phase rotation). */
++  readonly pending: PublicKey;
++  /** Escape-policy PDA (protocol v4 guardian-escape opt-in). */
++  readonly escape: PublicKey;
+   private readonly masterSeed: Uint8Array;
+   private readonly cache = new Map<number, XmssKeypair>();
+ 
+@@ -83,6 +133,8 @@ export class PqWallet {
+     this.vaultId = computeVaultId(first.root, first.pubSeed);
+     this.state = findStatePda(this.vaultId, programId)[0];
+     this.address = findWalletPda(this.vaultId, programId)[0];
++    this.pending = findPendingPda(this.vaultId, programId)[0];
++    this.escape = findEscapePda(this.vaultId, programId)[0];
+   }
+ 
+   static fromMasterSeed(masterSeed: Uint8Array, programId: PublicKey = PROGRAM_ID): PqWallet {
+@@ -126,6 +178,7 @@ export class PqWallet {
+     keys: AccountMeta[],
+   ): SignedAction {
+     const expirySlot = p.expirySlot ?? 0n;
++    checkExpiryPolicy(tag, expirySlot, p.leaf);
+     const kp = this.keys(p.epoch);
+     const randomizer = kp.randomizer(
+       p.leaf,
+@@ -176,12 +229,19 @@ export class PqWallet {
+       decimals: number;
+       source?: PublicKey;
+       tokenProgram?: PublicKey;
++      /**
++       * Token-2022 transfer-hook accounts in the order `TransferChecked`
++       * expects them (the extra accounts the hook's validation account
++       * lists, the hook program, the validation account). Each account and
++       * its writability is signed.
++       */
++      hookAccounts?: { pubkey: PublicKey; isWritable: boolean }[];
+     },
+   ): SignedAction {
+     const tokenProgram = p.tokenProgram ?? TOKEN_PROGRAM_ID;
+     const source = p.source ?? this.tokenAccount(p.mint, tokenProgram);
+-    const body = transferTokenBody(tokenProgram, source, p.mint, p.destination, p.amount, p.decimals);
+-    const args = concat(u64le(p.amount), Uint8Array.of(p.decimals));
++    const hooks = p.hookAccounts ?? [];
++    const { args, body } = transferTokenArgsAndBody(tokenProgram, source, p.mint, p.destination, p.amount, p.decimals, hooks);
+     return this.authorized(Tag.TransferToken, p, body, args, [
+       { pubkey: this.state, isSigner: false, isWritable: true },
+       { pubkey: this.address, isSigner: false, isWritable: false },
+@@ -189,6 +249,7 @@ export class PqWallet {
+       { pubkey: p.mint, isSigner: false, isWritable: false },
+       { pubkey: p.destination, isSigner: false, isWritable: true },
+       { pubkey: tokenProgram, isSigner: false, isWritable: false },
++      ...hooks.map((h) => ({ pubkey: h.pubkey, isSigner: false, isWritable: h.isWritable })),
+     ]);
+   }
+ 
+@@ -217,23 +278,99 @@ export class PqWallet {
+   }
+ 
+   /**
+-   * Replace the Merkle root with the next tree generation (`epoch + 1`).
+-   * Uses the reserved rotation leaf by default; the wallet address is unchanged.
++   * Stage the next tree generation (`epoch + 1`): step 1 of the protocol v3
++   * rotation. The pending account's rent (about 0.0012 SOL) comes from the
++   * wallet PDA and returns to it on confirmation. Uses the reserved rotation
++   * leaf by default; the wallet address is unchanged.
+    */
+   rotateRoot(p: Omit<AuthParams, 'leaf'> & { leaf?: number }): SignedAction & { nextEpoch: number } {
+     const nextEpoch = p.epoch + 1;
+     const next = this.keys(nextEpoch);
+     const body = rotateRootBody(next.root, next.pubSeed);
+-    const action = this.authorized(
+-      Tag.RotateRoot,
+-      { ...p, leaf: p.leaf ?? ROTATION_LEAF },
+-      body,
+-      body,
+-      [{ pubkey: this.state, isSigner: false, isWritable: true }],
+-    );
++    const action = this.authorized(Tag.RotateRoot, { ...p, leaf: p.leaf ?? ROTATION_LEAF }, body, body, [
++      { pubkey: this.state, isSigner: false, isWritable: true },
++      { pubkey: this.pending, isSigner: false, isWritable: true },
++      { pubkey: this.address, isSigner: false, isWritable: true },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++    ]);
++    return { ...action, nextEpoch };
++  }
++
++  /**
++   * Install the staged tree: step 2 of the rotation (SR-11). Signed by
++   * `leaf` (default 0) of tree `epoch + 1` over the current tree's
++   * `root || pub_seed`, so it proves the owner can sign under the new tree.
++   * `epoch` is the tree installed now. Expiry 0 keeps retries byte-identical.
++   */
++  confirmRotation(p: Omit<AuthParams, 'leaf'> & { leaf?: number }): SignedAction & { nextEpoch: number } {
++    const current = this.keys(p.epoch);
++    const nextEpoch = p.epoch + 1;
++    const body = confirmRotationBody(current.root, current.pubSeed);
++    const action = this.authorized(Tag.ConfirmRotation, { ...p, epoch: nextEpoch, leaf: p.leaf ?? CONFIRM_LEAF }, body, new Uint8Array(0), [
++      { pubkey: this.state, isSigner: false, isWritable: true },
++      { pubkey: this.pending, isSigner: false, isWritable: true },
++      { pubkey: this.address, isSigner: false, isWritable: true },
++    ]);
+     return { ...action, nextEpoch };
+   }
+ 
++  /**
++   * Burn the leaves in `leaves` (gap 9): signatures that became public
++   * without landing can then never land, on any device. Leaf 63 cannot be
++   * revoked. The signing leaf is burned too.
++   */
++  revokeLeaves(p: AuthParams & { leaves: number[] }): SignedAction {
++    let mask = 0n;
++    for (const l of p.leaves) {
++      if (!Number.isInteger(l) || l < 0 || l >= ROTATION_LEAF) throw new Error(`cannot revoke leaf ${l}`);
++      mask |= 1n << BigInt(l);
++    }
++    if (mask === 0n) throw new Error('nothing to revoke');
++    const body = revokeLeavesBody(mask);
++    return this.authorized(Tag.RevokeLeaves, p, body, body, [{ pubkey: this.state, isSigner: false, isWritable: true }]);
++  }
++
++  /**
++   * Guardian escape (gap 10): PQ-only, and only on a wallet whose owner and
++   * current guardian opted in with `setEscapeDelay` (protocol v4). The first
++   * call starts a timer of the opted-in delay in cluster seconds, a second
++   * call (another leaf) after it removes the guardian. Any action the
++   * guardian co-signs in between cancels it. `currentGuardian` is the
++   * guardian on chain; the guardian does not sign.
++   */
++  guardianEscape(p: Omit<AuthParams, 'guardian'> & { currentGuardian: PublicKey }): SignedAction {
++    const body = guardianEscapeBody(p.currentGuardian);
++    return this.authorized(Tag.GuardianEscape, { ...p, guardian: null }, body, new Uint8Array(0), [
++      { pubkey: this.state, isSigner: false, isWritable: true },
++      { pubkey: this.escape, isSigner: false, isWritable: false },
++    ]);
++  }
++
++  /**
++   * Opt into the guardian escape with `delaySecs` (1 to 365 days), change
++   * the delay, or turn the escape off with 0 (protocol v4). Needs the PQ
++   * signature and the current guardian's co-signature (`guardian`); the
++   * wallet pays the policy account's rent and gets it back when the escape
++   * is turned off. With the escape on, the PQ seed alone can remove the
++   * guardian after `delaySecs` without a guardian co-signed action: run a
++   * watcher (`watchWalletEvents`, `scripts/escape-watch.ts`) that alerts the
++   * guardian when an escape starts.
++   */
++  setEscapeDelay(p: AuthParams & { delaySecs: bigint }): SignedAction {
++    if (!p.guardian) throw new Error('setEscapeDelay needs the current guardian: a wallet without a guardian has nothing to escape from');
++    const d = p.delaySecs;
++    if (d !== 0n && (d < BigInt(MIN_ESCAPE_DELAY_SECS) || d > BigInt(MAX_ESCAPE_DELAY_SECS))) {
++      throw new Error(`escape delay must be 0 or between ${MIN_ESCAPE_DELAY_SECS} and ${MAX_ESCAPE_DELAY_SECS} seconds`);
++    }
++    const body = setEscapeDelayBody(d);
++    return this.authorized(Tag.SetEscapeDelay, p, body, body, [
++      { pubkey: this.state, isSigner: false, isWritable: true },
++      { pubkey: this.escape, isSigner: false, isWritable: true },
++      { pubkey: this.address, isSigner: false, isWritable: true },
++      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
++    ]);
++  }
++
+   /**
+    * Enable, change or disable (`newGuardian = null`) hybrid mode. The new
+    * guardian must co-sign (proof of possession); the current guardian, if

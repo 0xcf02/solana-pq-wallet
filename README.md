@@ -9,7 +9,10 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | | |
 |---|---|
 | **Live hub + playground** | **https://solana-pq-wallet.vercel.app** (try it with no wallet: fees sponsored by `/api/relay`) |
-| **Whitepaper** | **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)**: formal construction, security analysis, runtime mechanics, verified benchmarks and Devnet evidence, ecosystem comparison, threat model and limitations, open-core model |
+| **Whitepaper** | **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)** (3.0): formal construction, security analysis, runtime mechanics, benchmarks and Devnet evidence, ecosystem comparison, threat model and limitations. Generated from [docs/whitepaper/WHITEPAPER.src.md](docs/whitepaper/WHITEPAPER.src.md): every figure comes from a committed artifact, and CI fails on any difference |
+| Release candidate | [docs/RELEASE_NOTES_v0.5.0-rc.1.md](docs/RELEASE_NOTES_v0.5.0-rc.1.md): protocol v4 and the HSS/LMS build (not deployed), with the Devnet commands that await approval |
+| Outside review package | [docs/review/README.md](docs/review/README.md): the unreviewed delta since v0.3.1 (protocol v3 and v4), where to look first, invariants, reproduction |
+| Mainnet path | [docs/MAINNET_CANARY.md](docs/MAINNET_CANARY.md): canary prerequisites, limits and freeze conditions; nothing is deployed on mainnet |
 | Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (protocol v3 build `c6f4c2d5…`, 46,800 bytes, SBPFv3, Pinocchio; upgraded in place on 2026-12-15, v2 wallets keep working). **Self-governed:** its upgrade authority is the PQ + Guardian wallet [`E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj`](https://explorer.solana.com/address/E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj?cluster=devnet) of the program itself (state `Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS`, guardian `EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB`, hand-off [`3tTUu9ft…`](https://explorer.solana.com/tx/3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y?cluster=devnet)) |
 | PQ-governed program | [`BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr`](https://explorer.solana.com/address/BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr?cluster=devnet): its upgrade authority is a PQ wallet PDA, upgraded on Devnet by a PQ signature |
 | Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 59 real transactions on the protocol v3 build (core wallet, two-phase rotation, revocation of a leaked signature, a v1 transfer, hybrid mode, gas relayer, governance, the program's own PQ + Guardian hand-off and self-upgrade) including 10 attacks rejected on chain |
@@ -20,10 +23,10 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | Mobile | [`apps/mobile`](apps/mobile) (Expo, iOS + Android) |
 | License | Open core: Apache-2.0, with the paymaster, metering, governance and enterprise-onboarding modules under BSL 1.1 ([details](#18-licensing-open-core)) |
 | Business plan | [docs/BUSINESS_PLAN.md](docs/BUSINESS_PLAN.md): products, pricing, unit economics and go-to-market |
-| Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1; v0.4.0 addendum re-rates and closes SR-09, 10, 11, 14, 16, 21, 24, 26 and adds SR-56 |
+| Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1; v0.4.0 addendum re-rates and closes SR-09, 10, 11, 14, 16, 21, 24, 26 and adds SR-56; v0.5.0 addendum (self-assessed) adds SR-57 to SR-63 |
 | Assurance artifacts | [docs/assurance](docs/assurance): fuzzing, mutation and proof-of-concept checks, forgery-cost derivation; CI in [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | HSM study | [docs/LMS_HSS_FEASIBILITY.md](docs/LMS_HSS_FEASIBILITY.md): HSS/LMS (SHA-256/192) verifier prototype and measured on-chain cost |
-| Program governance | [docs/GOVERNANCE.md](docs/GOVERNANCE.md): this program's upgrade authority is a PQ + Guardian wallet since v0.4.0; next, a 2-of-3 Squads multisig of PQ wallets with a time lock, then freezing |
+| Program governance | [docs/GOVERNANCE.md](docs/GOVERNANCE.md): this program's upgrade authority is a PQ + Guardian wallet since v0.4.0; every upgrade is rehearsed (v0.5.0); next, a 2-of-3 Squads multisig of PQ wallets with a time lock, then freezing |
 | Ecosystem references | [docs/REFERENCES.md](docs/REFERENCES.md): verified notes on SIMD-0385, SIMD-0461, SIMD-0579, Blueshift, Anza PoKoS and Quantumglow |
 
 Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, Devnet only, not audited by a third-party

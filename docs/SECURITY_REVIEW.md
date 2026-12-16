@@ -19,6 +19,7 @@
 
 ## Contents
 
+- [v0.5.0 addendum](#v050-addendum-2026-12-16-releasev050)
 - [v0.4.0 addendum](#v040-addendum-2026-12-15-releasev040)
 1. [Executive summary](#1-executive-summary)
 2. [Scope](#2-scope)
@@ -95,6 +96,29 @@ Findings that touch two layers are counted once, under the layer they are filed 
 findings of the review at `921c1ad`; the Medium findings of layers 3, 4 and 5 are mitigated in v0.3.1.
 
 ---
+
+## v0.5.0 addendum (2026-12-16, `release/v0.5.0`)
+
+**Self-assessed.** This addendum records what a second external review of v0.4.0 raised, what the project found while
+answering it, and what changed. It is written by the project, rates with the same 1-10 scale, and is not a new
+review; nothing after `v0.3.1` has been examined by anyone outside the project (`docs/review/README.md`).
+
+| ID | Rating (self-assessed) | Area | Finding | Status in v0.5.0-rc.1 |
+|---|---|---|---|---|
+| SR-57 | 5 | Program (v3) | A `RotateRoot` signed by leaf 63 had no expiry and that leaf cannot be revoked, so a leaked, unlanded leaf-63 stage stayed landable for the whole epoch and replaced whatever rotation was pending. No takeover (installation needs a confirmation signed by the staged tree), but the owner's rotation could be undone once per leaked stage. | **Fixed (protocol v4, I7):** a leaf-63 stage can create but never replace a pending rotation unless 63 is the last leaf; other stages need an expiry. A first fix that required an expiry on every stage was reverted: it broke byte-identical retries and would let a restored device sign leaf 63 twice (whitepaper Section 5.4) |
+| SR-58 | 6 | Program (v3) | `GuardianEscape` let the PQ seed alone remove any guardian after 7 days, on every hybrid wallet, with no monitoring: hybrid mode was not a second factor against a stolen PQ seed | **Fixed (protocol v4):** escape opt-in by owner and guardian (`SetEscapeDelay`), per-wallet delay of 1-365 days in cluster seconds, bound to the guardian; escape watcher in the SDK. A wallet that opts in still has a delay, not a second factor |
+| SR-59 | 6 | SDK | The leaf-history scan ignored tags above `SetGuardian`: a leaf exposed by a failed `RevokeLeaves` or `GuardianEscape` on another device stayed invisible to a restored install, which could sign it again (WOTS reuse, forgery at about 2^29 median work) | **Fixed** with a regression test that fails on v0.4.0 |
+| SR-60 | 5 | SDK | The scan stopped at the newest successful `RotateRoot`, which since protocol v3 only stages a tree; with a rotation pending, exposures of the current tree older than the stage were missed (same consequence as SR-59) | **Fixed** with a regression test that fails on v0.4.0 |
+| SR-61 | 3 | Program (v3) | With a Squads vault as guardian the PQ signature is public in the Squads transaction account before execution, and a time lock longer than the expiry leaves an unspent leaf with a public signature | **Documented and tested**; `squadsGuardianExpiry` sizes the expiry; burning the leaf needs another Squads proposal |
+| SR-62 | 4 | Governance | No rehearsal guarded the self-governed upgrade path: a build with a broken authorization path would have frozen the program and every wallet | **Fixed:** mandatory LiteSVM rehearsal against the live ELF in CI; Devnet `rehearse-upgrade`; `upgrade` refuses without both |
+| SR-63 | 3 | Assurance tooling | `scripts/mutation-check.sh` did not check that a mutant built: one mutant crashed rustc and was credited as killed against a stale ELF | **Fixed:** build guard (new ELF required) and named-test guard; the mutant was rewritten and is killed |
+| SR-12 | 3 | Extension | unchanged: decrypted seed in session storage | **Open** |
+| SR-20 | 3 | Supply chain | unchanged: advisories via `@solana/spl-token` 0.4 and `@solana/web3.js` 1.x | **Open**; the move to `@solana/kit` is on the roadmap |
+| SR-06 | 6 on Devnet | Program ops | One maintainer holds both governance factors, no time lock | **Open**; stage 2 scripted, awaits approval |
+
+Errors in whitepaper 2.1 found by the same review (auth header size, Devnet counts, Table 13.1, Section 9.3's build,
+Section 4's compatibility claim, the hook limit) are corrected in whitepaper 3.0, whose figures are now generated
+from the artifacts and checked in CI.
 
 ## v0.4.0 addendum (2026-12-15, `release/v0.4.0`)
 

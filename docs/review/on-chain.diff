@@ -1,0 +1,3067 @@
+diff --git a/crates/lms-verify/src/lib.rs b/crates/lms-verify/src/lib.rs
+new file mode 100644
+index 0000000..daa842e
+--- /dev/null
++++ b/crates/lms-verify/src/lib.rs
+@@ -0,0 +1,322 @@
++//! # lms-verify
++//!
++//! A `no_std`, allocation-free HSS/LMS signature verifier (RFC 8554) with the
++//! SHA-256/192 parameter sets of RFC 9858 (NIST SP 800-208), written for
++//! Solana programs: every hash is one `sol_sha256` syscall on chain and the
++//! `sha2` crate off chain.
++//!
++//! Status: **feasibility prototype** for the whitepaper's HSM study
++//! (`docs/LMS_HSS_FEASIBILITY.md`). It is checked against the RFC 8554 and
++//! RFC 9858 test vectors, but it is not used by the wallet program, is not
++//! audited and has no CAVP/ACVP validation.
++//!
++//! Supported parameter sets (SHA-256 family only):
++//! * LM-OTS: `LMOTS_SHA256_N32_W4/W8` (3, 4), `LMOTS_SHA256_N24_W4/W8` (7, 8).
++//!   W1 and W2 are refused: their `z` array exceeds one SBF stack frame and
++//!   their signatures (4.8-8.5 KB) do not fit a 4,096-byte v1 transaction.
++//! * LMS: `LMS_SHA256_M32_H5..H25` (5-9), `LMS_SHA256_M24_H5..H25` (0x0A-0x0E).
++//! * HSS with up to 8 levels.
++
++#![cfg_attr(not(any(feature = "signer", test)), no_std)]
++
++#[cfg(feature = "signer")]
++pub mod signer;
++
++use pq_xmss::sha256v;
++
++/// Domain separators of RFC 8554 Section 4.1 / 5.3.
++pub const D_PBLC: [u8; 2] = [0x80, 0x80];
++pub const D_MESG: [u8; 2] = [0x81, 0x81];
++pub const D_LEAF: [u8; 2] = [0x82, 0x82];
++pub const D_INTR: [u8; 2] = [0x83, 0x83];
++
++/// Largest `p * n` this verifier accepts (`LMOTS_SHA256_N32_W4`: 67 * 32).
++pub const MAX_Z_BYTES: usize = 67 * 32;
++/// Most HSS levels accepted.
++pub const MAX_LEVELS: u32 = 8;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum LmsError {
++    /// Wrong length, truncated input or inconsistent type codes.
++    Malformed,
++    /// A type code outside the supported parameter sets.
++    Unsupported,
++    /// Well-formed but does not verify.
++    Invalid,
++}
++
++/// LM-OTS parameters (RFC 8554 Table 1, RFC 9858 Table 1).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct OtsParams {
++    pub id: u32,
++    /// Hash output bytes (24 or 32).
++    pub n: usize,
++    /// Winternitz width in bits (4 or 8).
++    pub w: u8,
++    /// Number of chains.
++    pub p: usize,
++    /// Checksum left shift.
++    pub ls: u8,
++}
++
++impl OtsParams {
++    pub const fn from_id(id: u32) -> Option<Self> {
++        Some(match id {
++            3 => Self { id, n: 32, w: 4, p: 67, ls: 4 },
++            4 => Self { id, n: 32, w: 8, p: 34, ls: 0 },
++            7 => Self { id, n: 24, w: 4, p: 51, ls: 4 },
++            8 => Self { id, n: 24, w: 8, p: 26, ls: 0 },
++            _ => return None,
++        })
++    }
++    /// LM-OTS signature length: `type || C || y[p]`.
++    pub const fn sig_len(&self) -> usize {
++        4 + self.n * (self.p + 1)
++    }
++}
++
++/// LMS parameters (RFC 8554 Table 2, RFC 9858 Table 2).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct LmsParams {
++    pub id: u32,
++    /// Hash output bytes (24 or 32).
++    pub m: usize,
++    /// Tree height.
++    pub h: u32,
++}
++
++impl LmsParams {
++    pub const fn from_id(id: u32) -> Option<Self> {
++        Some(match id {
++            5..=9 => Self { id, m: 32, h: 5 * (id - 4) },
++            0x0a..=0x0e => Self { id, m: 24, h: 5 * (id - 9) },
++            _ => return None,
++        })
++    }
++    /// LMS signature length: `q || ots_sig || type || path[h]`.
++    pub const fn sig_len(&self, ots: &OtsParams) -> usize {
++        4 + ots.sig_len() + 4 + self.h as usize * self.m
++    }
++    /// LMS public key length: `type || otstype || I || T[1]`.
++    pub const fn pub_len(&self) -> usize {
++        4 + 4 + 16 + self.m
++    }
++}
++
++#[inline(always)]
++fn be32(b: &[u8]) -> u32 {
++    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
++}
++
++/// `coef(S, i, w)` of RFC 8554 Section 3.1.3.
++#[inline(always)]
++pub fn coef(s: &[u8], i: usize, w: u8) -> u8 {
++    let w = w as usize;
++    let mask = ((1u16 << w) - 1) as u8;
++    let byte = s[i * w / 8];
++    let shift = 8 - (w * (i % (8 / w)) + w);
++    (byte >> shift) & mask
++}
++
++/// `Cksm(S)` of RFC 8554 Algorithm 2, as a big-endian `u16`.
++#[inline(always)]
++pub fn checksum(q: &[u8], ots: &OtsParams) -> [u8; 2] {
++    let max = (1u32 << ots.w) - 1;
++    let mut sum = 0u32;
++    let digits = ots.n * 8 / ots.w as usize;
++    for i in 0..digits {
++        sum += max - coef(q, i, ots.w) as u32;
++    }
++    ((sum << ots.ls) as u16).to_be_bytes()
++}
++
++/// RFC 8554 Algorithm 4b: the candidate LM-OTS public key `Kc` (first `n`
++/// bytes of the returned array).
++pub fn ots_candidate(ots: &OtsParams, id: &[u8; 16], q: u32, message: &[u8], sig: &[u8]) -> Result<[u8; 32], LmsError> {
++    if sig.len() != ots.sig_len() || be32(sig) != ots.id {
++        return Err(LmsError::Malformed);
++    }
++    let n = ots.n;
++    let c = &sig[4..4 + n];
++    let y = &sig[4 + n..];
++    let qb = q.to_be_bytes();
++    let digest = sha256v(&[id, &qb, &D_MESG, c, message]);
++    // Q || Cksm(Q)
++    let mut qc = [0u8; 34];
++    qc[..n].copy_from_slice(&digest[..n]);
++    let ck = checksum(&qc[..n], ots);
++    qc[n..n + 2].copy_from_slice(&ck);
++    let max = ((1u16 << ots.w) - 1) as u8;
++
++    let mut z = [0u8; MAX_Z_BYTES];
++    // I || u32str(q) || u16str(i) || u8str(j) || tmp, rewritten in place: one
++    // SHA-256 block (47 or 55 bytes) per chain step.
++    let mut buf = [0u8; 16 + 4 + 2 + 1 + 32];
++    buf[..16].copy_from_slice(id);
++    buf[16..20].copy_from_slice(&qb);
++    for i in 0..ots.p {
++        let a = coef(&qc, i, ots.w);
++        buf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
++        buf[23..23 + n].copy_from_slice(&y[i * n..(i + 1) * n]);
++        let mut j = a;
++        while j < max {
++            buf[22] = j;
++            let h = sha256v(&[&buf[..23 + n]]);
++            buf[23..23 + n].copy_from_slice(&h[..n]);
++            j += 1;
++        }
++        z[i * n..(i + 1) * n].copy_from_slice(&buf[23..23 + n]);
++    }
++    Ok(sha256v(&[id, &qb, &D_PBLC, &z[..ots.p * n]]))
++}
++
++/// RFC 8554 Algorithm 6a (LMS verification). `pubkey` is
++/// `type || otstype || I || T[1]`, `sig` exactly one LMS signature.
++pub fn lms_verify(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<(), LmsError> {
++    if pubkey.len() < 8 {
++        return Err(LmsError::Malformed);
++    }
++    let lms = LmsParams::from_id(be32(pubkey)).ok_or(LmsError::Unsupported)?;
++    let ots = OtsParams::from_id(be32(&pubkey[4..])).ok_or(LmsError::Unsupported)?;
++    if pubkey.len() != lms.pub_len() || ots.n != lms.m || sig.len() != lms.sig_len(&ots) {
++        return Err(LmsError::Malformed);
++    }
++    let id: &[u8; 16] = pubkey[8..24].try_into().unwrap();
++    let root = &pubkey[24..];
++    let q = be32(sig);
++    if q >= (1u32 << lms.h) {
++        return Err(LmsError::Invalid);
++    }
++    let ots_sig = &sig[4..4 + ots.sig_len()];
++    let rest = &sig[4 + ots.sig_len()..];
++    if be32(rest) != lms.id {
++        return Err(LmsError::Malformed);
++    }
++    let path = &rest[4..];
++    let kc = ots_candidate(&ots, id, q, message, ots_sig)?;
++
++    let m = lms.m;
++    let mut node = (1u32 << lms.h) + q;
++    let mut tmp = sha256v(&[id, &node.to_be_bytes(), &D_LEAF, &kc[..m]]);
++    let mut i = 0;
++    while node > 1 {
++        let sib = &path[i * m..(i + 1) * m];
++        let parent = (node / 2).to_be_bytes();
++        tmp = if node & 1 == 1 {
++            sha256v(&[id, &parent, &D_INTR, sib, &tmp[..m]])
++        } else {
++            sha256v(&[id, &parent, &D_INTR, &tmp[..m], sib])
++        };
++        node /= 2;
++        i += 1;
++    }
++    let mut acc = 0u8;
++    for k in 0..m {
++        acc |= tmp[k] ^ root[k];
++    }
++    if acc == 0 {
++        Ok(())
++    } else {
++        Err(LmsError::Invalid)
++    }
++}
++
++/// Length of the LMS signature that starts `sig`, read from its type codes.
++fn lms_sig_len_at(sig: &[u8]) -> Result<usize, LmsError> {
++    if sig.len() < 8 {
++        return Err(LmsError::Malformed);
++    }
++    let ots = OtsParams::from_id(be32(&sig[4..])).ok_or(LmsError::Unsupported)?;
++    let at = 4 + ots.sig_len();
++    if sig.len() < at + 4 {
++        return Err(LmsError::Malformed);
++    }
++    let lms = LmsParams::from_id(be32(&sig[at..])).ok_or(LmsError::Unsupported)?;
++    Ok(lms.sig_len(&ots))
++}
++
++/// Length of the LMS public key that starts `key`.
++fn lms_pub_len_at(key: &[u8]) -> Result<usize, LmsError> {
++    if key.len() < 4 {
++        return Err(LmsError::Malformed);
++    }
++    Ok(LmsParams::from_id(be32(key)).ok_or(LmsError::Unsupported)?.pub_len())
++}
++
++/// RFC 8554 Algorithm 6a for HSS: `pubkey = u32str(L) || lms_pub[0]`,
++/// `sig = u32str(L-1) || (lms_sig[i] || lms_pub[i+1])* || lms_sig[L-1]`.
++pub fn hss_verify(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<(), LmsError> {
++    hss_verify_indexed(pubkey, message, sig).map(|_| ())
++}
++
++/// [`hss_verify`], returning the signature's global leaf index: the leaf
++/// indices `q` of every level, top first, concatenated as
++/// `q_0 || q_1 || ... || q_{L-1}` with `h_i` bits each. Signatures of one
++/// HSS key in the order its signer issues them have strictly increasing
++/// indices, so a verifier that requires each index to exceed the last one
++/// accepted refuses any reuse of a one-time key, whatever the signer's state
++/// (second review, item 15). Keys whose levels total more than 64 bits of
++/// height are `Unsupported`.
++pub fn hss_verify_indexed(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<u64, LmsError> {
++    if pubkey.len() < 4 || sig.len() < 4 {
++        return Err(LmsError::Malformed);
++    }
++    let levels = be32(pubkey);
++    if levels == 0 || levels > MAX_LEVELS || be32(sig) != levels - 1 {
++        return Err(LmsError::Malformed);
++    }
++    let mut key = &pubkey[4..];
++    let mut rest = &sig[4..];
++    let mut index: u64 = 0;
++    let mut bits: u32 = 0;
++    for _ in 0..levels - 1 {
++        let sl = lms_sig_len_at(rest)?;
++        let (lms_sig, after) = rest.split_at(sl);
++        let pl = lms_pub_len_at(after)?;
++        if after.len() < pl {
++            return Err(LmsError::Malformed);
++        }
++        let (next_key, after) = after.split_at(pl);
++        lms_verify(key, next_key, lms_sig)?;
++        (index, bits) = push_index(index, bits, key, lms_sig)?;
++        key = next_key;
++        rest = after;
++    }
++    lms_verify(key, message, rest)?;
++    let (index, _) = push_index(index, bits, key, rest)?;
++    Ok(index)
++}
++
++/// Append the `q` of a verified LMS signature under `key` to `index`.
++#[inline(always)]
++fn push_index(index: u64, bits: u32, key: &[u8], lms_sig: &[u8]) -> Result<(u64, u32), LmsError> {
++    let h = LmsParams::from_id(be32(key)).ok_or(LmsError::Unsupported)?.h;
++    let total = bits + h;
++    if total > 64 {
++        return Err(LmsError::Unsupported);
++    }
++    let shifted = if h == 64 { 0 } else { index << h };
++    Ok((shifted | be32(lms_sig) as u64, total))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parameter_tables() {
++        // RFC 8554 Table 1 / RFC 9858 Table 1 (p, ls) and signature sizes.
++        assert_eq!(OtsParams::from_id(4).unwrap().sig_len(), 4 + 32 * 35);
++        assert_eq!(OtsParams::from_id(8).unwrap().sig_len(), 4 + 24 * 27);
++        assert_eq!(OtsParams::from_id(7).unwrap().sig_len(), 4 + 24 * 52);
++        assert_eq!(LmsParams::from_id(0x0b).unwrap().h, 10);
++        assert_eq!(LmsParams::from_id(9).unwrap().h, 25);
++        assert!(OtsParams::from_id(1).is_none() && OtsParams::from_id(6).is_none(), "W1/W2 refused");
++        // Checksum widths: the shifted checksum of an all-zero digest.
++        for id in [3u32, 4, 7, 8] {
++            let o = OtsParams::from_id(id).unwrap();
++            let max = (((1u32 << o.w) - 1) * (o.n as u32 * 8 / o.w as u32)) << o.ls;
++            assert!(max < 1 << 16, "checksum fits u16 for {id}");
++        }
++    }
++}
+diff --git a/crates/lms-verify/src/signer.rs b/crates/lms-verify/src/signer.rs
+new file mode 100644
+index 0000000..a31e0bc
+--- /dev/null
++++ b/crates/lms-verify/src/signer.rs
+@@ -0,0 +1,126 @@
++//! Reference LMS / HSS signer for tests and benchmarks (host only).
++//!
++//! Private keys follow RFC 8554 Appendix A:
++//! `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)`.
++//! The randomizer `C` is an explicit input so the RFC test vectors can be
++//! reproduced byte for byte. This is what an HSM does internally; it is not
++//! a custody implementation (no state persistence, no zeroization).
++
++use crate::*;
++use std::vec::Vec;
++
++/// One LMS tree with every node kept in memory.
++pub struct LmsKey {
++    pub lms: LmsParams,
++    pub ots: OtsParams,
++    pub id: [u8; 16],
++    seed: Vec<u8>,
++    /// `nodes[r]` for r in 1..2^(h+1) (index 0 unused), RFC 8554 numbering.
++    nodes: Vec<Vec<u8>>,
++}
++
++fn h(parts: &[&[u8]], n: usize) -> Vec<u8> {
++    sha256v(parts)[..n].to_vec()
++}
++
++impl LmsKey {
++    pub fn generate(lms_id: u32, ots_id: u32, id: [u8; 16], seed: &[u8]) -> Self {
++        let lms = LmsParams::from_id(lms_id).expect("LMS type");
++        let ots = OtsParams::from_id(ots_id).expect("LM-OTS type");
++        assert_eq!(seed.len(), lms.m, "SEED is m bytes");
++        let mut key = Self { lms, ots, id, seed: seed.to_vec(), nodes: Vec::new() };
++        let leaves = 1usize << lms.h;
++        key.nodes = vec![Vec::new(); 2 * leaves];
++        for q in 0..leaves {
++            let k = key.ots_public(q as u32);
++            let r = (leaves + q) as u32;
++            key.nodes[leaves + q] = h(&[&id, &r.to_be_bytes(), &D_LEAF, &k], lms.m);
++        }
++        for r in (1..leaves).rev() {
++            let (l, rr) = (key.nodes[2 * r].clone(), key.nodes[2 * r + 1].clone());
++            key.nodes[r] = h(&[&id, &(r as u32).to_be_bytes(), &D_INTR, &l, &rr], lms.m);
++        }
++        key
++    }
++
++    fn x(&self, q: u32, i: usize) -> Vec<u8> {
++        h(&[&self.id, &q.to_be_bytes(), &(i as u16).to_be_bytes(), &[0xff], &self.seed], self.ots.n)
++    }
++
++    fn chain(&self, q: u32, i: usize, mut tmp: Vec<u8>, from: u8, to: u8) -> Vec<u8> {
++        for j in from..to {
++            tmp = h(&[&self.id, &q.to_be_bytes(), &(i as u16).to_be_bytes(), &[j], &tmp], self.ots.n);
++        }
++        tmp
++    }
++
++    fn ots_public(&self, q: u32) -> Vec<u8> {
++        let max = ((1u16 << self.ots.w) - 1) as u8;
++        let mut y = Vec::with_capacity(self.ots.p * self.ots.n);
++        for i in 0..self.ots.p {
++            y.extend(self.chain(q, i, self.x(q, i), 0, max));
++        }
++        h(&[&self.id, &q.to_be_bytes(), &D_PBLC, &y], self.ots.n)
++    }
++
++    /// `type || otstype || I || T[1]`.
++    pub fn public_key(&self) -> Vec<u8> {
++        let mut k = self.lms.id.to_be_bytes().to_vec();
++        k.extend(self.ots.id.to_be_bytes());
++        k.extend(self.id);
++        k.extend(&self.nodes[1]);
++        k
++    }
++
++    /// LMS signature of `message` with leaf `q` and randomizer `c`.
++    pub fn sign(&self, q: u32, c: &[u8], message: &[u8]) -> Vec<u8> {
++        let n = self.ots.n;
++        assert_eq!(c.len(), n);
++        let digest = h(&[&self.id, &q.to_be_bytes(), &D_MESG, c, message], n);
++        let mut qc = digest.clone();
++        qc.extend(checksum(&digest, &self.ots));
++        let mut sig = q.to_be_bytes().to_vec();
++        sig.extend(self.ots.id.to_be_bytes());
++        sig.extend(c);
++        for i in 0..self.ots.p {
++            sig.extend(self.chain(q, i, self.x(q, i), 0, coef(&qc, i, self.ots.w)));
++        }
++        sig.extend(self.lms.id.to_be_bytes());
++        let leaves = 1u32 << self.lms.h;
++        let mut r = leaves + q;
++        while r > 1 {
++            sig.extend(&self.nodes[(r ^ 1) as usize]);
++            r /= 2;
++        }
++        sig
++    }
++}
++
++/// An HSS key of `L` levels built from per-level keys; `sign` signs the
++/// message with the bottom tree at leaf `q` and links each level with the
++/// given leaves and randomizers.
++pub struct HssKey {
++    pub levels: Vec<LmsKey>,
++}
++
++impl HssKey {
++    pub fn public_key(&self) -> Vec<u8> {
++        let mut k = (self.levels.len() as u32).to_be_bytes().to_vec();
++        k.extend(self.levels[0].public_key());
++        k
++    }
++
++    /// `links[i] = (q, C)` used by level i to sign level i+1's public key;
++    /// `(q, c)` signs the message at the bottom level.
++    pub fn sign(&self, links: &[(u32, Vec<u8>)], q: u32, c: &[u8], message: &[u8]) -> Vec<u8> {
++        assert_eq!(links.len() + 1, self.levels.len());
++        let mut sig = (links.len() as u32).to_be_bytes().to_vec();
++        for (i, (lq, lc)) in links.iter().enumerate() {
++            let child = self.levels[i + 1].public_key();
++            sig.extend(self.levels[i].sign(*lq, lc, &child));
++            sig.extend(child);
++        }
++        sig.extend(self.levels.last().unwrap().sign(q, c, message));
++        sig
++    }
++}
+diff --git a/crates/pq-xmss/src/lib.rs b/crates/pq-xmss/src/lib.rs
+index e7fdba6..4e77ac4 100644
+--- a/crates/pq-xmss/src/lib.rs
++++ b/crates/pq-xmss/src/lib.rs
+@@ -52,16 +52,29 @@
+ #[cfg(feature = "signer")]
+ pub mod signer;
+ 
+-/// Security parameter: bytes per hash value.
++/// Security parameter: bytes per hash value. 16 (NIST category 1) by
++/// default; 24 (category 3) with the `n24` feature, which is a separate
++/// program build (Section "Parameter sets" of the whitepaper).
++#[cfg(not(feature = "n24"))]
+ pub const N: usize = 16;
++/// Security parameter: bytes per hash value (category 3 build).
++#[cfg(feature = "n24")]
++pub const N: usize = 24;
+ /// Bits per Winternitz digit.
+ pub const LOG_W: usize = 4;
+ /// Winternitz parameter.
+ pub const W: usize = 1 << LOG_W;
+-/// Number of message digits (8 * N / LOG_W).
+-pub const LEN1: usize = 32;
++/// Number of message digits (8 * N / LOG_W): 32 for n = 16, 48 for n = 24.
++pub const LEN1: usize = 8 * N / LOG_W;
+ /// Number of checksum digits: floor(log2(LEN1 * (W - 1)) / LOG_W) + 1.
++/// 3 for both parameter sets (max checksum 480 and 720, both < 16^3).
+ pub const LEN2: usize = 3;
++/// Parameter-set identifier carried by tooling and benchmarks.
++#[cfg(not(feature = "n24"))]
++pub const PARAM_SET: &str = "wots16-n16-h6";
++/// Parameter-set identifier carried by tooling and benchmarks.
++#[cfg(feature = "n24")]
++pub const PARAM_SET: &str = "wots16-n24-h6";
+ /// Total number of hash chains per one-time key.
+ pub const LEN: usize = LEN1 + LEN2;
+ /// Merkle tree height.
+@@ -76,6 +89,8 @@ pub const AUTH_PATH_BYTES: usize = HEIGHT * N;
+ pub const ADRS_BYTES: usize = 16;
+ /// Size of the per-signature message randomizer `R` in bytes.
+ pub const RANDOMIZER_BYTES: usize = N;
++/// Size of a wallet identifier: the first tree's `root || pub_seed`.
++pub const VAULT_ID_BYTES: usize = 2 * N;
+ 
+ /// Domain separator mixed into every signed wallet intent.
+ pub const MESSAGE_DOMAIN: &[u8] = b"SOLANA-PQ-WALLET-v2";
+@@ -211,7 +226,7 @@ pub fn base_w_with_checksum(digest: &Hash) -> [u8; LEN] {
+         csum += (W as u32 - 1 - hi as u32) + (W as u32 - 1 - lo as u32);
+         i += 1;
+     }
+-    // csum <= 32 * 15 = 480 < 16^3: three digits, most significant first.
++    // csum <= LEN1 * 15 (480 or 720) < 16^3: three digits, most significant first.
+     d[LEN1] = ((csum >> 8) & 0x0f) as u8;
+     d[LEN1 + 1] = ((csum >> 4) & 0x0f) as u8;
+     d[LEN1 + 2] = (csum & 0x0f) as u8;
+@@ -303,15 +318,15 @@ fn constant_time_eq(a: &Hash, b: &Hash) -> bool {
+ 
+ /// Wallet identifier: the first tree's `root || pub_seed`. It is the seed of
+ /// both wallet PDAs, so the address never changes across key rotations.
+-pub fn vault_id(root: &Hash, pub_seed: &Hash) -> [u8; 32] {
+-    let mut id = [0u8; 32];
++pub fn vault_id(root: &Hash, pub_seed: &Hash) -> [u8; VAULT_ID_BYTES] {
++    let mut id = [0u8; VAULT_ID_BYTES];
+     id[..N].copy_from_slice(root);
+     id[N..].copy_from_slice(pub_seed);
+     id
+ }
+ 
+ /// The genesis public seed stored in the second half of a wallet id.
+-pub fn genesis_pub_seed(vault_id: &[u8; 32]) -> Hash {
++pub fn genesis_pub_seed(vault_id: &[u8; VAULT_ID_BYTES]) -> Hash {
+     let mut s = [0u8; N];
+     s.copy_from_slice(&vault_id[N..]);
+     s
+@@ -389,8 +404,15 @@ mod tests {
+         // floor(log2(LEN1 * (W - 1)) / LOG_W) + 1
+         let max_csum = (LEN1 * (W - 1)) as f64;
+         assert_eq!(LEN2, (max_csum.log2() / LOG_W as f64).floor() as usize + 1);
+-        assert_eq!(SIG_BYTES, 560);
+-        assert_eq!(AUTH_PATH_BYTES, 96);
++        const { assert!(LEN1 * (W - 1) < W * W * W, "checksum fits LEN2 digits") };
++        #[cfg(not(feature = "n24"))]
++        {
++            assert_eq!((LEN1, SIG_BYTES, AUTH_PATH_BYTES), (32, 560, 96));
++        }
++        #[cfg(feature = "n24")]
++        {
++            assert_eq!((LEN1, SIG_BYTES, AUTH_PATH_BYTES), (48, 1224, 144));
++        }
+         assert_eq!(LEAVES, 64);
+     }
+ 
+@@ -398,8 +420,9 @@ mod tests {
+     fn checksum_bounds() {
+         let zero = [0u8; N];
+         let d = base_w_with_checksum(&zero);
+-        // csum = 32 * 15 = 480 = 0x1E0
+-        assert_eq!(&d[LEN1..], &[0x1, 0xE, 0x0]);
++        // csum = LEN1 * 15: 480 = 0x1E0 (n = 16) or 720 = 0x2D0 (n = 24)
++        let max = (LEN1 * 15) as u32;
++        assert_eq!(&d[LEN1..], &[(max >> 8) as u8, ((max >> 4) & 0xf) as u8, (max & 0xf) as u8]);
+         let ff = [0xffu8; N];
+         let d = base_w_with_checksum(&ff);
+         assert_eq!(&d[LEN1..], &[0, 0, 0]);
+diff --git a/programs/pq-wallet-lms/src/lib.rs b/programs/pq-wallet-lms/src/lib.rs
+new file mode 100644
+index 0000000..33e7996
+--- /dev/null
++++ b/programs/pq-wallet-lms/src/lib.rs
+@@ -0,0 +1,401 @@
++//! # Solana PQ Wallet, HSS/LMS build (second review, item 15)
++//!
++//! A wallet whose actions are authorized by an HSS/LMS key (RFC 8554, with
++//! the SHA-256/192 sets of RFC 9858), the stateful hash-based scheme that NIST
++//! SP 800-208 approves and that HSMs implement. The key never leaves the HSM;
++//! the HSM persists its leaf counter before releasing a signature (SP 800-208
++//! §8.1). This program enforces the same rule on chain: every signature
++//! carries its global leaf index (`lms_verify::hss_verify_indexed`), and an
++//! index is accepted only if it is at least `next_index`, which then becomes
++//! `index + 1`. A one-time key used twice (a cloned or rolled-back HSM, a
++//! retry) can therefore land at most once, and landing index `k` burns every
++//! index below `k`, so a published signature that never landed dies as soon
++//! as any later one lands.
++//!
++//! A separate program with its own id, like the n = 24 build: the governed
++//! main program is unchanged. Not deployed; no HSM was exercised (the tests
++//! sign with the reference signer of `lms-verify`).
++//!
++//! Accounts: `state` = PDA(["pq-lms-state", id]), `wallet` =
++//! PDA(["pq-lms-wallet", id]), `id = SHA-256("SOLANA-PQ-WALLET-LMS/v1/id" ||
++//! first public key)`. The wallet address survives key replacement.
++//!
++//! Instructions (tag byte, then):
++//! * `0` Initialize   `pk_len (u8) || hss_public_key`; accounts `[payer (s, w),
++//!   state (w), system program]`. No signature: the id is the first key.
++//! * `1` Execute      `auth || n || flags[n] || data_len (u16) || data`;
++//!   accounts `[state (w), wallet, target, inner accounts...]`. Any CPI,
++//!   signed by the wallet PDA (the body and layout of the main program's
++//!   `Execute`).
++//! * `2` ReplaceKey   `auth || pk_len (u8) || new_key || sig_len (u16) ||
++//!   new_sig`; accounts `[state (w), wallet]`. The current key signs the new key; the
++//!   new key signs the current key under the next key epoch (proof of
++//!   possession, so a wrong key cannot lock the wallet). `next_index` restarts
++//!   after the new key's proof index.
++//!
++//! `auth = expiry_slot (u64, nonzero, at most MAX_EXPIRY_HORIZON_SLOTS ahead)
++//! || sig_len (u16) || hss_signature`. The signed message is
++//! `SHA-256("SOLANA-PQ-WALLET-LMS/v1/msg" || program || state || wallet ||
++//! le32(key_epoch) || le64(expiry) || tag || body)`.
++
++#![cfg_attr(target_os = "solana", no_std)]
++
++pub mod policy;
++pub mod state;
++
++use lms_verify::{hss_verify_indexed, LmsError};
++use pinocchio::{
++    cpi::{invoke_signed_with_bounds, Seed, Signer},
++    error::ProgramError,
++    instruction::{InstructionAccount, InstructionView},
++    sysvars::{clock::Clock, rent::Rent, Sysvar},
++    AccountView, Address, ProgramResult,
++};
++use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
++use pq_xmss::sha256v;
++use state::*;
++
++#[cfg(not(feature = "no-entrypoint"))]
++mod entrypoint {
++    use pinocchio::{no_allocator, nostd_panic_handler, program_entrypoint};
++
++    program_entrypoint!(crate::process_instruction);
++    no_allocator!();
++    nostd_panic_handler!();
++}
++
++pub const STATE_SEED: &[u8] = b"pq-lms-state";
++pub const WALLET_SEED: &[u8] = b"pq-lms-wallet";
++pub const ID_DOMAIN: &[u8] = b"SOLANA-PQ-WALLET-LMS/v1/id";
++pub const MSG_DOMAIN: &[u8] = b"SOLANA-PQ-WALLET-LMS/v1/msg";
++
++pub mod tag {
++    pub const INITIALIZE: u8 = 0;
++    pub const EXECUTE: u8 = 1;
++    pub const REPLACE_KEY: u8 = 2;
++}
++
++/// Custom errors (`custom program error: 0x<code>`).
++#[repr(u32)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum LmsWalletError {
++    InvalidInstruction = 0,
++    InvalidStateAccount = 1,
++    InvalidSignature = 2,
++    /// The signature's leaf index is below `next_index`: that one-time key,
++    /// or an earlier one, was already used.
++    IndexReused = 3,
++    ExpiryRequired = 4,
++    SignatureExpired = 5,
++    ExpiryTooFar = 6,
++    /// Not an HSS public key this program can verify.
++    InvalidPublicKey = 7,
++    InvalidWalletAccount = 8,
++    SelfCpiForbidden = 9,
++    AlreadyInitialized = 10,
++    InvalidPda = 11,
++    TooManyAccounts = 12,
++    InvalidAccountFlags = 13,
++    /// The leaf index space of the key is exhausted.
++    IndexExhausted = 14,
++}
++
++impl From<LmsWalletError> for ProgramError {
++    fn from(e: LmsWalletError) -> Self {
++        ProgramError::Custom(e as u32)
++    }
++}
++
++pub fn process_instruction(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
++    let accounts: &[AccountView] = accounts;
++    let (tag, rest) = data.split_first().ok_or(ProgramError::InvalidInstructionData)?;
++    match *tag {
++        tag::INITIALIZE => initialize(program_id, accounts, rest),
++        tag::EXECUTE => execute(program_id, accounts, rest),
++        tag::REPLACE_KEY => replace_key(program_id, accounts, rest),
++        _ => Err(ProgramError::InvalidInstructionData),
++    }
++}
++
++/// The wallet id of a first public key.
++pub fn wallet_id(first_key: &[u8]) -> [u8; 32] {
++    sha256v(&[ID_DOMAIN, first_key])
++}
++
++/// Read a `u8`-length-prefixed field.
++fn take_u8(data: &[u8]) -> Result<(&[u8], &[u8]), LmsWalletError> {
++    let (&n, rest) = data.split_first().ok_or(LmsWalletError::InvalidInstruction)?;
++    if rest.len() < n as usize {
++        return Err(LmsWalletError::InvalidInstruction);
++    }
++    Ok(rest.split_at(n as usize))
++}
++
++/// Read a `u16`-length-prefixed field.
++fn take_u16(data: &[u8]) -> Result<(&[u8], &[u8]), LmsWalletError> {
++    if data.len() < 2 {
++        return Err(LmsWalletError::InvalidInstruction);
++    }
++    let n = u16::from_le_bytes([data[0], data[1]]) as usize;
++    if data.len() - 2 < n {
++        return Err(LmsWalletError::InvalidInstruction);
++    }
++    Ok(data[2..].split_at(n))
++}
++
++fn initialize(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> ProgramResult {
++    let [payer, state_acc, system_program, ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (pk, rest) = take_u8(args)?;
++    if !rest.is_empty() {
++        return Err(LmsWalletError::InvalidInstruction.into());
++    }
++    policy::check_public_key(pk)?;
++    if !payer.is_signer() {
++        return Err(ProgramError::MissingRequiredSignature);
++    }
++    if system_program.address() != &pinocchio_system::ID {
++        return Err(LmsWalletError::InvalidInstruction.into());
++    }
++    let id = wallet_id(pk);
++    let (state_pda, state_bump) = Address::find_program_address(&[STATE_SEED, &id], program_id);
++    if state_acc.address() != &state_pda {
++        return Err(LmsWalletError::InvalidPda.into());
++    }
++    if state_acc.owned_by(program_id) {
++        return Err(LmsWalletError::AlreadyInitialized.into());
++    }
++    let (_, wallet_bump) = Address::find_program_address(&[WALLET_SEED, &id], program_id);
++    let bump = [state_bump];
++    let seeds = [Seed::from(STATE_SEED), Seed::from(&id[..]), Seed::from(&bump)];
++    let signer = Signer::from(&seeds);
++    let rent = Rent::get()?.try_minimum_balance(STATE_LEN)?;
++    if state_acc.lamports() == 0 {
++        CreateAccount { from: payer, to: state_acc, lamports: rent, space: STATE_LEN as u64, owner: program_id }
++            .invoke_signed(&[signer])?;
++    } else {
++        // Pre-funded by anyone: top up, allocate and assign instead of failing.
++        let top_up = rent.saturating_sub(state_acc.lamports());
++        if top_up > 0 {
++            Transfer { from: payer, to: state_acc, lamports: top_up }.invoke()?;
++        }
++        Allocate { account: state_acc, space: STATE_LEN as u64 }.invoke_signed(core::slice::from_ref(&signer))?;
++        Assign { account: state_acc, owner: program_id }.invoke_signed(&[signer])?;
++    }
++    let mut view = *state_acc;
++    let mut data = view.try_borrow_mut()?;
++    LmsState::init(&mut data, state_bump, wallet_bump, &id, pk);
++    Ok(())
++}
++
++/// Parsed authorization header.
++struct Auth<'a> {
++    expiry: u64,
++    sig: &'a [u8],
++}
++
++fn split_auth(data: &[u8]) -> Result<(Auth<'_>, &[u8]), LmsWalletError> {
++    if data.len() < 8 {
++        return Err(LmsWalletError::InvalidInstruction);
++    }
++    let expiry = u64::from_le_bytes(data[..8].try_into().unwrap());
++    let (sig, rest) = take_u16(&data[8..])?;
++    Ok((Auth { expiry, sig }, rest))
++}
++
++/// What a successful authorization hands to the action.
++struct Authorized {
++    id: [u8; 32],
++    wallet_bump: u8,
++}
++
++/// Check expiry, the state account, the HSS signature over the action and
++/// the monotone index; advance `next_index` before any CPI. With
++/// `key_override` (`ReplaceKey`'s proof), the signature is checked against
++/// that key under `key_epoch + 1` and the state is not changed here.
++#[allow(clippy::too_many_arguments)]
++fn authorize(
++    program_id: &Address,
++    state: &AccountView,
++    wallet: &Address,
++    action: u8,
++    auth: &Auth,
++    body: &[&[u8]],
++) -> Result<Authorized, ProgramError> {
++    let now = Clock::get()?.slot;
++    policy::check_expiry(auth.expiry, now)?;
++    let mut view = *state;
++    let mut data = view.try_borrow_mut()?;
++    let mut st = LmsState::load(program_id, state, &mut data)?;
++    let id = st.id();
++    let wallet_bump = st.wallet_bump();
++    let expected_wallet = Address::derive_address(&[WALLET_SEED, &id], Some(wallet_bump), program_id);
++    if wallet != &expected_wallet {
++        return Err(LmsWalletError::InvalidWalletAccount.into());
++    }
++    let msg = message(program_id, state.address(), wallet, st.key_epoch(), auth.expiry, action, body);
++    let index = hss_verify_indexed(st.public_key(), &msg, auth.sig).map_err(sig_error)?;
++    let next = policy::advance(st.next_index(), index)?;
++    st.set_next_index(next);
++    st.set_actions(st.actions().saturating_add(1));
++    Ok(Authorized { id, wallet_bump })
++}
++
++fn sig_error(e: LmsError) -> ProgramError {
++    match e {
++        LmsError::Invalid | LmsError::Malformed => LmsWalletError::InvalidSignature.into(),
++        LmsError::Unsupported => LmsWalletError::InvalidPublicKey.into(),
++    }
++}
++
++/// The message an HSS key signs for an action.
++pub fn message(
++    program_id: &Address,
++    state: &Address,
++    wallet: &Address,
++    key_epoch: u32,
++    expiry: u64,
++    action: u8,
++    body: &[&[u8]],
++) -> [u8; 32] {
++    const MAX_BODY: usize = 4 + 2 * MAX_EXEC_ACCOUNTS;
++    let epoch = key_epoch.to_le_bytes();
++    let exp = expiry.to_le_bytes();
++    let t = [action];
++    let mut parts: [&[u8]; 7 + MAX_BODY] = [&[]; 7 + MAX_BODY];
++    parts[0] = MSG_DOMAIN;
++    parts[1] = program_id.as_array();
++    parts[2] = state.as_array();
++    parts[3] = wallet.as_array();
++    parts[4] = &epoch;
++    parts[5] = &exp;
++    parts[6] = &t;
++    let n = body.len().min(MAX_BODY);
++    parts[7..7 + n].copy_from_slice(&body[..n]);
++    sha256v(&parts[..7 + n])
++}
++
++/// Most accounts of the inner instruction (as in the main program).
++pub const MAX_EXEC_ACCOUNTS: usize = 16;
++const FLAG_WRITABLE: u8 = 0b01;
++const FLAG_SIGNER: u8 = 0b10;
++
++/// Parsed `Execute` arguments: the layout of the main program's `Execute`.
++pub struct ExecArgs<'a> {
++    pub n_byte: &'a [u8],
++    pub flags: &'a [u8],
++    pub len_bytes: &'a [u8],
++    pub cpi_data: &'a [u8],
++}
++
++/// Parse `n || flags[n] || data_len (u16 le) || data` with an exact fit (a
++/// copy of `pq_wallet::instructions::execute::parse_args`, whose crate cannot
++/// be a dependency of another SBF program because it is a cdylib).
++pub fn parse_exec_args(args: &[u8]) -> Result<ExecArgs<'_>, LmsWalletError> {
++    let (&n, rest) = args.split_first().ok_or(LmsWalletError::InvalidInstruction)?;
++    let n = n as usize;
++    if n > MAX_EXEC_ACCOUNTS {
++        return Err(LmsWalletError::TooManyAccounts);
++    }
++    if rest.len() < n + 2 {
++        return Err(LmsWalletError::InvalidInstruction);
++    }
++    let (flags, rest) = rest.split_at(n);
++    let (len_bytes, cpi_data) = rest.split_at(2);
++    if cpi_data.len() != u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize {
++        return Err(LmsWalletError::InvalidInstruction);
++    }
++    if flags.iter().any(|f| f & !(FLAG_WRITABLE | FLAG_SIGNER) != 0) {
++        return Err(LmsWalletError::InvalidAccountFlags);
++    }
++    Ok(ExecArgs { n_byte: &args[..1], flags, len_bytes, cpi_data })
++}
++
++fn execute(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
++    let [state, wallet, target, metas @ ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (auth, args) = split_auth(data)?;
++    let ExecArgs { n_byte, flags, len_bytes, cpi_data } = parse_exec_args(args)?;
++    let n = flags.len();
++    if metas.len() < n {
++        return Err(LmsWalletError::InvalidInstruction.into());
++    }
++    if target.address() == program_id {
++        return Err(LmsWalletError::SelfCpiForbidden.into());
++    }
++    let metas = &metas[..n];
++    let mut body: [&[u8]; 4 + 2 * MAX_EXEC_ACCOUNTS] = [&[]; 4 + 2 * MAX_EXEC_ACCOUNTS];
++    body[0] = target.address().as_array();
++    body[1] = n_byte;
++    let mut k = 2;
++    for i in 0..n {
++        body[k] = metas[i].address().as_array();
++        body[k + 1] = &flags[i..i + 1];
++        k += 2;
++    }
++    body[k] = len_bytes;
++    body[k + 1] = cpi_data;
++    k += 2;
++    let ok = authorize(program_id, state, wallet.address(), tag::EXECUTE, &auth, &body[..k])?;
++
++    let mut ix_accounts = [const { core::mem::MaybeUninit::<InstructionAccount>::uninit() }; MAX_EXEC_ACCOUNTS];
++    for i in 0..n {
++        ix_accounts[i].write(InstructionAccount::new(metas[i].address(), flags[i] & FLAG_WRITABLE != 0, flags[i] & FLAG_SIGNER != 0));
++    }
++    let ix = InstructionView {
++        program_id: target.address(),
++        data: cpi_data,
++        // SAFETY: the first `n` entries were initialized above.
++        accounts: unsafe { core::slice::from_raw_parts(ix_accounts.as_ptr() as *const InstructionAccount, n) },
++    };
++    let bump = [ok.wallet_bump];
++    let seeds = [Seed::from(WALLET_SEED), Seed::from(&ok.id[..]), Seed::from(&bump)];
++    invoke_signed_with_bounds::<MAX_EXEC_ACCOUNTS, AccountView>(&ix, metas, &[Signer::from(&seeds)])
++}
++
++fn replace_key(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
++    let [state, wallet, ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (auth, args) = split_auth(data)?;
++    let (new_pk, rest) = take_u8(args)?;
++    let (new_sig, rest) = take_u16(rest)?;
++    if !rest.is_empty() {
++        return Err(LmsWalletError::InvalidInstruction.into());
++    }
++    policy::check_public_key(new_pk)?;
++    // The current key signs the new key (and burns its index).
++    let current: ([u8; MAX_PUBLIC_KEY], usize, u32) = {
++        let mut view = *state;
++        let mut d = view.try_borrow_mut()?;
++        let st = LmsState::load(program_id, state, &mut d)?;
++        let mut copy = [0u8; MAX_PUBLIC_KEY];
++        let pk = st.public_key();
++        copy[..pk.len()].copy_from_slice(pk);
++        (copy, pk.len(), st.key_epoch())
++    };
++    let pk_len_byte = [new_pk.len() as u8];
++    authorize(program_id, state, wallet.address(), tag::REPLACE_KEY, &auth, &[&pk_len_byte, new_pk])?;
++    // Proof of possession: the new key signs the current key under the next
++    // key epoch, with the same expiry.
++    let next_epoch = current.2.checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?;
++    let cur_len_byte = [current.1 as u8];
++    let msg = message(
++        program_id,
++        state.address(),
++        wallet.address(),
++        next_epoch,
++        auth.expiry,
++        tag::REPLACE_KEY,
++        &[&cur_len_byte, &current.0[..current.1]],
++    );
++    let proof_index = hss_verify_indexed(new_pk, &msg, new_sig).map_err(sig_error)?;
++    let next = policy::advance(0, proof_index)?;
++    let mut view = *state;
++    let mut d = view.try_borrow_mut()?;
++    let mut st = LmsState::load(program_id, state, &mut d)?;
++    st.replace_key(new_pk, next_epoch, next);
++    Ok(())
++}
+diff --git a/programs/pq-wallet-lms/src/policy.rs b/programs/pq-wallet-lms/src/policy.rs
+new file mode 100644
+index 0000000..d2c9131
+--- /dev/null
++++ b/programs/pq-wallet-lms/src/policy.rs
+@@ -0,0 +1,70 @@
++//! Pure rules of the HSS/LMS build, with no account access, so property tests
++//! exercise exactly what runs on chain.
++//!
++//! * L1. An index is accepted only if `index >= next_index`; afterwards
++//!   `next_index = index + 1`. So `next_index` only grows, an accepted index
++//!   is never accepted again, and accepting `k` refuses every index below `k`.
++//! * L2. Every action carries a nonzero expiry at most
++//!   `MAX_EXPIRY_HORIZON_SLOTS` ahead of the slot it lands in.
++//! * L3. Only HSS public keys of 1 to 8 levels whose top level is a supported
++//!   LMS type, with the exact length of that type, are stored.
++
++use crate::LmsWalletError;
++/// Longest validity window, in slots: the main program's value.
++pub const MAX_EXPIRY_HORIZON_SLOTS: u64 = 1_512_000;
++
++/// L1: the next `next_index` after accepting `index`.
++#[inline(always)]
++pub fn advance(next_index: u64, index: u64) -> Result<u64, LmsWalletError> {
++    if index < next_index {
++        return Err(LmsWalletError::IndexReused);
++    }
++    index.checked_add(1).ok_or(LmsWalletError::IndexExhausted)
++}
++
++/// L2.
++#[inline(always)]
++pub fn check_expiry(expiry: u64, now: u64) -> Result<(), LmsWalletError> {
++    if expiry == 0 {
++        return Err(LmsWalletError::ExpiryRequired);
++    }
++    if now > expiry {
++        return Err(LmsWalletError::SignatureExpired);
++    }
++    if expiry - now > MAX_EXPIRY_HORIZON_SLOTS {
++        return Err(LmsWalletError::ExpiryTooFar);
++    }
++    Ok(())
++}
++
++/// L3: `u32str(L) || type || otstype || I || T`.
++pub fn check_public_key(pk: &[u8]) -> Result<(), LmsWalletError> {
++    if pk.len() < 12 || pk.len() > crate::state::MAX_PUBLIC_KEY {
++        return Err(LmsWalletError::InvalidPublicKey);
++    }
++    let levels = u32::from_be_bytes(pk[0..4].try_into().unwrap());
++    if levels == 0 || levels > lms_verify::MAX_LEVELS {
++        return Err(LmsWalletError::InvalidPublicKey);
++    }
++    let lms = lms_verify::LmsParams::from_id(u32::from_be_bytes(pk[4..8].try_into().unwrap()))
++        .ok_or(LmsWalletError::InvalidPublicKey)?;
++    let ots = lms_verify::OtsParams::from_id(u32::from_be_bytes(pk[8..12].try_into().unwrap()))
++        .ok_or(LmsWalletError::InvalidPublicKey)?;
++    if ots.n != lms.m || pk.len() != 4 + lms.pub_len() {
++        return Err(LmsWalletError::InvalidPublicKey);
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn index_rules() {
++        assert_eq!(advance(0, 0), Ok(1));
++        assert_eq!(advance(5, 4), Err(LmsWalletError::IndexReused));
++        assert_eq!(advance(5, 9), Ok(10));
++        assert_eq!(advance(0, u64::MAX), Err(LmsWalletError::IndexExhausted));
++    }
++}
+diff --git a/programs/pq-wallet-lms/src/state.rs b/programs/pq-wallet-lms/src/state.rs
+new file mode 100644
+index 0000000..ce1c364
+--- /dev/null
++++ b/programs/pq-wallet-lms/src/state.rs
+@@ -0,0 +1,87 @@
++//! State account of the HSS/LMS build (128 bytes, little-endian):
++//!
++//! | Offset | Size | Field                                     |
++//! |--------|------|-------------------------------------------|
++//! | 0      | 1    | discriminator `0x4C` ('L')                |
++//! | 1      | 1    | version `1`                               |
++//! | 2      | 1    | state bump                                |
++//! | 3      | 1    | wallet bump                               |
++//! | 4      | 4    | key epoch (+1 on every `ReplaceKey`)      |
++//! | 8      | 8    | next_index: lowest leaf index accepted    |
++//! | 16     | 8    | actions                                   |
++//! | 24     | 32   | wallet id (PDA seed)                      |
++//! | 56     | 1    | public key length                         |
++//! | 57     | 60   | HSS public key (zero-padded)              |
++//! | 117    | 11   | reserved, zero                            |
++
++use crate::LmsWalletError;
++use pinocchio::{AccountView, Address};
++
++pub const DISCRIMINATOR: u8 = 0x4C;
++pub const VERSION: u8 = 1;
++/// `u32str(L) || type || otstype || I (16) || T (32)`: the M32 maximum.
++pub const MAX_PUBLIC_KEY: usize = 4 + 4 + 4 + 16 + 32;
++pub const STATE_LEN: usize = 128;
++const OFF_EPOCH: usize = 4;
++const OFF_NEXT: usize = 8;
++const OFF_ACTIONS: usize = 16;
++const OFF_ID: usize = 24;
++const OFF_PK_LEN: usize = 56;
++const OFF_PK: usize = 57;
++
++pub struct LmsState<'a>(&'a mut [u8]);
++
++impl<'a> LmsState<'a> {
++    /// Check owner, writability, size, discriminator and version.
++    pub fn load(program_id: &Address, acc: &AccountView, data: &'a mut [u8]) -> Result<Self, LmsWalletError> {
++        if !acc.owned_by(program_id) || !acc.is_writable() || data.len() != STATE_LEN || data[0] != DISCRIMINATOR || data[1] != VERSION {
++            return Err(LmsWalletError::InvalidStateAccount);
++        }
++        Ok(Self(data))
++    }
++
++    pub fn init(data: &mut [u8], state_bump: u8, wallet_bump: u8, id: &[u8; 32], pk: &[u8]) {
++        data.fill(0);
++        data[0] = DISCRIMINATOR;
++        data[1] = VERSION;
++        data[2] = state_bump;
++        data[3] = wallet_bump;
++        data[OFF_ID..OFF_ID + 32].copy_from_slice(id);
++        data[OFF_PK_LEN] = pk.len() as u8;
++        data[OFF_PK..OFF_PK + pk.len()].copy_from_slice(pk);
++    }
++
++    pub fn wallet_bump(&self) -> u8 {
++        self.0[3]
++    }
++    pub fn key_epoch(&self) -> u32 {
++        u32::from_le_bytes(self.0[OFF_EPOCH..OFF_EPOCH + 4].try_into().unwrap())
++    }
++    pub fn next_index(&self) -> u64 {
++        u64::from_le_bytes(self.0[OFF_NEXT..OFF_NEXT + 8].try_into().unwrap())
++    }
++    pub fn set_next_index(&mut self, v: u64) {
++        self.0[OFF_NEXT..OFF_NEXT + 8].copy_from_slice(&v.to_le_bytes());
++    }
++    pub fn actions(&self) -> u64 {
++        u64::from_le_bytes(self.0[OFF_ACTIONS..OFF_ACTIONS + 8].try_into().unwrap())
++    }
++    pub fn set_actions(&mut self, v: u64) {
++        self.0[OFF_ACTIONS..OFF_ACTIONS + 8].copy_from_slice(&v.to_le_bytes());
++    }
++    pub fn id(&self) -> [u8; 32] {
++        self.0[OFF_ID..OFF_ID + 32].try_into().unwrap()
++    }
++    pub fn public_key(&self) -> &[u8] {
++        let n = (self.0[OFF_PK_LEN] as usize).min(MAX_PUBLIC_KEY);
++        &self.0[OFF_PK..OFF_PK + n]
++    }
++    /// Install a new key (after its proof of possession) and its index floor.
++    pub fn replace_key(&mut self, pk: &[u8], epoch: u32, next_index: u64) {
++        self.0[OFF_PK..OFF_PK + MAX_PUBLIC_KEY].fill(0);
++        self.0[OFF_PK_LEN] = pk.len() as u8;
++        self.0[OFF_PK..OFF_PK + pk.len()].copy_from_slice(pk);
++        self.0[OFF_EPOCH..OFF_EPOCH + 4].copy_from_slice(&epoch.to_le_bytes());
++        self.set_next_index(next_index);
++    }
++}
+diff --git a/programs/pq-wallet/src/error.rs b/programs/pq-wallet/src/error.rs
+index a883986..ade7074 100644
+--- a/programs/pq-wallet/src/error.rs
++++ b/programs/pq-wallet/src/error.rs
+@@ -38,6 +38,35 @@ pub enum VaultError {
+     GuardianSignatureMissing = 14,
+     /// The guardian may not be the wallet PDA, the state PDA or the program.
+     InvalidGuardian = 15,
++    /// Only `ConfirmRotation`, `RevokeLeaves` and a leaf-63 `RotateRoot` may
++    /// be signed without an expiry slot (protocol v3, SR-10; v4).
++    ExpiryRequired = 16,
++    /// The expiry slot is more than `MAX_EXPIRY_HORIZON_SLOTS` ahead.
++    ExpiryTooFar = 17,
++    /// A revocation mask is empty or includes the rotation leaf.
++    InvalidRevocation = 18,
++    /// The pending-rotation account is missing, malformed or stale.
++    InvalidPendingRotation = 19,
++    /// A rotation would install the current tree, or an all-zero root.
++    InvalidRotation = 20,
++    /// `GuardianEscape` on a wallet without a guardian.
++    NoGuardian = 21,
++    /// `GuardianEscape` before the escape delay has passed.
++    EscapeNotReady = 22,
++    /// The state account has a version this program cannot read.
++    UnsupportedStateVersion = 23,
++    /// `TransferToken` lists more transfer-hook accounts than supported.
++    TooManyHookAccounts = 24,
++    /// `GuardianEscape` on a wallet that did not opt in with `SetEscapeDelay`
++    /// for its current guardian (protocol v4).
++    EscapeDisabled = 25,
++    /// `SetEscapeDelay` outside `[1 day, 365 days]` (0 turns it off).
++    InvalidEscapeDelay = 26,
++    /// The escape-policy account is missing, malformed or not this wallet's.
++    InvalidEscapePolicy = 27,
++    /// A leaf-63 `RotateRoot` may not replace a pending rotation while other
++    /// leaves are unspent: restage from another leaf (protocol v4).
++    RotationAlreadyPending = 28,
+ }
+ 
+ impl From<VaultError> for ProgramError {
+diff --git a/programs/pq-wallet/src/instructions/confirm_rotation.rs b/programs/pq-wallet/src/instructions/confirm_rotation.rs
+new file mode 100644
+index 0000000..73ef26e
+--- /dev/null
++++ b/programs/pq-wallet/src/instructions/confirm_rotation.rs
+@@ -0,0 +1,92 @@
++//! `ConfirmRotation { auth }`: install the staged tree (protocol v3, step 2
++//! of 2). Closes SR-11.
++//!
++//! Accounts:
++//! 0. `[writable]` state PDA
++//! 1. `[writable]` pending PDA (closed; its rent returns to the wallet)
++//! 2. `[writable]` wallet PDA
++//! *. optional trailing accounts: the guardian as signer (hybrid mode)
++//!
++//! The signature comes from a leaf of the **staged** tree, under its epoch
++//! (`epoch + 1`), so it is a proof of possession: only an owner who can sign
++//! under the new tree can install it. The signed body binds the tree being
++//! replaced: `current_root || current_pub_seed`.
++//!
++//! Effects: `epoch += 1`, the staged root and public seed become current,
++//! the new bitmask has exactly the confirming leaf set (the SDK uses leaf 0),
++//! and the pending account is closed. Expiry 0 is allowed, so a retry
++//! re-sends byte-identical bytes.
++
++use super::{authorize, check_state, check_wallet, split_auth, Tree};
++use crate::{
++    emit,
++    error::VaultError,
++    pda_seeds, policy,
++    state::{Pending, VaultState},
++    tag, ID_SEEDS, PENDING_SEED,
++};
++use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
++use pq_xmss::{Hash, VAULT_ID_BYTES};
++
++pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
++    let [state, pending, wallet, ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (auth, args) = split_auth(data)?;
++    if !args.is_empty() {
++        return Err(VaultError::InvalidInstruction.into());
++    }
++
++    let (vault_id, epoch, root, pub_seed): ([u8; VAULT_ID_BYTES], u32, Hash, Hash) = {
++        let mut state_view = *state;
++        let mut data = state_view.try_borrow_mut()?;
++        check_state(program_id, state, &data)?;
++        let st = VaultState(&mut data);
++        (st.vault_id(), st.epoch(), st.root(), st.pub_seed())
++    };
++
++    if !pending.owned_by(program_id) || !pending.is_writable() {
++        return Err(VaultError::InvalidPendingRotation.into());
++    }
++    let staged = Pending::read(&pending.try_borrow()?).ok_or(VaultError::InvalidPendingRotation)?;
++    let seeds = pda_seeds(PENDING_SEED, &vault_id);
++    let expected = Address::create_program_address(&with_bump(&seeds, &[staged.bump]), program_id)
++        .map_err(|_| VaultError::InvalidPendingRotation)?;
++    if pending.address() != &expected || Some(staged.next_epoch) != epoch.checked_add(1) {
++        return Err(VaultError::InvalidPendingRotation.into());
++    }
++
++    let body: [&[u8]; 2] = [&root, &pub_seed];
++    let tree = Tree::Pending { root: staged.root, pub_seed: staged.pub_seed, epoch: staged.next_epoch };
++    let ok = authorize(program_id, accounts, state, tag::CONFIRM_ROTATION, &auth, &body, tree)?;
++    check_wallet(wallet, &ok)?;
++
++    {
++        let mut state_view = *state;
++        let mut data = state_view.try_borrow_mut()?;
++        let mut st = VaultState(&mut data);
++        st.set_epoch(staged.next_epoch);
++        st.set_tree(&staged.root, &staged.pub_seed);
++        st.set_spent(policy::confirmed_bitmask(auth.leaf));
++    }
++
++    // Close the pending account: its rent goes back to the wallet that paid it.
++    let mut pending_view = *pending;
++    let mut wallet_view = *wallet;
++    let refund = pending_view.lamports();
++    wallet_view.set_lamports(wallet_view.lamports().checked_add(refund).ok_or(ProgramError::ArithmeticOverflow)?);
++    pending_view.set_lamports(0);
++    pending_view.close()?;
++
++    emit(&[b"pq:rotation-confirmed", &staged.next_epoch.to_le_bytes(), &staged.root]);
++    Ok(())
++}
++
++/// `seeds || [bump]` as one fixed-size seed list.
++#[inline(always)]
++fn with_bump<'a>(seeds: &[&'a [u8]; 1 + ID_SEEDS], bump: &'a [u8; 1]) -> [&'a [u8]; 2 + ID_SEEDS] {
++    let mut out: [&[u8]; 2 + ID_SEEDS] = [&[]; 2 + ID_SEEDS];
++    out[..1 + ID_SEEDS].copy_from_slice(seeds);
++    out[1 + ID_SEEDS] = bump;
++    out
++}
+diff --git a/programs/pq-wallet/src/instructions/execute.rs b/programs/pq-wallet/src/instructions/execute.rs
+index a10e4d1..90f99a2 100644
+--- a/programs/pq-wallet/src/instructions/execute.rs
++++ b/programs/pq-wallet/src/instructions/execute.rs
+@@ -20,11 +20,11 @@
+ //! data) is covered by the signature, so a relayer cannot swap accounts or
+ //! escalate privileges.
+ 
+-use super::{authorize, check_wallet, split_auth};
+-use crate::{error::VaultError, tag, WALLET_SEED};
++use super::{authorize, check_wallet, split_auth, Tree};
++use crate::{error::VaultError, signer_seeds, tag, WALLET_SEED};
+ use core::{mem::MaybeUninit, slice::from_raw_parts};
+ use pinocchio::{
+-    cpi::{invoke_signed_with_bounds, Seed, Signer},
++    cpi::{invoke_signed_with_bounds, Signer},
+     error::ProgramError,
+     instruction::{InstructionAccount, InstructionView},
+     AccountView, Address, ProgramResult,
+@@ -36,28 +36,47 @@ pub const MAX_EXEC_ACCOUNTS: usize = 16;
+ const FLAG_WRITABLE: u8 = 0b01;
+ const FLAG_SIGNER: u8 = 0b10;
+ 
+-pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+-    let [state, wallet, target, metas @ ..] = accounts else {
+-        return Err(ProgramError::NotEnoughAccountKeys);
+-    };
+-    let (auth, args) = split_auth(data)?;
++/// Parsed `Execute` arguments.
++pub struct ExecArgs<'a> {
++    /// `n` as sent (one byte), signed as part of the body.
++    pub n_byte: &'a [u8],
++    pub flags: &'a [u8],
++    /// `data_len` as sent (u16 le), signed as part of the body.
++    pub len_bytes: &'a [u8],
++    pub cpi_data: &'a [u8],
++}
+ 
+-    // Parse `n || flags || data_len || data` and require an exact fit.
++/// Parse `n || flags[n] || data_len (u16 le) || data` with an exact fit.
++/// Pure, so the fuzz target reaches the same code the program runs.
++pub fn parse_args(args: &[u8]) -> Result<ExecArgs<'_>, VaultError> {
+     let (&n, rest) = args.split_first().ok_or(VaultError::InvalidInstruction)?;
+     let n = n as usize;
+     if n > MAX_EXEC_ACCOUNTS {
+-        return Err(VaultError::TooManyAccounts.into());
++        return Err(VaultError::TooManyAccounts);
+     }
+-    if metas.len() < n || rest.len() < n + 2 {
+-        return Err(VaultError::InvalidInstruction.into());
++    if rest.len() < n + 2 {
++        return Err(VaultError::InvalidInstruction);
+     }
+     let (flags, rest) = rest.split_at(n);
+     let (len_bytes, cpi_data) = rest.split_at(2);
+     if cpi_data.len() != u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize {
+-        return Err(VaultError::InvalidInstruction.into());
++        return Err(VaultError::InvalidInstruction);
+     }
+     if flags.iter().any(|f| f & !(FLAG_WRITABLE | FLAG_SIGNER) != 0) {
+-        return Err(VaultError::InvalidAccountFlags.into());
++        return Err(VaultError::InvalidAccountFlags);
++    }
++    Ok(ExecArgs { n_byte: &args[..1], flags, len_bytes, cpi_data })
++}
++
++pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
++    let [state, wallet, target, metas @ ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (auth, args) = split_auth(data)?;
++    let ExecArgs { n_byte, flags, len_bytes, cpi_data } = parse_args(args)?;
++    let n = flags.len();
++    if metas.len() < n {
++        return Err(VaultError::InvalidInstruction.into());
+     }
+     if target.address() == program_id {
+         return Err(VaultError::SelfCpiForbidden.into());
+@@ -67,7 +86,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
+     // Signed body.
+     let mut body: [&[u8]; 4 + 2 * MAX_EXEC_ACCOUNTS] = [&[]; 4 + 2 * MAX_EXEC_ACCOUNTS];
+     body[0] = target.address().as_array();
+-    body[1] = &args[..1];
++    body[1] = n_byte;
+     let mut k = 2;
+     for i in 0..n {
+         body[k] = metas[i].address().as_array();
+@@ -78,7 +97,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
+     body[k + 1] = cpi_data;
+     k += 2;
+ 
+-    let ok = authorize(program_id, accounts, state, tag::EXECUTE, &auth, &body[..k])?;
++    let ok = authorize(program_id, accounts, state, tag::EXECUTE, &auth, &body[..k], Tree::Current)?;
+     check_wallet(wallet, &ok)?;
+ 
+     let mut ix_accounts =
+@@ -98,6 +117,6 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
+     };
+ 
+     let bump = [ok.wallet_bump];
+-    let seeds = [Seed::from(WALLET_SEED), Seed::from(&ok.vault_id), Seed::from(&bump)];
++    let seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &bump);
+     invoke_signed_with_bounds::<MAX_EXEC_ACCOUNTS, AccountView>(&ix, metas, &[Signer::from(&seeds)])
+ }
+diff --git a/programs/pq-wallet/src/instructions/guardian_escape.rs b/programs/pq-wallet/src/instructions/guardian_escape.rs
+new file mode 100644
+index 0000000..a7bc13b
+--- /dev/null
++++ b/programs/pq-wallet/src/instructions/guardian_escape.rs
+@@ -0,0 +1,117 @@
++//! `GuardianEscape { auth }`: timelocked removal of a lost guardian
++//! (protocol v3, gap 10; opt-in since protocol v4).
++//!
++//! Accounts:
++//! 0. `[writable]` state PDA
++//! 1. `[]`         escape-policy PDA(["pq-escape", vault_id])
++//!
++//! Signed body: `current_guardian (32)`.
++//!
++//! Hybrid mode requires the guardian on every action, so a lost guardian key
++//! freezes the wallet. `GuardianEscape` needs only the PQ signature:
++//! * the first call starts a timer: `escape_after = now + delay`, where `now`
++//!   is the cluster's unix timestamp and `delay` the wallet's opted-in delay;
++//! * a second call, with another leaf, after the timer has run out removes the
++//!   guardian.
++//!
++//! Since v4 the escape exists only if the owner and the current guardian
++//! opted in together with `SetEscapeDelay` (`EscapeDisabled` otherwise). With
++//! the escape on, the PQ seed alone plus `delay` seconds without a guardian
++//! co-signed action is enough to remove the guardian; with it off, the PQ
++//! seed alone can never remove it, and a lost guardian freezes the wallet.
++//!
++//! Any action co-signed by the guardian in between (including `SetGuardian`
++//! and `SetEscapeDelay`) cancels the timer. An attacker who holds only the
++//! guardian key cannot start or cancel an escape. Every transition is emitted
++//! with `sol_log_data` so a watcher can alert the guardian
++//! (`packages/sdk/scripts/escape-watch.ts`).
++
++use super::{authorize, check_state, split_auth, Tree};
++use crate::{
++    emit,
++    error::VaultError,
++    pda_seeds,
++    policy::{self, EscapeStep},
++    state::{EscapePolicy, VaultState, NO_GUARDIAN},
++    tag, ESCAPE_SEED,
++};
++use pinocchio::{
++    error::ProgramError,
++    sysvars::{clock::Clock, Sysvar},
++    AccountView, Address, ProgramResult,
++};
++
++pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
++    let [state, escape, ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (auth, args) = split_auth(data)?;
++    if !args.is_empty() {
++        return Err(VaultError::InvalidInstruction.into());
++    }
++
++    let (guardian, escape_after, vault_id) = {
++        let mut state_view = *state;
++        let mut data = state_view.try_borrow_mut()?;
++        check_state(program_id, state, &data)?;
++        let st = VaultState(&mut data);
++        (st.guardian(), st.escape_ready_at(), st.vault_id())
++    };
++    let delay = opted_in_delay(program_id, escape, &vault_id, &guardian)?;
++    let now = Clock::get()?.unix_timestamp;
++    // Checked before the signature, so a premature or disabled call costs no leaf.
++    let step = policy::escape_step(guardian != NO_GUARDIAN, delay, escape_after, now)?;
++
++    let body: [&[u8]; 1] = [&guardian];
++    authorize(program_id, accounts, state, tag::GUARDIAN_ESCAPE, &auth, &body, Tree::Current)?;
++
++    let mut state_view = *state;
++    let mut data = state_view.try_borrow_mut()?;
++    let mut st = VaultState(&mut data);
++    match step {
++        EscapeStep::Start { ready_at } => {
++            st.set_escape_after(ready_at);
++            emit(&[b"pq:guardian-escape-started", &ready_at.to_le_bytes(), &guardian]);
++        }
++        EscapeStep::Complete => {
++            st.set_guardian(&NO_GUARDIAN);
++            st.set_escape_after(0);
++            emit(&[b"pq:guardian-escaped", &guardian]);
++        }
++    }
++    Ok(())
++}
++
++/// The escape delay the owner and `guardian` opted into, or `None` if the
++/// policy account does not exist or was made with another guardian. A
++/// program-owned account at another address is refused outright.
++fn opted_in_delay(
++    program_id: &Address,
++    escape: &AccountView,
++    vault_id: &[u8; pq_xmss::VAULT_ID_BYTES],
++    guardian: &[u8; 32],
++) -> Result<Option<u64>, ProgramError> {
++    if !escape.owned_by(program_id) {
++        return Ok(None);
++    }
++    let policy = EscapePolicy::read(&escape.try_borrow()?).ok_or(VaultError::InvalidEscapePolicy)?;
++    let seeds = pda_seeds(ESCAPE_SEED, vault_id);
++    let bump = [policy.bump];
++    let expected = derive_with_bump(&seeds, &bump, program_id)?;
++    if escape.address() != &expected {
++        return Err(VaultError::InvalidEscapePolicy.into());
++    }
++    Ok((&policy.guardian == guardian).then_some(policy.delay_secs))
++}
++
++#[inline(always)]
++fn derive_with_bump(
++    seeds: &[&[u8]; 1 + crate::ID_SEEDS],
++    bump: &[u8; 1],
++    program_id: &Address,
++) -> Result<Address, ProgramError> {
++    let mut all: [&[u8]; 2 + crate::ID_SEEDS] = [&[]; 2 + crate::ID_SEEDS];
++    all[..1 + crate::ID_SEEDS].copy_from_slice(seeds);
++    all[1 + crate::ID_SEEDS] = bump;
++    Address::create_program_address(&all, program_id).map_err(|_| VaultError::InvalidEscapePolicy.into())
++}
+diff --git a/programs/pq-wallet/src/instructions/initialize.rs b/programs/pq-wallet/src/instructions/initialize.rs
+index 30822cd..beb449e 100644
+--- a/programs/pq-wallet/src/instructions/initialize.rs
++++ b/programs/pq-wallet/src/instructions/initialize.rs
+@@ -2,7 +2,8 @@
+ //!
+ //! Accounts:
+ //! 0. `[signer, writable]` payer (any account, pays rent only)
+-//! 1. `[writable]`         state PDA(["pq-state", root || pub_seed])
++//! 1. `[writable]`         state PDA(["pq-state", root || pub_seed]) (two id
++//!                         seeds in the n = 24 build)
+ //! 2. `[]`                 system program
+ //!
+ //! Initialization needs no PQ signature: the vault id *is* the first root,
+@@ -21,17 +22,18 @@
+ 
+ use crate::{
+     error::VaultError,
++    pda_seeds, signer_seeds,
+     state::{self, VaultState, STATE_LEN},
+     STATE_SEED, WALLET_SEED,
+ };
+ use pinocchio::{
+-    cpi::{Seed, Signer},
++    cpi::Signer,
+     error::ProgramError,
+     sysvars::{rent::Rent, Sysvar},
+     AccountView, Address, ProgramResult,
+ };
+ use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
+-use pq_xmss::{vault_id, Hash, N};
++use pq_xmss::{vault_id, Hash, N, VAULT_ID_BYTES};
+ 
+ pub fn process(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> ProgramResult {
+     let [payer, state_acc, system_program, ..] = accounts else {
+@@ -50,18 +52,21 @@ pub fn process(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> P
+     let pub_seed: Hash = args[N..].try_into().unwrap();
+     let id = vault_id(&root, &pub_seed);
+ 
+-    let (state_pda, state_bump) = Address::find_program_address(&[STATE_SEED, &id], program_id);
++    if root == [0u8; N] {
++        return Err(VaultError::InvalidRotation.into());
++    }
++    let (state_pda, state_bump) = Address::find_program_address(&pda_seeds(STATE_SEED, &id), program_id);
+     if state_acc.address() != &state_pda {
+         return Err(VaultError::InvalidPda.into());
+     }
+-    let (_, wallet_bump) = Address::find_program_address(&[WALLET_SEED, &id], program_id);
++    let (_, wallet_bump) = Address::find_program_address(&pda_seeds(WALLET_SEED, &id), program_id);
+ 
+     if state_acc.owned_by(program_id) {
+         return Err(VaultError::AlreadyInitialized.into());
+     }
+ 
+     let bump = [state_bump];
+-    let seeds = [Seed::from(STATE_SEED), Seed::from(&id), Seed::from(&bump)];
++    let seeds = signer_seeds(STATE_SEED, &id, &bump);
+     let signer = Signer::from(&seeds);
+     let rent = Rent::get()?.try_minimum_balance(STATE_LEN)?;
+ 
+@@ -89,12 +94,13 @@ pub fn process(program_id: &Address, accounts: &[AccountView], args: &[u8]) -> P
+     data[state::OFF_VERSION] = state::VERSION;
+     data[state::OFF_STATE_BUMP] = state_bump;
+     data[state::OFF_WALLET_BUMP] = wallet_bump;
+-    data[state::OFF_VAULT_ID..state::OFF_VAULT_ID + 32].copy_from_slice(&id);
++    data[state::OFF_VAULT_ID..state::OFF_VAULT_ID + VAULT_ID_BYTES].copy_from_slice(&id);
+     let mut st = VaultState(&mut data);
+     st.set_epoch(0);
+     st.set_spent(0);
+     st.set_actions(0);
+     st.set_tree(&root, &pub_seed);
+     st.set_guardian(&state::NO_GUARDIAN);
++    st.set_escape_after(0);
+     Ok(())
+ }
+diff --git a/programs/pq-wallet/src/instructions/mod.rs b/programs/pq-wallet/src/instructions/mod.rs
+index af4c31a..8789732 100644
+--- a/programs/pq-wallet/src/instructions/mod.rs
++++ b/programs/pq-wallet/src/instructions/mod.rs
+@@ -1,36 +1,47 @@
+ //! Instruction handlers plus the shared post-quantum authorization step.
+ //!
+-//! Every PQ-authorized instruction starts with the same 684-byte header:
++//! Every PQ-authorized instruction starts with the same header
++//! (`AUTH_HEADER_LEN`: 684 bytes at n = 16, 1,404 bytes at n = 24):
+ //!
+-//! | Offset | Size | Field        |
+-//! |--------|------|--------------|
+-//! | 0      | 4    | leaf (u32)   |
+-//! | 4      | 8    | expiry_slot (u64, 0 = never expires) |
+-//! | 12     | 16   | message randomizer R                 |
+-//! | 28     | 560  | WOTS+ signature (35 x 16 bytes)      |
+-//! | 588    | 96   | Merkle authentication path (6 x 16)  |
++//! | Offset | Size   | Field                                     |
++//! |--------|--------|-------------------------------------------|
++//! | 0      | 4      | leaf (u32)                                |
++//! | 4      | 8      | expiry_slot (u64; 0 only for ConfirmRotation and RevokeLeaves) |
++//! | 12     | n      | message randomizer R                      |
++//! | 12+n   | 35n/51n| WOTS+ signature                           |
++//! | ...    | 6n     | Merkle authentication path                |
+ //!
+ //! followed by action-specific arguments.
+ 
++pub mod confirm_rotation;
+ pub mod execute;
++pub mod guardian_escape;
+ pub mod initialize;
++pub mod revoke_leaves;
+ pub mod rotate_root;
++pub mod set_escape_delay;
+ pub mod set_guardian;
+ pub mod transfer_sol;
+ pub mod transfer_token;
+ 
+ use crate::{
+     error::VaultError,
+-    state::{VaultState, DISCRIMINATOR, NO_GUARDIAN, OFF_DISC, OFF_VERSION, STATE_LEN, VERSION},
+-    tag, WALLET_SEED,
++    pda_seeds, policy,
++    state::{
++        VaultState, DISCRIMINATOR, MIN_VERSION, NO_GUARDIAN, OFF_DISC, OFF_VERSION, STATE_LEN, VERSION,
++    },
++    signer_seeds, tag, WALLET_SEED,
+ };
+ use pinocchio::{
++    cpi::Signer,
+     error::ProgramError,
+-    sysvars::{clock::Clock, Sysvar},
+-    AccountView, Address,
++    sysvars::{clock::Clock, rent::Rent, Sysvar},
++    AccountView, Address, ProgramResult,
+ };
++use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
+ use pq_xmss::{
+-    genesis_pub_seed, message_digest, verify, Hash, TreeCtx, AUTH_PATH_BYTES, LEAVES, RANDOMIZER_BYTES, SIG_BYTES,
++    genesis_pub_seed, message_digest, verify, Hash, TreeCtx, AUTH_PATH_BYTES, RANDOMIZER_BYTES, SIG_BYTES,
++    VAULT_ID_BYTES,
+ };
+ 
+ pub const AUTH_HEADER_LEN: usize = 4 + 8 + RANDOMIZER_BYTES + SIG_BYTES + AUTH_PATH_BYTES;
+@@ -46,9 +57,9 @@ pub struct AuthHeader<'a> {
+ /// Split instruction data into the PQ authorization header and the
+ /// remaining action arguments.
+ #[inline(always)]
+-pub fn split_auth(data: &[u8]) -> Result<(AuthHeader<'_>, &[u8]), ProgramError> {
++pub fn split_auth(data: &[u8]) -> Result<(AuthHeader<'_>, &[u8]), VaultError> {
+     if data.len() < AUTH_HEADER_LEN {
+-        return Err(VaultError::InvalidInstruction.into());
++        return Err(VaultError::InvalidInstruction);
+     }
+     let (head, args) = data.split_at(AUTH_HEADER_LEN);
+     let leaf = u32::from_le_bytes(head[0..4].try_into().unwrap());
+@@ -60,9 +71,18 @@ pub fn split_auth(data: &[u8]) -> Result<(AuthHeader<'_>, &[u8]), ProgramError>
+     Ok((AuthHeader { leaf, expiry_slot, randomizer, sig, auth_path }, args))
+ }
+ 
++/// Which tree a signature is checked against.
++pub enum Tree {
++    /// The installed tree: the bitmask is checked and the leaf is burned.
++    Current,
++    /// A staged tree (`ConfirmRotation`): fresh, so no bitmask applies; the
++    /// caller installs it and burns the leaf in the new bitmask.
++    Pending { root: Hash, pub_seed: Hash, epoch: u32 },
++}
++
+ /// Result of a successful authorization: what is needed to sign as the wallet.
+ pub struct Authorized {
+-    pub vault_id: [u8; 32],
++    pub vault_id: [u8; VAULT_ID_BYTES],
+     pub wallet_bump: u8,
+     /// The wallet PDA, derived from the state (and bound into the digest).
+     pub wallet: Address,
+@@ -77,14 +97,42 @@ pub fn has_signer(accounts: &[AccountView], key: &[u8; 32]) -> bool {
+     accounts.iter().any(|a| a.is_signer() && a.address().as_array() == key)
+ }
+ 
++/// Check the state account and return its version. Rejects foreign owners,
++/// read-only accounts, wrong sizes and discriminators, and versions this
++/// program cannot read (`UnsupportedStateVersion`, e.g. protocol v1 state,
++/// whose tree hashes are incompatible).
++#[inline(always)]
++pub fn check_state(program_id: &Address, state: &AccountView, data: &[u8]) -> Result<(), VaultError> {
++    if !state.owned_by(program_id) || !state.is_writable() {
++        return Err(VaultError::InvalidStateAccount);
++    }
++    if data.len() != STATE_LEN || data[OFF_DISC] != DISCRIMINATOR {
++        return Err(VaultError::InvalidStateAccount);
++    }
++    if data[OFF_VERSION] < MIN_VERSION || data[OFF_VERSION] > VERSION {
++        return Err(VaultError::UnsupportedStateVersion);
++    }
++    Ok(())
++}
++
++/// Derive the wallet PDA from a vault id and its stored canonical bump.
++#[inline(always)]
++pub fn wallet_address(program_id: &Address, vault_id: &[u8; VAULT_ID_BYTES], bump: u8) -> Address {
++    Address::derive_address(&pda_seeds(WALLET_SEED, vault_id), Some(bump), program_id)
++}
++
+ /// Verify a Merkle-Winternitz signature over the action, enforce the
+ /// optional Ed25519 guardian, and burn the leaf.
+ ///
+-/// Checks, in order: state account ownership and layout, leaf range, the
+-/// rotation-reserved leaf, expiry, the spent-leaf bitmask (replay
+-/// protection), the guardian co-signature (hybrid mode), and finally the
+-/// signature itself. The leaf is marked spent before any CPI runs
+-/// (checks-effects-interactions).
++/// Checks, in order: leaf range and the rotation-reserved leaf, expiry,
++/// state account ownership, layout and version, the spent-leaf bitmask
++/// (replay protection, current tree only), the guardian co-signature
++/// (hybrid mode; `GuardianEscape` is exempt), and finally the signature
++/// itself. For the current tree the leaf is marked spent before any CPI runs
++/// (checks-effects-interactions). A v2 state is relabeled v3 on its first
++/// authorized action (lazy migration, same layout). A guardian co-signature
++/// cancels a pending guardian escape (in any version).
++#[allow(clippy::too_many_arguments)]
+ pub fn authorize(
+     program_id: &Address,
+     accounts: &[AccountView],
+@@ -92,44 +140,41 @@ pub fn authorize(
+     action_tag: u8,
+     auth: &AuthHeader,
+     body: &[&[u8]],
++    tree: Tree,
+ ) -> Result<Authorized, ProgramError> {
+-    if !state.owned_by(program_id) || !state.is_writable() {
+-        return Err(VaultError::InvalidStateAccount.into());
+-    }
+     let leaf = auth.leaf;
+-    if leaf as usize >= LEAVES {
+-        return Err(VaultError::InvalidLeafIndex.into());
+-    }
+-    if leaf as usize == LEAVES - 1 && action_tag != tag::ROTATE_ROOT {
+-        return Err(VaultError::ReservedLeaf.into());
+-    }
+-    if auth.expiry_slot != 0 && Clock::get()?.slot > auth.expiry_slot {
+-        return Err(VaultError::SignatureExpired.into());
+-    }
++    policy::check_leaf(action_tag, leaf)?;
++    let now = if auth.expiry_slot != 0 { Clock::get()?.slot } else { 0 };
++    policy::check_expiry(action_tag, leaf, auth.expiry_slot, || now)?;
+ 
+     let state_key = *state.address();
+     let mut state_view = *state;
+     let mut data = state_view.try_borrow_mut()?;
+-    if data.len() != STATE_LEN || data[OFF_DISC] != DISCRIMINATOR || data[OFF_VERSION] != VERSION {
+-        return Err(VaultError::InvalidStateAccount.into());
+-    }
++    check_state(program_id, state, &data)?;
+     let mut st = VaultState(&mut data);
+ 
+-    let bit = 1u64 << leaf;
+     let spent = st.spent();
+-    if spent & bit != 0 {
+-        return Err(VaultError::LeafAlreadySpent.into());
++    if let Tree::Current = tree {
++        policy::check_unspent(spent, leaf)?;
+     }
+ 
+     let guardian = st.guardian();
+-    if guardian != NO_GUARDIAN && !has_signer(accounts, &guardian) {
+-        return Err(VaultError::GuardianSignatureMissing.into());
++    if guardian != NO_GUARDIAN && action_tag != tag::GUARDIAN_ESCAPE {
++        if !has_signer(accounts, &guardian) {
++            return Err(VaultError::GuardianSignatureMissing.into());
++        }
++        if st.escape_after() != 0 {
++            st.set_escape_after(0);
++        }
+     }
+ 
+     let vault_id = st.vault_id();
+     let wallet_bump = st.wallet_bump();
+-    let wallet = Address::derive_address(&[WALLET_SEED, &vault_id], Some(wallet_bump), program_id);
+-    let epoch = st.epoch();
++    let wallet = wallet_address(program_id, &vault_id, wallet_bump);
++    let (root, pub_seed, epoch) = match tree {
++        Tree::Current => (st.root(), st.pub_seed(), st.epoch()),
++        Tree::Pending { root, pub_seed, epoch } => (root, pub_seed, epoch),
++    };
+ 
+     let digest = message_digest(
+         auth.randomizer,
+@@ -144,17 +189,54 @@ pub fn authorize(
+     )
+     .ok_or(VaultError::InvalidInstruction)?;
+ 
+-    let pub_seed = st.pub_seed();
+     let ctx = TreeCtx::new(program_id.as_array(), &genesis_pub_seed(&vault_id), &pub_seed, epoch);
+-    if !verify(&st.root(), &ctx, leaf, &digest, auth.sig, auth.auth_path) {
++    if !verify(&root, &ctx, leaf, &digest, auth.sig, auth.auth_path) {
+         return Err(VaultError::InvalidSignature.into());
+     }
+ 
+-    st.set_spent(spent | bit);
++    if let Tree::Current = tree {
++        st.set_spent(policy::spend(spent, leaf));
++    }
+     st.set_actions(st.actions().saturating_add(1));
++    if st.version() < VERSION {
++        st.set_version(VERSION);
++    }
+     Ok(Authorized { vault_id, wallet_bump, wallet })
+ }
+ 
++/// Create the program-owned PDA `[prefix, vault id]` with `space` bytes,
++/// funded by the wallet PDA (used for the pending rotation and the escape
++/// policy). A pre-funded address (anyone can send lamports to it) is topped
++/// up, allocated and assigned instead of failing, so a griefer cannot block
++/// the instruction.
++pub fn create_owned_pda(
++    program_id: &Address,
++    account: &AccountView,
++    wallet: &AccountView,
++    ok: &Authorized,
++    prefix: &[u8],
++    bump: u8,
++    space: usize,
++) -> ProgramResult {
++    let rent = Rent::get()?.try_minimum_balance(space)?;
++    let wallet_bump = [ok.wallet_bump];
++    let wallet_seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &wallet_bump);
++    let pda_bump = [bump];
++    let pda_seeds = signer_seeds(prefix, &ok.vault_id, &pda_bump);
++    let pda_signer = Signer::from(&pda_seeds);
++    if account.lamports() == 0 {
++        CreateAccount { from: wallet, to: account, lamports: rent, space: space as u64, owner: program_id }
++            .invoke_signed(&[Signer::from(&wallet_seeds), pda_signer])
++    } else {
++        let top_up = rent.saturating_sub(account.lamports());
++        if top_up > 0 {
++            Transfer { from: wallet, to: account, lamports: top_up }.invoke_signed(&[Signer::from(&wallet_seeds)])?;
++        }
++        Allocate { account, space: space as u64 }.invoke_signed(&[pda_signer.clone()])?;
++        Assign { account, owner: program_id }.invoke_signed(&[pda_signer])
++    }
++}
++
+ /// Check that `wallet` is the wallet PDA derived during authorization (the
+ /// bump was validated as canonical at initialization).
+ #[inline(always)]
+diff --git a/programs/pq-wallet/src/instructions/revoke_leaves.rs b/programs/pq-wallet/src/instructions/revoke_leaves.rs
+new file mode 100644
+index 0000000..5cec63e
+--- /dev/null
++++ b/programs/pq-wallet/src/instructions/revoke_leaves.rs
+@@ -0,0 +1,44 @@
++//! `RevokeLeaves { auth, mask: u64 }`: burn one-time keys whose signatures
++//! became public without landing (protocol v3, gap 9).
++//!
++//! Accounts:
++//! 0. `[writable]` state PDA
++//! *. optional trailing accounts: the guardian as signer (hybrid mode)
++//!
++//! Signed body: `mask (u64 le)`.
++//!
++//! A transaction that fails on chain rolls back its spent bit, but its PQ
++//! signature stays public. Until v3 only the client could stop that leaf
++//! from being reused or the leaked intent from landing later. `RevokeLeaves`
++//! sets every bit of `mask` (and the signing leaf's bit) in the current
++//! tree, so a leaked signature can never land and the leaf can never be
++//! signed again, on any device. The rotation leaf cannot be revoked
++//! (`InvalidRevocation`), so every tree keeps a path to a successor.
++//! Expiry 0 is allowed: a revocation only removes capability.
++
++use super::{authorize, split_auth, Tree};
++use crate::{emit, error::VaultError, policy, state::VaultState, tag};
++use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
++
++pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
++    let [state, ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (auth, args) = split_auth(data)?;
++    if args.len() != 8 {
++        return Err(VaultError::InvalidInstruction.into());
++    }
++    let mask = u64::from_le_bytes(args.try_into().unwrap());
++    policy::check_revocation(mask)?;
++
++    let body: [&[u8]; 1] = [args];
++    authorize(program_id, accounts, state, tag::REVOKE_LEAVES, &auth, &body, Tree::Current)?;
++
++    let mut state_view = *state;
++    let mut data = state_view.try_borrow_mut()?;
++    let mut st = VaultState(&mut data);
++    let spent = st.spent();
++    st.set_spent(policy::revoke(spent, auth.leaf, mask));
++    emit(&[b"pq:leaves-revoked", &mask.to_le_bytes()]);
++    Ok(())
++}
+diff --git a/programs/pq-wallet/src/instructions/rotate_root.rs b/programs/pq-wallet/src/instructions/rotate_root.rs
+index 5d752ec..9e426a6 100644
+--- a/programs/pq-wallet/src/instructions/rotate_root.rs
++++ b/programs/pq-wallet/src/instructions/rotate_root.rs
+@@ -1,41 +1,101 @@
+-//! `RotateRoot { auth, new_root: [u8; 16], new_pub_seed: [u8; 16] }`
++//! `RotateRoot { auth, new_root: [u8; n], new_pub_seed: [u8; n] }`: stage
++//! the next tree (protocol v3, step 1 of 2).
+ //!
+ //! Accounts:
+ //! 0. `[writable]` state PDA
+-//! 1.. optional: the guardian as signer (hybrid mode)
++//! 1. `[writable]` pending PDA(["pq-pending", vault_id])
++//! 2. `[writable]` wallet PDA (pays the pending account's rent, refunded on
++//!    confirmation)
++//! 3. `[]`         system program
++//! *. optional trailing accounts: the guardian as signer (hybrid mode)
+ //!
+-//! Signed body: `new_root || new_pub_seed`.
++//! Signed body: `new_root || new_pub_seed` (unchanged from v2).
+ //!
+-//! Moves the vault to a fresh 64-leaf tree. The wallet address (derived from
+-//! the original vault id) does not change, so funds, token accounts and any
+-//! authority the wallet holds stay where they are. Leaf 63 of every tree can
+-//! only be spent by `RotateRoot`, so a tree can never be exhausted without a
+-//! successor.
++//! Stale stages (protocol v4). A stage signature that never landed stays
++//! landable until its expiry. In protocol v3 the last stage to land replaced
++//! the pending one, and a stage on leaf 63 (which cannot be revoked) had no
++//! expiry, so a leaked, unlanded leaf-63 stage could replace a rotation the
++//! owner had staged at any later time in that epoch. In v4:
++//! * a leaf-63 stage keeps expiry 0, so it is the same bytes on every device
++//!   and every retry (one message per one-time key), but it may only create
++//!   a pending rotation, never replace one, unless leaf 63 is the last
++//!   unspent leaf (`policy::may_replace_pending`, invariant I7);
++//! * a stage on any other leaf needs an expiry and may replace a pending
++//!   rotation (that is how a wrong stage is corrected); a leaked one can be
++//!   revoked, and expires.
++//! Staging never installs anything: only `ConfirmRotation`, signed by the
++//! staged tree, does. Every confirmed rotation moves the epoch, which
++//! invalidates every stage signature of the previous tree.
++//!
++//! The signature comes from the current tree, usually its reserved leaf 63.
++//! The new tree is only *staged*: the current tree stays installed and keeps
++//! signing until `ConfirmRotation` proves, with a signature from the staged
++//! tree, that the owner can sign under it (SR-11). A wrong root therefore
++//! never locks the wallet: the owner restages from a spare leaf (the SDK
++//! keeps leaves 61 and 62 for this), which overwrites the pending tree.
++//!
++//! Leaf 63 of every tree can only be spent by `RotateRoot`, so a tree can
++//! never be exhausted without a successor.
+ 
+-use super::{authorize, split_auth};
+-use crate::{error::VaultError, state::VaultState, tag};
++use super::{authorize, check_state, check_wallet, create_owned_pda, split_auth, Tree};
++use crate::{
++    emit,
++    error::VaultError,
++    pda_seeds, policy,
++    state::{Pending, VaultState, PENDING_LEN},
++    tag, PENDING_SEED,
++};
+ use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
+ use pq_xmss::{Hash, N};
+ 
+ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+-    let [state, ..] = accounts else {
++    let [state, pending, wallet, system_program, ..] = accounts else {
+         return Err(ProgramError::NotEnoughAccountKeys);
+     };
+     let (auth, args) = split_auth(data)?;
+     if args.len() != 2 * N {
+         return Err(VaultError::InvalidInstruction.into());
+     }
+-    let body: [&[u8]; 1] = [args];
+-    authorize(program_id, accounts, state, tag::ROTATE_ROOT, &auth, &body)?;
+-
++    if system_program.address() != &pinocchio_system::ID {
++        return Err(VaultError::InvalidProgram.into());
++    }
+     let new_root: Hash = args[..N].try_into().unwrap();
+     let new_pub_seed: Hash = args[N..].try_into().unwrap();
+-    let mut state_view = *state;
+-    let mut data = state_view.try_borrow_mut()?;
+-    let mut st = VaultState(&mut data);
+-    let epoch = st.epoch().checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?;
+-    st.set_epoch(epoch);
+-    st.set_spent(0);
+-    st.set_tree(&new_root, &new_pub_seed);
++    if new_root == [0u8; N] {
++        return Err(VaultError::InvalidRotation.into());
++    }
++
++    let body: [&[u8]; 1] = [args];
++    let ok = authorize(program_id, accounts, state, tag::ROTATE_ROOT, &auth, &body, Tree::Current)?;
++    check_wallet(wallet, &ok)?;
++
++    let (next_epoch, spent_after) = {
++        let mut state_view = *state;
++        let mut data = state_view.try_borrow_mut()?;
++        check_state(program_id, state, &data)?;
++        let st = VaultState(&mut data);
++        if st.root() == new_root && st.pub_seed() == new_pub_seed {
++            return Err(VaultError::InvalidRotation.into());
++        }
++        (st.epoch().checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?, st.spent())
++    };
++
++    let (pending_pda, bump) = Address::find_program_address(&pda_seeds(PENDING_SEED, &ok.vault_id), program_id);
++    if pending.address() != &pending_pda || !pending.is_writable() {
++        return Err(VaultError::InvalidPendingRotation.into());
++    }
++    if !pending.owned_by(program_id) {
++        create_owned_pda(program_id, pending, wallet, &ok, PENDING_SEED, bump, PENDING_LEN)?;
++    } else if pending.data_len() != PENDING_LEN {
++        return Err(VaultError::InvalidPendingRotation.into());
++    } else if !policy::may_replace_pending(auth.leaf, spent_after) {
++        return Err(VaultError::RotationAlreadyPending.into());
++    }
++
++    let mut pending_view = *pending;
++    let mut pdata = pending_view.try_borrow_mut()?;
++    Pending { bump, next_epoch, root: new_root, pub_seed: new_pub_seed }.write(&mut pdata);
++    emit(&[b"pq:rotation-staged", &next_epoch.to_le_bytes(), &new_root]);
+     Ok(())
+ }
++
+diff --git a/programs/pq-wallet/src/instructions/set_escape_delay.rs b/programs/pq-wallet/src/instructions/set_escape_delay.rs
+new file mode 100644
+index 0000000..f6065fc
+--- /dev/null
++++ b/programs/pq-wallet/src/instructions/set_escape_delay.rs
+@@ -0,0 +1,94 @@
++//! `SetEscapeDelay { auth, delay_secs: u64 }`: opt into the guardian escape
++//! with a per-wallet delay, change the delay, or turn the escape off
++//! (protocol v4, closes the "PQ seed plus 7 unnoticed days" gap of v3).
++//!
++//! Accounts:
++//! 0. `[writable]` state PDA
++//! 1. `[writable]` escape-policy PDA(["pq-escape", vault_id])
++//! 2. `[writable]` wallet PDA (pays the policy account's rent; receives it
++//!    back when the escape is turned off)
++//! 3. `[]`         system program
++//! *. the guardian as signer (required: `authorize` enforces it)
++//!
++//! Signed body: `delay_secs (u64 le)`.
++//!
++//! In protocol v3 every hybrid wallet could drop its guardian with the PQ key
++//! alone after 7 days. In v4 the escape exists only if the owner and the
++//! guardian chose it together: this instruction needs the PQ signature and
++//! the guardian's co-signature, and it records the guardian it was made with,
++//! so a later `SetGuardian` to another guardian leaves the escape off until
++//! the new guardian opts in. `delay_secs` is 0 (off: the policy account is
++//! closed) or between 1 day and 365 days. Any running escape timer is
++//! cancelled, because the guardian co-signs.
++
++use super::{authorize, check_state, check_wallet, create_owned_pda, split_auth, Tree};
++use crate::{
++    emit,
++    error::VaultError,
++    pda_seeds, policy,
++    state::{EscapePolicy, ESCAPE_POLICY_LEN, NO_GUARDIAN, OFF_GUARDIAN},
++    tag, ESCAPE_SEED,
++};
++use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
++
++pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
++    let [state, escape, wallet, system_program, ..] = accounts else {
++        return Err(ProgramError::NotEnoughAccountKeys);
++    };
++    let (auth, args) = split_auth(data)?;
++    if args.len() != 8 {
++        return Err(VaultError::InvalidInstruction.into());
++    }
++    let delay_secs = u64::from_le_bytes(args.try_into().unwrap());
++    policy::check_escape_delay(delay_secs)?;
++    if system_program.address() != &pinocchio_system::ID {
++        return Err(VaultError::InvalidProgram.into());
++    }
++
++    let guardian = {
++        let mut state_view = *state;
++        let data = state_view.try_borrow_mut()?;
++        check_state(program_id, state, &data)?;
++        let mut copy = [0u8; 32];
++        copy.copy_from_slice(&data[OFF_GUARDIAN..OFF_GUARDIAN + 32]);
++        copy
++    };
++    if guardian == NO_GUARDIAN {
++        return Err(VaultError::NoGuardian.into());
++    }
++
++    let body: [&[u8]; 1] = [args];
++    let ok = authorize(program_id, accounts, state, tag::SET_ESCAPE_DELAY, &auth, &body, Tree::Current)?;
++    check_wallet(wallet, &ok)?;
++
++    let (escape_pda, bump) = Address::find_program_address(&pda_seeds(ESCAPE_SEED, &ok.vault_id), program_id);
++    if escape.address() != &escape_pda || !escape.is_writable() {
++        return Err(VaultError::InvalidEscapePolicy.into());
++    }
++
++    if delay_secs == 0 {
++        if escape.owned_by(program_id) {
++            let mut escape_view = *escape;
++            let mut wallet_view = *wallet;
++            let refund = escape_view.lamports();
++            wallet_view
++                .set_lamports(wallet_view.lamports().checked_add(refund).ok_or(ProgramError::ArithmeticOverflow)?);
++            escape_view.set_lamports(0);
++            escape_view.close()?;
++        }
++    } else {
++        if !escape.owned_by(program_id) {
++            create_owned_pda(program_id, escape, wallet, &ok, ESCAPE_SEED, bump, ESCAPE_POLICY_LEN)?;
++        } else if escape.data_len() != ESCAPE_POLICY_LEN {
++            return Err(VaultError::InvalidEscapePolicy.into());
++        }
++        let mut escape_view = *escape;
++        let mut edata = escape_view.try_borrow_mut()?;
++        EscapePolicy { bump, delay_secs, guardian }.write(&mut edata);
++    }
++
++    // A running escape timer was already cleared by `authorize`, because the
++    // guardian co-signed this instruction.
++    emit(&[b"pq:escape-delay-set", &delay_secs.to_le_bytes(), &guardian]);
++    Ok(())
++}
+diff --git a/programs/pq-wallet/src/instructions/set_guardian.rs b/programs/pq-wallet/src/instructions/set_guardian.rs
+index 4590938..0d4072c 100644
+--- a/programs/pq-wallet/src/instructions/set_guardian.rs
++++ b/programs/pq-wallet/src/instructions/set_guardian.rs
+@@ -15,10 +15,13 @@
+ //!
+ //! The guardian may be any account that can sign: an institution's Ed25519
+ //! key, a hardware-backed key, or a multisig PDA that invokes this program
+-//! through CPI with `invoke_signed`.
++//! through CPI with `invoke_signed` (for example a Squads v4 vault, tested in
++//! `tests/integration/tests/squads.rs`). Any successful `SetGuardian` clears
++//! a pending `GuardianEscape` timer.
+ 
+-use super::{authorize, has_signer, split_auth};
++use super::{authorize, has_signer, split_auth, Tree};
+ use crate::{
++    emit,
+     error::VaultError,
+     state::{VaultState, NO_GUARDIAN},
+     tag,
+@@ -35,7 +38,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
+     }
+     let new_guardian: [u8; 32] = args.try_into().unwrap();
+     let body: [&[u8]; 1] = [args];
+-    let ok = authorize(program_id, accounts, state, tag::SET_GUARDIAN, &auth, &body)?;
++    let ok = authorize(program_id, accounts, state, tag::SET_GUARDIAN, &auth, &body, Tree::Current)?;
+ 
+     if new_guardian != NO_GUARDIAN {
+         // The wallet PDA can only sign through this program (and self-CPI is
+@@ -54,6 +57,11 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
+ 
+     let mut state_view = *state;
+     let mut data = state_view.try_borrow_mut()?;
+-    VaultState(&mut data).set_guardian(&new_guardian);
++    let mut st = VaultState(&mut data);
++    st.set_guardian(&new_guardian);
++    // A guardian change (or removal) by owner and guardian together ends any
++    // pending escape.
++    st.set_escape_after(0);
++    emit(&[b"pq:guardian-set", &new_guardian]);
+     Ok(())
+ }
+diff --git a/programs/pq-wallet/src/instructions/transfer_sol.rs b/programs/pq-wallet/src/instructions/transfer_sol.rs
+index 9777ded..5364922 100644
+--- a/programs/pq-wallet/src/instructions/transfer_sol.rs
++++ b/programs/pq-wallet/src/instructions/transfer_sol.rs
+@@ -9,13 +9,9 @@
+ //!
+ //! Signed body: `destination (32) || lamports (u64 le)`.
+ 
+-use super::{authorize, check_wallet, split_auth};
+-use crate::{error::VaultError, tag, WALLET_SEED};
+-use pinocchio::{
+-    cpi::{Seed, Signer},
+-    error::ProgramError,
+-    AccountView, Address, ProgramResult,
+-};
++use super::{authorize, check_wallet, split_auth, Tree};
++use crate::{error::VaultError, signer_seeds, tag, WALLET_SEED};
++use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
+ use pinocchio_system::instructions::Transfer;
+ 
+ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+@@ -32,10 +28,10 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
+     let lamports = u64::from_le_bytes(args.try_into().unwrap());
+ 
+     let body: [&[u8]; 2] = [destination.address().as_array(), args];
+-    let ok = authorize(program_id, accounts, state, tag::TRANSFER_SOL, &auth, &body)?;
++    let ok = authorize(program_id, accounts, state, tag::TRANSFER_SOL, &auth, &body, Tree::Current)?;
+     check_wallet(wallet, &ok)?;
+ 
+     let bump = [ok.wallet_bump];
+-    let seeds = [Seed::from(WALLET_SEED), Seed::from(&ok.vault_id), Seed::from(&bump)];
++    let seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &bump);
+     Transfer { from: wallet, to: destination, lamports }.invoke_signed(&[Signer::from(&seeds)])
+ }
+diff --git a/programs/pq-wallet/src/instructions/transfer_token.rs b/programs/pq-wallet/src/instructions/transfer_token.rs
+index f831f24..95c6ea6 100644
+--- a/programs/pq-wallet/src/instructions/transfer_token.rs
++++ b/programs/pq-wallet/src/instructions/transfer_token.rs
+@@ -1,4 +1,4 @@
+-//! `TransferToken { auth, amount: u64, decimals: u8 }`
++//! `TransferToken { auth, amount: u64, decimals: u8, [n_extra: u8, flags: [u8; n_extra]] }`
+ //!
+ //! Accounts:
+ //! 0. `[writable]` state PDA
+@@ -7,54 +7,132 @@
+ //! 3. `[]`         mint
+ //! 4. `[writable]` destination token account
+ //! 5. `[]`         token program (SPL Token or Token-2022)
++//! 6.. `n_extra` transfer-hook accounts (Token-2022 `TransferHook` mints): the
++//!     hook program, its validation account and every extra account it lists,
++//!     in the order `TransferChecked` expects them
+ //! *. optional trailing accounts: the guardian as signer (hybrid mode)
+ //!
++//! `flags[i]`: bit 0 = writable. No other bit may be set: hook accounts are
++//! never signers.
++//!
+ //! Signed body:
+-//! `token_program || source || mint || destination || amount (u64 le) || decimals (u8)`.
++//! `token_program || source || mint || destination || args || extra_pubkey_0 || ... `
++//! where `args = amount (u64 le) || decimals (u8) [|| n_extra || flags]`.
++//! Without hook accounts the body is byte-identical to protocol v2.
+ //!
+ //! Uses `TransferChecked`, so the mint and its decimals are enforced by the
+-//! token program as well as by the signature.
++//! token program as well as by the signature. Every hook account and its
++//! writability is signed, so a relayer cannot redirect the hook.
+ 
+-use super::{authorize, check_wallet, split_auth};
+-use crate::{error::VaultError, tag, WALLET_SEED};
++use super::{authorize, check_wallet, split_auth, Tree};
++use crate::{error::VaultError, signer_seeds, tag, WALLET_SEED};
++use core::{mem::MaybeUninit, slice::from_raw_parts};
+ use pinocchio::{
+-    cpi::{Seed, Signer},
++    cpi::{invoke_signed_with_bounds, Signer},
+     error::ProgramError,
++    instruction::{InstructionAccount, InstructionView},
+     AccountView, Address, ProgramResult,
+ };
+-use pinocchio_token::{instructions::TransferChecked, TokenInterface, TokenProgram};
++use pinocchio_token::{TokenInterface, TokenProgram};
++
++/// Maximum number of transfer-hook accounts.
++pub const MAX_HOOK_ACCOUNTS: usize = 8;
++const FLAG_WRITABLE: u8 = 0b01;
++/// `TransferChecked` instruction discriminator (SPL Token and Token-2022).
++const TRANSFER_CHECKED: u8 = 12;
++
++/// Parsed `TransferToken` arguments.
++pub struct TokenArgs<'a> {
++    pub amount: u64,
++    pub decimals: u8,
++    pub hook_flags: &'a [u8],
++}
++
++/// Parse `amount || decimals [|| n_extra || flags]` with an exact fit.
++pub fn parse_args(args: &[u8]) -> Result<TokenArgs<'_>, VaultError> {
++    if args.len() < 9 {
++        return Err(VaultError::InvalidInstruction);
++    }
++    let amount = u64::from_le_bytes(args[..8].try_into().unwrap());
++    let decimals = args[8];
++    let hook_flags: &[u8] = match args.len() {
++        9 => &[],
++        _ => {
++            let n = args[9] as usize;
++            if n == 0 {
++                return Err(VaultError::InvalidInstruction);
++            }
++            if n > MAX_HOOK_ACCOUNTS {
++                return Err(VaultError::TooManyHookAccounts);
++            }
++            if args.len() != 10 + n {
++                return Err(VaultError::InvalidInstruction);
++            }
++            &args[10..]
++        }
++    };
++    if hook_flags.iter().any(|f| f & !FLAG_WRITABLE != 0) {
++        return Err(VaultError::InvalidAccountFlags);
++    }
++    Ok(TokenArgs { amount, decimals, hook_flags })
++}
+ 
+ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
+-    let [state, wallet, source, mint, destination, token_program, ..] = accounts else {
++    let [state, wallet, source, mint, destination, token_program, rest @ ..] = accounts else {
+         return Err(ProgramError::NotEnoughAccountKeys);
+     };
+     let (auth, args) = split_auth(data)?;
+-    if args.len() != 9 {
+-        return Err(VaultError::InvalidInstruction.into());
++    let parsed = parse_args(args)?;
++    let n = parsed.hook_flags.len();
++    if rest.len() < n {
++        return Err(ProgramError::NotEnoughAccountKeys);
+     }
++    let hooks = &rest[..n];
+     TokenProgram::verify(token_program.address()).map_err(|_| VaultError::InvalidProgram)?;
+-    let amount = u64::from_le_bytes(args[..8].try_into().unwrap());
+-    let decimals = args[8];
+ 
+-    let body: [&[u8]; 5] = [
+-        token_program.address().as_array(),
+-        source.address().as_array(),
+-        mint.address().as_array(),
+-        destination.address().as_array(),
+-        args,
+-    ];
+-    let ok = authorize(program_id, accounts, state, tag::TRANSFER_TOKEN, &auth, &body)?;
++    let mut body: [&[u8]; 5 + MAX_HOOK_ACCOUNTS] = [&[]; 5 + MAX_HOOK_ACCOUNTS];
++    body[0] = token_program.address().as_array();
++    body[1] = source.address().as_array();
++    body[2] = mint.address().as_array();
++    body[3] = destination.address().as_array();
++    body[4] = args;
++    for (i, h) in hooks.iter().enumerate() {
++        body[5 + i] = h.address().as_array();
++    }
++    let ok = authorize(program_id, accounts, state, tag::TRANSFER_TOKEN, &auth, &body[..5 + n], Tree::Current)?;
+     check_wallet(wallet, &ok)?;
+ 
++    let mut ix_data = [0u8; 10];
++    ix_data[0] = TRANSFER_CHECKED;
++    ix_data[1..9].copy_from_slice(&parsed.amount.to_le_bytes());
++    ix_data[9] = parsed.decimals;
++
++    const MAX: usize = 4 + MAX_HOOK_ACCOUNTS;
++    let mut metas = [const { MaybeUninit::<InstructionAccount>::uninit() }; MAX];
++    metas[0].write(InstructionAccount::writable(source.address()));
++    metas[1].write(InstructionAccount::readonly(mint.address()));
++    metas[2].write(InstructionAccount::writable(destination.address()));
++    metas[3].write(InstructionAccount::readonly_signer(wallet.address()));
++    let mut views: [AccountView; MAX] = [*source; MAX];
++    views[1] = *mint;
++    views[2] = *destination;
++    views[3] = *wallet;
++    for i in 0..n {
++        metas[4 + i].write(InstructionAccount::new(
++            hooks[i].address(),
++            parsed.hook_flags[i] & FLAG_WRITABLE != 0,
++            false,
++        ));
++        views[4 + i] = hooks[i];
++    }
++    let ix = InstructionView {
++        program_id: token_program.address(),
++        data: &ix_data,
++        // SAFETY: the first `4 + n` entries were initialized above.
++        accounts: unsafe { from_raw_parts(metas.as_ptr() as *const InstructionAccount, 4 + n) },
++    };
++
+     let bump = [ok.wallet_bump];
+-    let seeds = [Seed::from(WALLET_SEED), Seed::from(&ok.vault_id), Seed::from(&bump)];
+-    TransferChecked::<&AccountView>::new(
+-        source,
+-        mint,
+-        destination,
+-        wallet,
+-        amount,
+-        decimals,
+-    )
+-    .invoke_signed_with_program(&[Signer::from(&seeds)], token_program.address())
++    let seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &bump);
++    invoke_signed_with_bounds::<MAX, AccountView>(&ix, &views[..4 + n], &[Signer::from(&seeds)])
+ }
+diff --git a/programs/pq-wallet/src/lib.rs b/programs/pq-wallet/src/lib.rs
+index 32ed202..435d853 100644
+--- a/programs/pq-wallet/src/lib.rs
++++ b/programs/pq-wallet/src/lib.rs
+@@ -1,35 +1,55 @@
+-//! # Solana PQ Wallet
++//! # Solana PQ Wallet (protocol v4)
+ //!
+ //! A persistent post-quantum smart wallet. Funds live in a system-owned
+ //! "wallet" PDA whose address never changes. Every outgoing action (SOL
+-//! transfer, SPL token transfer, arbitrary CPI, key rotation) must carry a
++//! transfer, SPL token transfer, arbitrary CPI, key management) must carry a
+ //! Merkle-Winternitz (WOTS+ / XMSS-style) signature that the program verifies
+ //! with the `sol_sha256` syscall. No Ed25519 key has any authority over the
+ //! vault: the transaction fee payer can be any account, including a relayer.
+ //!
+ //! Accounts:
+-//! * `state`  = PDA(["pq-state",  vault_id]), program-owned, 128 bytes.
+-//! * `wallet` = PDA(["pq-wallet", vault_id]), system-owned, holds SOL, owns
++//! * `state`   = PDA(["pq-state",   vault_id]), program-owned (128 B at n = 16).
++//! * `wallet`  = PDA(["pq-wallet",  vault_id]), system-owned, holds SOL, owns
+ //!   token accounts and signs every CPI.
++//! * `pending` = PDA(["pq-pending", vault_id]), program-owned, exists only
++//!   between `RotateRoot` and `ConfirmRotation`.
++//! * `escape`  = PDA(["pq-escape",  vault_id]), program-owned, exists only
++//!   while the owner and the guardian have opted into `GuardianEscape`.
+ //!
+ //! `vault_id = root_0 || pub_seed_0` (the first tree). After a rotation the
+-//! tree changes but `vault_id`, and therefore both addresses, stay the same.
++//! tree changes but `vault_id`, and therefore every address, stays the same.
++//! With n = 24 the 48-byte id is passed as two 24-byte seeds, because a PDA
++//! seed is at most 32 bytes.
+ //!
+ //! Instruction tags:
+-//! * `0` Initialize      (no PQ signature: binds the vault to its first root)
+-//! * `1` TransferSol     (PQ-authorized)
+-//! * `2` TransferToken   (PQ-authorized, SPL Token and Token-2022)
+-//! * `3` Execute         (PQ-authorized arbitrary CPI signed by the wallet)
+-//! * `4` RotateRoot      (PQ-authorized move to a fresh 64-leaf tree)
+-//! * `5` SetGuardian     (PQ-authorized enable / change / disable hybrid mode)
++//! * `0` Initialize       (no PQ signature: binds the vault to its first root)
++//! * `1` TransferSol      (PQ-authorized)
++//! * `2` TransferToken    (PQ-authorized, SPL Token and Token-2022, transfer hooks)
++//! * `3` Execute          (PQ-authorized arbitrary CPI signed by the wallet)
++//! * `4` RotateRoot       (PQ-authorized: stage the next tree)
++//! * `5` SetGuardian      (PQ-authorized enable / change / disable hybrid mode)
++//! * `6` RevokeLeaves     (PQ-authorized: burn leaves whose signatures leaked)
++//! * `7` ConfirmRotation  (signed by a leaf of the staged tree: proof of possession)
++//! * `8` GuardianEscape   (PQ-only, timelocked removal of a lost guardian;
++//!                         opt-in since v4)
++//! * `9` SetEscapeDelay   (PQ-authorized and guardian co-signed: opt into the
++//!                         escape with a per-wallet delay, change it, or turn
++//!                         it off; protocol v4)
+ 
+-#![no_std]
++// `no_std` on chain. Host builds (property tests, fuzzing) use std so the
++// crate links without a panic handler; use them with `--features no-entrypoint`.
++#![cfg_attr(target_os = "solana", no_std)]
++// Style-only lints. Rewriting the flagged doc lists or `&[signer.clone()]`
++// would not change behavior but would change the audited ELF hash.
++#![allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items, clippy::cloned_ref_to_slice_refs)]
+ 
+ pub mod error;
+ pub mod instructions;
++pub mod policy;
+ pub mod state;
+ 
+-use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
++use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
++use pq_xmss::VAULT_ID_BYTES;
+ 
+ #[cfg(not(feature = "no-entrypoint"))]
+ mod entrypoint {
+@@ -44,6 +64,10 @@ mod entrypoint {
+ pub const STATE_SEED: &[u8] = b"pq-state";
+ /// Seed prefix of the system-owned wallet PDA (the persistent address).
+ pub const WALLET_SEED: &[u8] = b"pq-wallet";
++/// Seed prefix of the program-owned pending-rotation PDA.
++pub const PENDING_SEED: &[u8] = b"pq-pending";
++/// Seed prefix of the program-owned escape-policy PDA (protocol v4).
++pub const ESCAPE_SEED: &[u8] = b"pq-escape";
+ 
+ pub mod tag {
+     pub const INITIALIZE: u8 = 0;
+@@ -52,6 +76,71 @@ pub mod tag {
+     pub const EXECUTE: u8 = 3;
+     pub const ROTATE_ROOT: u8 = 4;
+     pub const SET_GUARDIAN: u8 = 5;
++    pub const REVOKE_LEAVES: u8 = 6;
++    pub const CONFIRM_ROTATION: u8 = 7;
++    pub const GUARDIAN_ESCAPE: u8 = 8;
++    pub const SET_ESCAPE_DELAY: u8 = 9;
++}
++
++/// Number of PDA seeds a vault id occupies.
++#[cfg(not(feature = "n24"))]
++pub const ID_SEEDS: usize = 1;
++#[cfg(feature = "n24")]
++pub const ID_SEEDS: usize = 2;
++
++/// The vault id as PDA seeds (one 32-byte seed, or two 24-byte seeds).
++#[inline(always)]
++pub fn id_seeds(id: &[u8; VAULT_ID_BYTES]) -> [&[u8]; ID_SEEDS] {
++    #[cfg(not(feature = "n24"))]
++    {
++        [id.as_slice()]
++    }
++    #[cfg(feature = "n24")]
++    {
++        let (a, b) = id.split_at(pq_xmss::N);
++        [a, b]
++    }
++}
++
++/// `[prefix, id seeds..., bump]` for `invoke_signed`.
++#[inline(always)]
++pub fn signer_seeds<'a>(prefix: &'a [u8], id: &'a [u8; VAULT_ID_BYTES], bump: &'a [u8; 1]) -> [Seed<'a>; 2 + ID_SEEDS] {
++    let s = id_seeds(id);
++    #[cfg(not(feature = "n24"))]
++    {
++        [Seed::from(prefix), Seed::from(s[0]), Seed::from(bump)]
++    }
++    #[cfg(feature = "n24")]
++    {
++        [Seed::from(prefix), Seed::from(s[0]), Seed::from(s[1]), Seed::from(bump)]
++    }
++}
++
++/// `[prefix, id seeds...]` for address derivation.
++#[inline(always)]
++pub fn pda_seeds<'a>(prefix: &'a [u8], id: &'a [u8; VAULT_ID_BYTES]) -> [&'a [u8]; 1 + ID_SEEDS] {
++    let s = id_seeds(id);
++    #[cfg(not(feature = "n24"))]
++    {
++        [prefix, s[0]]
++    }
++    #[cfg(feature = "n24")]
++    {
++        [prefix, s[0], s[1]]
++    }
++}
++
++/// Emit a structured event with `sol_log_data` (SR-47) so indexers and
++/// monitors can follow key-management transitions.
++#[inline(always)]
++pub fn emit(fields: &[&[u8]]) {
++    #[cfg(target_os = "solana")]
++    // SAFETY: `&[&[u8]]` has the (ptr, len) slice layout the syscall reads.
++    unsafe {
++        solana_define_syscall::definitions::sol_log_data(fields.as_ptr() as *const u8, fields.len() as u64);
++    }
++    #[cfg(not(target_os = "solana"))]
++    let _ = fields;
+ }
+ 
+ #[inline(never)]
+@@ -69,6 +158,10 @@ pub fn process_instruction(
+         tag::EXECUTE => instructions::execute::process(program_id, accounts, rest),
+         tag::ROTATE_ROOT => instructions::rotate_root::process(program_id, accounts, rest),
+         tag::SET_GUARDIAN => instructions::set_guardian::process(program_id, accounts, rest),
++        tag::REVOKE_LEAVES => instructions::revoke_leaves::process(program_id, accounts, rest),
++        tag::CONFIRM_ROTATION => instructions::confirm_rotation::process(program_id, accounts, rest),
++        tag::GUARDIAN_ESCAPE => instructions::guardian_escape::process(program_id, accounts, rest),
++        tag::SET_ESCAPE_DELAY => instructions::set_escape_delay::process(program_id, accounts, rest),
+         _ => Err(ProgramError::InvalidInstructionData),
+     }
+ }
+diff --git a/programs/pq-wallet/src/policy.rs b/programs/pq-wallet/src/policy.rs
+new file mode 100644
+index 0000000..cc9a2ed
+--- /dev/null
++++ b/programs/pq-wallet/src/policy.rs
+@@ -0,0 +1,254 @@
++//! Pure authorization policy: every rule about leaves, expiry, revocation,
++//! rotation and the guardian escape hatch, with no account access.
++//!
++//! The instruction handlers call these functions and only then touch
++//! accounts, so the property tests (`tests/policy_props.rs`) and the fuzz
++//! targets (`fuzz/`) exercise exactly the logic that runs on chain.
++//!
++//! Invariants enforced here (checked by property tests):
++//! * I1. Within one tree, a spent bit only ever goes from 0 to 1.
++//! * I2. A leaf whose bit is set never authorizes again in the same tree.
++//! * I3. Leaf 63 is spent only by `RotateRoot`, and revocation can never set
++//!   it, so every tree keeps a path to a successor tree.
++//! * I4. Rotation (`ConfirmRotation`) is the only reset of the bitmask, and
++//!   the new bitmask has exactly the confirming leaf set.
++//! * I5. Every action carries a nonzero expiry no further than
++//!   `MAX_EXPIRY_HORIZON_SLOTS` ahead of the slot it lands in, except
++//!   `ConfirmRotation`, `RevokeLeaves` and a `RotateRoot` signed by leaf 63
++//!   (protocol v4: a `RotateRoot` on any other leaf needs one).
++//! * I7. A `RotateRoot` signed by leaf 63 never replaces a pending rotation,
++//!   unless leaf 63 is the last unspent leaf of the tree (so I3 still holds).
++//!   A leaked leaf-63 stage, which cannot be revoked and has no expiry, can
++//!   therefore never overwrite a rotation the owner staged.
++//! * I6. A guardian escape is possible only on a wallet whose owner and
++//!   guardian opted in with `SetEscapeDelay` for the current guardian, and it
++//!   completes no earlier than that delay, in seconds of the cluster clock,
++//!   after it started.
++
++use crate::{error::VaultError, tag};
++use pq_xmss::LEAVES;
++
++/// The leaf only `RotateRoot` may spend.
++pub const ROTATION_LEAF: u32 = (LEAVES - 1) as u32;
++/// Bit of the rotation leaf in the spent bitmask.
++pub const ROTATION_BIT: u64 = 1u64 << ROTATION_LEAF;
++
++/// Longest validity window an intent may request, in slots
++/// (7 days at 400 ms per slot). Bounds SR-10: an unlanded intent can no
++/// longer stay valid forever.
++pub const MAX_EXPIRY_HORIZON_SLOTS: u64 = 1_512_000;
++
++/// Shortest guardian-escape delay a wallet may opt into, in seconds (1 day).
++/// Shorter delays leave a guardian no realistic time to notice and cancel.
++pub const MIN_ESCAPE_DELAY_SECS: u64 = 86_400;
++/// Longest guardian-escape delay, in seconds (365 days).
++pub const MAX_ESCAPE_DELAY_SECS: u64 = 31_536_000;
++
++/// Actions that may be signed without an expiry (protocol v4).
++///
++/// * `RevokeLeaves` only removes capability: landing it late burns leaves.
++/// * `ConfirmRotation` can only install the tree that is staged right now,
++///   over the current root it names, under the next epoch. Once it or any
++///   other confirmation lands, it can never verify again.
++/// * `RotateRoot` on leaf 63: without an expiry its digest depends only on
++///   the seed, the tree and the leaf, so every retry on every device signs
++///   byte-identical bytes and leaf 63 never carries two messages. It cannot
++///   replace a pending rotation (I7), so landing it late can at most stage
++///   the tree it names when nothing is staged.
++///
++/// A `RotateRoot` on any other leaf needs an expiry since v4: it may replace
++/// a pending rotation (that is how a wrong stage is corrected), so a leaked,
++/// unlanded one must stop being landable; it can also be revoked.
++#[inline(always)]
++pub const fn allows_no_expiry(action_tag: u8, leaf: u32) -> bool {
++    match action_tag {
++        tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES => true,
++        tag::ROTATE_ROOT => leaf == ROTATION_LEAF,
++        _ => false,
++    }
++}
++
++/// I7: whether a `RotateRoot` signed by `leaf` may replace an existing
++/// pending rotation. `spent_after` is the bitmask with `leaf` already burned.
++#[inline(always)]
++pub const fn may_replace_pending(leaf: u32, spent_after: u64) -> bool {
++    leaf != ROTATION_LEAF || spent_after == u64::MAX
++}
++
++/// Leaf range and the rotation reserve (I3).
++#[inline(always)]
++pub fn check_leaf(action_tag: u8, leaf: u32) -> Result<(), VaultError> {
++    if leaf as usize >= LEAVES {
++        return Err(VaultError::InvalidLeafIndex);
++    }
++    if leaf == ROTATION_LEAF && action_tag != tag::ROTATE_ROOT {
++        return Err(VaultError::ReservedLeaf);
++    }
++    Ok(())
++}
++
++/// Expiry rules (I5). `now` is only read when `expiry != 0`, so callers can
++/// pass a lazily read clock.
++#[inline(always)]
++pub fn check_expiry(action_tag: u8, leaf: u32, expiry: u64, now: impl FnOnce() -> u64) -> Result<(), VaultError> {
++    if expiry == 0 {
++        return if allows_no_expiry(action_tag, leaf) { Ok(()) } else { Err(VaultError::ExpiryRequired) };
++    }
++    let now = now();
++    if now > expiry {
++        return Err(VaultError::SignatureExpired);
++    }
++    if expiry - now > MAX_EXPIRY_HORIZON_SLOTS {
++        return Err(VaultError::ExpiryTooFar);
++    }
++    Ok(())
++}
++
++/// Replay check against the current tree's bitmask (I2).
++#[inline(always)]
++pub fn check_unspent(spent: u64, leaf: u32) -> Result<(), VaultError> {
++    if spent & (1u64 << leaf) != 0 {
++        return Err(VaultError::LeafAlreadySpent);
++    }
++    Ok(())
++}
++
++/// Bitmask after `leaf` signs an action in the current tree (I1).
++#[inline(always)]
++pub const fn spend(spent: u64, leaf: u32) -> u64 {
++    spent | (1u64 << leaf)
++}
++
++/// Validate a revocation mask (I3): nonzero, and never the rotation leaf.
++#[inline(always)]
++pub fn check_revocation(mask: u64) -> Result<(), VaultError> {
++    if mask == 0 || mask & ROTATION_BIT != 0 {
++        return Err(VaultError::InvalidRevocation);
++    }
++    Ok(())
++}
++
++/// Bitmask after a revocation signed by `leaf` (I1, I3).
++#[inline(always)]
++pub const fn revoke(spent: u64, leaf: u32, mask: u64) -> u64 {
++    spend(spent, leaf) | mask
++}
++
++/// Bitmask of a tree that was just confirmed by `leaf` (I4).
++#[inline(always)]
++pub const fn confirmed_bitmask(leaf: u32) -> u64 {
++    1u64 << leaf
++}
++
++/// Validate an escape delay for `SetEscapeDelay` (I6): 0 turns the escape
++/// off; anything else must lie in `[MIN_ESCAPE_DELAY_SECS, MAX_ESCAPE_DELAY_SECS]`.
++#[inline(always)]
++pub fn check_escape_delay(delay_secs: u64) -> Result<(), VaultError> {
++    if delay_secs == 0 || (MIN_ESCAPE_DELAY_SECS..=MAX_ESCAPE_DELAY_SECS).contains(&delay_secs) {
++        Ok(())
++    } else {
++        Err(VaultError::InvalidEscapeDelay)
++    }
++}
++
++/// What a `GuardianEscape` instruction does.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum EscapeStep {
++    /// Start the timer: the escape completes at this unix time or later.
++    Start { ready_at: u64 },
++    /// The delay has passed: remove the guardian.
++    Complete,
++}
++
++/// Guardian escape hatch (I6). `delay_secs` is the wallet's opted-in delay
++/// (`None`: no valid opt-in for the current guardian). A PQ-only signature
++/// starts a timer, a second one after the delay removes the guardian. Any
++/// action co-signed by the guardian in the meantime cancels the timer.
++/// `now` is the cluster's unix timestamp in seconds; a negative clock is
++/// refused rather than wrapped.
++#[inline(always)]
++pub fn escape_step(
++    guardian_set: bool,
++    delay_secs: Option<u64>,
++    escape_after: u64,
++    now: i64,
++) -> Result<EscapeStep, VaultError> {
++    if !guardian_set {
++        return Err(VaultError::NoGuardian);
++    }
++    let delay = match delay_secs {
++        Some(d) if (MIN_ESCAPE_DELAY_SECS..=MAX_ESCAPE_DELAY_SECS).contains(&d) => d,
++        _ => return Err(VaultError::EscapeDisabled),
++    };
++    let now = u64::try_from(now).map_err(|_| VaultError::EscapeNotReady)?;
++    if escape_after == 0 {
++        let ready_at = now.checked_add(delay).ok_or(VaultError::InvalidInstruction)?;
++        return Ok(EscapeStep::Start { ready_at });
++    }
++    if now >= escape_after {
++        Ok(EscapeStep::Complete)
++    } else {
++        Err(VaultError::EscapeNotReady)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn expiry_rules() {
++        const L: u32 = 5;
++        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 0, || 5), Err(VaultError::ExpiryRequired));
++        assert_eq!(check_expiry(tag::ROTATE_ROOT, ROTATION_LEAF, 0, || unreachable!()), Ok(()));
++        assert_eq!(check_expiry(tag::ROTATE_ROOT, 62, 0, || 5), Err(VaultError::ExpiryRequired));
++        assert_eq!(check_expiry(tag::SET_ESCAPE_DELAY, L, 0, || 5), Err(VaultError::ExpiryRequired));
++        assert_eq!(check_expiry(tag::CONFIRM_ROTATION, L, 0, || unreachable!()), Ok(()));
++        assert_eq!(check_expiry(tag::REVOKE_LEAVES, L, 0, || unreachable!()), Ok(()));
++        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 10, || 11), Err(VaultError::SignatureExpired));
++        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 10, || 10), Ok(()));
++        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, u64::MAX, || 10), Err(VaultError::ExpiryTooFar));
++        assert_eq!(check_expiry(tag::TRANSFER_SOL, L, 10 + MAX_EXPIRY_HORIZON_SLOTS, || 10), Ok(()));
++        assert_eq!(
++            check_expiry(tag::TRANSFER_SOL, L, 11 + MAX_EXPIRY_HORIZON_SLOTS, || 10),
++            Err(VaultError::ExpiryTooFar)
++        );
++    }
++
++    #[test]
++    fn leaf_63_replaces_a_pending_rotation_only_as_the_last_leaf() {
++        assert!(may_replace_pending(62, 1 << 62));
++        assert!(!may_replace_pending(ROTATION_LEAF, ROTATION_BIT));
++        assert!(!may_replace_pending(ROTATION_LEAF, u64::MAX ^ 1));
++        assert!(may_replace_pending(ROTATION_LEAF, u64::MAX));
++    }
++
++    #[test]
++    fn revocation_never_touches_the_rotation_leaf() {
++        assert_eq!(check_revocation(0), Err(VaultError::InvalidRevocation));
++        assert_eq!(check_revocation(ROTATION_BIT), Err(VaultError::InvalidRevocation));
++        assert_eq!(check_revocation(ROTATION_BIT | 1), Err(VaultError::InvalidRevocation));
++        assert_eq!(check_revocation(!ROTATION_BIT), Ok(()));
++    }
++
++    #[test]
++    fn escape_timer() {
++        const D: Option<u64> = Some(MIN_ESCAPE_DELAY_SECS);
++        assert_eq!(escape_step(false, D, 0, 1), Err(VaultError::NoGuardian));
++        assert_eq!(escape_step(true, None, 0, 1), Err(VaultError::EscapeDisabled));
++        assert_eq!(escape_step(true, Some(60), 0, 1), Err(VaultError::EscapeDisabled));
++        assert_eq!(escape_step(true, D, 0, 100), Ok(EscapeStep::Start { ready_at: 100 + MIN_ESCAPE_DELAY_SECS }));
++        assert_eq!(escape_step(true, D, 500, 499), Err(VaultError::EscapeNotReady));
++        assert_eq!(escape_step(true, D, 500, 500), Ok(EscapeStep::Complete));
++        assert_eq!(escape_step(true, D, 0, -1), Err(VaultError::EscapeNotReady));
++    }
++
++    #[test]
++    fn escape_delay_bounds() {
++        assert_eq!(check_escape_delay(0), Ok(()));
++        assert_eq!(check_escape_delay(MIN_ESCAPE_DELAY_SECS - 1), Err(VaultError::InvalidEscapeDelay));
++        assert_eq!(check_escape_delay(MIN_ESCAPE_DELAY_SECS), Ok(()));
++        assert_eq!(check_escape_delay(MAX_ESCAPE_DELAY_SECS), Ok(()));
++        assert_eq!(check_escape_delay(MAX_ESCAPE_DELAY_SECS + 1), Err(VaultError::InvalidEscapeDelay));
++    }
++}
+diff --git a/programs/pq-wallet/src/state.rs b/programs/pq-wallet/src/state.rs
+index ce7cf73..4f16076 100644
+--- a/programs/pq-wallet/src/state.rs
++++ b/programs/pq-wallet/src/state.rs
+@@ -1,25 +1,69 @@
+-//! Wallet state account layout (128 bytes, little-endian, no padding).
++//! Wallet state account layout (little-endian, no padding). With n = 16 it
++//! is 128 bytes and byte-compatible with protocol v2:
+ //!
+-//! | Offset | Size | Field         | Notes                                    |
+-//! |--------|------|---------------|------------------------------------------|
+-//! | 0      | 1    | discriminator | `0x50` ('P')                             |
+-//! | 1      | 1    | version       | `2`                                      |
+-//! | 2      | 1    | state_bump    | canonical bump of the state PDA          |
+-//! | 3      | 1    | wallet_bump   | canonical bump of the wallet PDA         |
+-//! | 4      | 4    | epoch         | tree generation, +1 on every rotation    |
+-//! | 8      | 8    | spent         | bit `i` set = leaf `i` already used      |
+-//! | 16     | 8    | actions       | total PQ-authorized actions executed     |
+-//! | 24     | 32   | vault_id      | `root_0 || pub_seed_0`, PDA seed         |
+-//! | 56     | 16   | root          | current Merkle root                      |
+-//! | 72     | 16   | pub_seed      | current public seed                      |
+-//! | 88     | 32   | guardian      | Ed25519 co-signer, all-zero = PQ only    |
+-//! | 120    | 8    | reserved      | zero                                     |
+-
+-use pq_xmss::{Hash, N};
++//! | Offset (n=16) | Size | Field         | Notes                                    |
++//! |---------------|------|---------------|------------------------------------------|
++//! | 0             | 1    | discriminator | `0x50` ('P')                             |
++//! | 1             | 1    | version       | `4` (`2` and `3` are read, relabeled lazily) |
++//! | 2             | 1    | state_bump    | canonical bump of the state PDA          |
++//! | 3             | 1    | wallet_bump   | canonical bump of the wallet PDA         |
++//! | 4             | 4    | epoch         | tree generation, +1 on every rotation    |
++//! | 8             | 8    | spent         | bit `i` set = leaf `i` used or revoked   |
++//! | 16            | 8    | actions       | total PQ-authorized actions executed     |
++//! | 24            | 2n   | vault_id      | `root_0 || pub_seed_0`, PDA seed(s)      |
++//! | 24+2n         | n    | root          | current Merkle root                      |
++//! | 24+3n         | n    | pub_seed      | current public seed                      |
++//! | 24+4n         | 32   | guardian      | Ed25519 co-signer, all-zero = PQ only    |
++//! | 56+4n         | 8    | escape_after  | guardian-escape ready time, 0 = none     |
++//!
++//! `escape_after` occupies the 8 bytes that protocol v2 reserved (and kept
++//! zero), so a v2 state is a valid v3 and v4 state: this is the version
++//! dispatch that closes SR-26. Its unit changed in v4: v3 stored a slot, v4
++//! stores a unix timestamp in seconds. A value written under v3 is therefore
++//! never read as a v4 timer ([`VaultState::escape_ready_at`] returns 0 while
++//! the version byte is below 4). It is cleared by the next guardian co-signed
++//! action, which every action but `GuardianEscape` is on a hybrid wallet, or
++//! overwritten when `GuardianEscape` starts a v4 timer, so a v3 timer never
++//! completes under v4 rules. Layout changes add
++//! separate accounts, as the pending rotation and the escape policy below do.
++//!
++//! Escape policy, PDA(["pq-escape", vault_id]), program-owned (protocol v4,
++//! exists only while the owner and guardian have opted into the escape):
++//!
++//! | Offset | Size | Field                                         |
++//! |--------|------|-----------------------------------------------|
++//! | 0      | 1    | `0x45`                                        |
++//! | 1      | 1    | version `1`                                   |
++//! | 2      | 1    | bump                                          |
++//! | 3      | 5    | zero                                          |
++//! | 8      | 8    | delay in seconds                              |
++//! | 16     | 32   | guardian the opt-in was made with             |
++//!
++//! Pending rotation, PDA(["pq-pending", vault_id]), program-owned:
++//!
++//! | Offset | Size | Field         |
++//! |--------|------|---------------|
++//! | 0      | 1    | `0x52`        |
++//! | 1      | 1    | version `1`   |
++//! | 2      | 1    | bump          |
++//! | 3      | 1    | zero          |
++//! | 4      | 4    | next epoch    |
++//! | 8      | n    | next root     |
++//! | 8+n    | n    | next pub_seed |
++
++use pq_xmss::{Hash, N, VAULT_ID_BYTES};
+ 
+ pub const DISCRIMINATOR: u8 = 0x50;
+-pub const VERSION: u8 = 2;
+-pub const STATE_LEN: usize = 128;
++/// Version written by this program.
++pub const VERSION: u8 = 4;
++/// First version whose `escape_after` is a unix timestamp (v3 stored a slot).
++pub const ESCAPE_TIMESTAMP_VERSION: u8 = 4;
++/// Oldest layout this program reads. v2 and v3 share one layout at n = 16;
++/// the n = 24 build has no v2 predecessor.
++#[cfg(not(feature = "n24"))]
++pub const MIN_VERSION: u8 = 2;
++#[cfg(feature = "n24")]
++pub const MIN_VERSION: u8 = 3;
+ 
+ pub const OFF_DISC: usize = 0;
+ pub const OFF_VERSION: usize = 1;
+@@ -29,9 +73,31 @@ pub const OFF_EPOCH: usize = 4;
+ pub const OFF_SPENT: usize = 8;
+ pub const OFF_ACTIONS: usize = 16;
+ pub const OFF_VAULT_ID: usize = 24;
+-pub const OFF_ROOT: usize = 56;
+-pub const OFF_PUB_SEED: usize = 72;
+-pub const OFF_GUARDIAN: usize = 88;
++pub const OFF_ROOT: usize = OFF_VAULT_ID + VAULT_ID_BYTES;
++pub const OFF_PUB_SEED: usize = OFF_ROOT + N;
++pub const OFF_GUARDIAN: usize = OFF_PUB_SEED + N;
++pub const OFF_ESCAPE: usize = OFF_GUARDIAN + 32;
++pub const STATE_LEN: usize = OFF_ESCAPE + 8;
++
++const _: () = {
++    #[cfg(not(feature = "n24"))]
++    assert!(STATE_LEN == 128, "n = 16 state must keep the 128-byte v2 layout");
++};
++
++pub const PENDING_DISCRIMINATOR: u8 = 0x52;
++pub const PENDING_VERSION: u8 = 1;
++pub const PENDING_OFF_BUMP: usize = 2;
++pub const PENDING_OFF_EPOCH: usize = 4;
++pub const PENDING_OFF_ROOT: usize = 8;
++pub const PENDING_OFF_PUB_SEED: usize = PENDING_OFF_ROOT + N;
++pub const PENDING_LEN: usize = PENDING_OFF_PUB_SEED + N;
++
++pub const ESCAPE_DISCRIMINATOR: u8 = 0x45;
++pub const ESCAPE_POLICY_VERSION: u8 = 1;
++pub const ESCAPE_OFF_BUMP: usize = 2;
++pub const ESCAPE_OFF_DELAY: usize = 8;
++pub const ESCAPE_OFF_GUARDIAN: usize = 16;
++pub const ESCAPE_POLICY_LEN: usize = ESCAPE_OFF_GUARDIAN + 32;
+ 
+ /// Guardian value meaning "no classical co-signer".
+ pub const NO_GUARDIAN: [u8; 32] = [0u8; 32];
+@@ -39,12 +105,25 @@ pub const NO_GUARDIAN: [u8; 32] = [0u8; 32];
+ /// Zero-copy view over the raw state bytes.
+ pub struct VaultState<'a>(pub &'a mut [u8]);
+ 
++#[inline(always)]
++fn read_u64(b: &[u8], at: usize) -> u64 {
++    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
++}
++
+ impl VaultState<'_> {
+     #[inline(always)]
+     pub fn wallet_bump(&self) -> u8 {
+         self.0[OFF_WALLET_BUMP]
+     }
+     #[inline(always)]
++    pub fn version(&self) -> u8 {
++        self.0[OFF_VERSION]
++    }
++    #[inline(always)]
++    pub fn set_version(&mut self, v: u8) {
++        self.0[OFF_VERSION] = v;
++    }
++    #[inline(always)]
+     pub fn epoch(&self) -> u32 {
+         u32::from_le_bytes(self.0[OFF_EPOCH..OFF_EPOCH + 4].try_into().unwrap())
+     }
+@@ -54,7 +133,7 @@ impl VaultState<'_> {
+     }
+     #[inline(always)]
+     pub fn spent(&self) -> u64 {
+-        u64::from_le_bytes(self.0[OFF_SPENT..OFF_SPENT + 8].try_into().unwrap())
++        read_u64(self.0, OFF_SPENT)
+     }
+     #[inline(always)]
+     pub fn set_spent(&mut self, v: u64) {
+@@ -62,15 +141,15 @@ impl VaultState<'_> {
+     }
+     #[inline(always)]
+     pub fn actions(&self) -> u64 {
+-        u64::from_le_bytes(self.0[OFF_ACTIONS..OFF_ACTIONS + 8].try_into().unwrap())
++        read_u64(self.0, OFF_ACTIONS)
+     }
+     #[inline(always)]
+     pub fn set_actions(&mut self, v: u64) {
+         self.0[OFF_ACTIONS..OFF_ACTIONS + 8].copy_from_slice(&v.to_le_bytes());
+     }
+     #[inline(always)]
+-    pub fn vault_id(&self) -> [u8; 32] {
+-        self.0[OFF_VAULT_ID..OFF_VAULT_ID + 32].try_into().unwrap()
++    pub fn vault_id(&self) -> [u8; VAULT_ID_BYTES] {
++        self.0[OFF_VAULT_ID..OFF_VAULT_ID + VAULT_ID_BYTES].try_into().unwrap()
+     }
+     #[inline(always)]
+     pub fn root(&self) -> Hash {
+@@ -93,4 +172,85 @@ impl VaultState<'_> {
+     pub fn set_guardian(&mut self, g: &[u8; 32]) {
+         self.0[OFF_GUARDIAN..OFF_GUARDIAN + 32].copy_from_slice(g);
+     }
++    /// Raw `escape_after` field (unit depends on the version, see the module docs).
++    #[inline(always)]
++    pub fn escape_after(&self) -> u64 {
++        read_u64(self.0, OFF_ESCAPE)
++    }
++    /// The escape timer as a v4 unix timestamp: 0 (no timer) when the field
++    /// was written by a v3 program as a slot.
++    #[inline(always)]
++    pub fn escape_ready_at(&self) -> u64 {
++        if self.version() < ESCAPE_TIMESTAMP_VERSION {
++            0
++        } else {
++            self.escape_after()
++        }
++    }
++    #[inline(always)]
++    pub fn set_escape_after(&mut self, slot: u64) {
++        self.0[OFF_ESCAPE..OFF_ESCAPE + 8].copy_from_slice(&slot.to_le_bytes());
++    }
++}
++
++/// Decoded escape policy.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct EscapePolicy {
++    pub bump: u8,
++    pub delay_secs: u64,
++    pub guardian: [u8; 32],
++}
++
++impl EscapePolicy {
++    pub fn read(data: &[u8]) -> Option<Self> {
++        if data.len() != ESCAPE_POLICY_LEN || data[0] != ESCAPE_DISCRIMINATOR || data[1] != ESCAPE_POLICY_VERSION {
++            return None;
++        }
++        Some(Self {
++            bump: data[ESCAPE_OFF_BUMP],
++            delay_secs: read_u64(data, ESCAPE_OFF_DELAY),
++            guardian: data[ESCAPE_OFF_GUARDIAN..ESCAPE_OFF_GUARDIAN + 32].try_into().unwrap(),
++        })
++    }
++
++    pub fn write(&self, data: &mut [u8]) {
++        data[..ESCAPE_OFF_DELAY].fill(0);
++        data[0] = ESCAPE_DISCRIMINATOR;
++        data[1] = ESCAPE_POLICY_VERSION;
++        data[ESCAPE_OFF_BUMP] = self.bump;
++        data[ESCAPE_OFF_DELAY..ESCAPE_OFF_DELAY + 8].copy_from_slice(&self.delay_secs.to_le_bytes());
++        data[ESCAPE_OFF_GUARDIAN..ESCAPE_OFF_GUARDIAN + 32].copy_from_slice(&self.guardian);
++    }
++}
++
++/// Decoded pending rotation.
++pub struct Pending {
++    pub bump: u8,
++    pub next_epoch: u32,
++    pub root: Hash,
++    pub pub_seed: Hash,
++}
++
++impl Pending {
++    pub fn read(data: &[u8]) -> Option<Self> {
++        if data.len() != PENDING_LEN || data[0] != PENDING_DISCRIMINATOR || data[1] != PENDING_VERSION {
++            return None;
++        }
++        Some(Self {
++            bump: data[PENDING_OFF_BUMP],
++            next_epoch: u32::from_le_bytes(data[PENDING_OFF_EPOCH..PENDING_OFF_EPOCH + 4].try_into().unwrap()),
++            root: data[PENDING_OFF_ROOT..PENDING_OFF_ROOT + N].try_into().unwrap(),
++            pub_seed: data[PENDING_OFF_PUB_SEED..PENDING_OFF_PUB_SEED + N].try_into().unwrap(),
++        })
++    }
++
++    pub fn write(&self, data: &mut [u8]) {
++        data[0] = PENDING_DISCRIMINATOR;
++        data[1] = PENDING_VERSION;
++        data[PENDING_OFF_BUMP] = self.bump;
++        data[3] = 0;
++        data[PENDING_OFF_EPOCH..PENDING_OFF_EPOCH + 4].copy_from_slice(&self.next_epoch.to_le_bytes());
++        data[PENDING_OFF_ROOT..PENDING_OFF_ROOT + N].copy_from_slice(&self.root);
++        data[PENDING_OFF_PUB_SEED..PENDING_OFF_PUB_SEED + N].copy_from_slice(&self.pub_seed);
++    }
+ }
