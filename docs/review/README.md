@@ -1,10 +1,10 @@
-# Outside review package: protocol v3 and v4 (v0.3.1 .. v0.5.0-rc.1)
+# Outside review package: protocol v3 and v4 (v0.3.1 .. v0.5.0)
 
 This package is for a reviewer outside the project (second review, item 14). Everything in it was written by the
 project; none of it is an independent assessment. The last structured review (`docs/SECURITY_REVIEW.md`, a Solana
 Audit Skill pass, not a third-party audit) examined commit `921c1ad`; v0.3.1 added only its fixes. **Everything after
 `v0.3.1` has not been reviewed by anyone outside the project.** That is protocol v3 (v0.4.0) and protocol v4 plus the
-HSS/LMS build (v0.5.0-rc.1).
+HSS/LMS build (v0.5.0).
 
 ## Contents
 

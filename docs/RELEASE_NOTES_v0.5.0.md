@@ -1,9 +1,10 @@
-# v0.5.0-rc.1: protocol v4, HSS/LMS build, rehearsed self-governance (release candidate)
+# v0.5.0: protocol v4, HSS/LMS build, rehearsed self-governance, 2-of-3 PQ Squads authority
 
-Branch `release/v0.5.0`. A release candidate. On December 16, 2026, with the operator's approval, the Devnet program
-`PqV5…` was upgraded from the v0.4.0 build (`c6f4c2d5…`) to this release's n = 16 build (`8b1666ce…`, protocol v4)
-by its own PQ + guardian upgrade authority, after a rehearsal on a throwaway copy (see below). Nothing was deployed to
-mainnet; the HSS/LMS and n = 24 builds are not deployed. This release answers a second external review of v0.4.0 and whitepaper 2.1, which found
+On December 16, 2026, with the operator's approval, the Devnet program `PqV5…` was upgraded from the v0.4.0 build
+(`c6f4c2d5…`) to this release's n = 16 build (`8b1666ce…`, protocol v4) by its own PQ + guardian upgrade authority,
+after a rehearsal on a throwaway copy, and its upgrade authority was then handed to the vault of a 2-of-3 Squads v4
+multisig of PQ wallets with a 24-hour time lock (see below). Nothing was deployed to mainnet; the HSS/LMS and n = 24
+builds are not deployed. Released as `v0.5.0` after the release candidate `v0.5.0-rc.1` (never tagged). This release answers a second external review of v0.4.0 and whitepaper 2.1, which found
 claims that outran the evidence and code that outran review. Whitepaper 3.0 (`docs/WHITEPAPER.md`) is generated from
 the committed artifacts and checked in CI; its Appendix B lists what changed and why.
 
@@ -32,16 +33,21 @@ the committed artifacts and checked in CI; its Appendix B lists what changed and
 - Assurance: long fuzz campaign, `cargo-mutants` across the programs (through SBF + LiteSVM) and the crypto crates,
   4,096-sequence model campaigns, a build-guarded hand-written mutation check, and `docs/review/` for an outside
   reviewer. See `docs/assurance/`.
-- Versions: SDK, web and extension `0.5.0-rc.1`. The extension zip in `apps/web/public/downloads` was **not**
-  rebuilt: it was built for protocol v3, and Devnet now runs v4 (the v4 program reads v3 states; the extension has no
-  `SetEscapeDelay`, so its guardian escape is refused until the owner and guardian opt in with a v4 client).
+- Running stage 2 on Devnet found two more defects, fixed before the hand-off: the SDK's v1 default limit on loaded
+  account data (256 KiB) could not load the Squads program (SR-67; now 4 MiB), and the operator scripts tracked
+  leaves only in memory, so a leaf exposed in a failed preflight could have been signed again (SR-68; now a file-backed
+  leaf store next to each seed file).
+- Versions: SDK, web and extension `0.5.0`. The browser extension was rebuilt against the protocol v4 SDK
+  (`apps/web/public/downloads/solana-pq-wallet-extension.zip`, SHA-256 in `SHA256SUMS.txt` next to it); it has no
+  `SetEscapeDelay` screen, so its guardian escape stays off unless owner and guardian opt in with another v4 client.
+- README sections 6, 10 and 11 are generated from the committed artifacts (`scripts/render-readme.mjs`, checked in CI).
 - The SDK and clients use `@solana/web3.js` 1.x; moving to `@solana/kit` is on the roadmap (it also closes SR-20).
 
-## Devnet: what was run, and what still needs the operator's approval
+## Devnet: what was run
 
-Steps 0 to 3 below were run on December 16, 2026 with the operator's approval, from `packages/sdk` (paths adapted to
-where the keys live); step 4 was not run and still needs it. Evidence: `docs/DEVNET.md`,
-`docs/pq-governance-evidence.json` (`upgradeRehearsals`, `lastUpgrade`), `docs/deployment.json`.
+Every step below was run on December 16, 2026 with the operator's approval, from `packages/sdk` (paths adapted to
+where the keys live). Evidence: `docs/DEVNET.md`, `docs/pq-governance-evidence.json` (`upgradeRehearsals`,
+`lastUpgrade`, `stage2`), `docs/self-governance-evidence.json`, `docs/deployment.json`.
 
 | Step | Result |
 |---|---|
@@ -49,7 +55,7 @@ where the keys live); step 4 was not run and still needs it. Evidence: `docs/DEV
 | 1. `rehearse-upgrade` | passed on copy `C7qxB7ig…` (13 transactions, 2 attacks refused, copy closed). A first attempt (copy `CSEa5uwv…`) passed both upgrades, then failed a test transfer from an unfunded governance wallet; the script was fixed, the authority of that copy handed back with PQ + guardian and the copy closed |
 | 2. `upgrade` | `ExtendProgram` +10,240 B: `48S3KV9d…`; PQ + guardian upgrade to `8b1666ce…`: `2o6oU7rtrv2e6mvK4MKAH73o2ek6rU8Z53jpT51Kz83YYja2a87w7fELfqKXwYPFbVLMB3SGGyGqcDsyviMW3142`; ProgramData read back to `8b1666ce…` |
 | 3. `e2e:devnet` | 33 transactions against the v4 build, 6 attacks rejected with the named error, including the opt-in escape section; the relayer also refused a drain attempt off chain |
-| 4. Stage 2 | **not run; needs approval** |
+| 4. Stage 2 | Three PQ member wallets; governance multisig `95QqjuE9…` (2-of-3, time lock 86,400 s, vault `733bFXbP…`); a twin with time lock 0 (vault `9e95mgFb…`) that proposed, approved and executed a harmless SPL Memo signed by its vault; on the governance multisig the same proposal approved 2 of 2 and its execution refused on chain (`TimeLockNotReleased`); then the PQ + guardian hand-off `5fg1m4ACtqKCAis1Gj2RjoJdR24T1b7kj5qFV7qmLvuRhVBQFeWEaHugtNB1TotF5tY5WZgJQ6o4x4TooLhwub5W`. The operator chose to hand off on the twin's evidence instead of waiting 24 hours for the governance multisig's own execution. Proposal 1 of the governance multisig (the Memo) becomes executable 24 hours after its approval |
 
 The commands, as written for the operator's machine:
 
@@ -73,21 +79,30 @@ CONFIRM_UPGRADE=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp \
 # 3. Devnet evidence of the v4 build (run), with the local relay for the relayer section.
 PAYER_KEYPAIR=~/.config/solana/id.json RELAY_URL=http://localhost:3000/api/relay npm run e2e:devnet
 
-# 4. NOT RUN, needs approval. Stage 2: three PQ wallets and a 2-of-3 Squads multisig with a 24-hour time lock,
+# 4. Stage 2 (run). Three PQ wallets and a 2-of-3 Squads multisig with a 24-hour time lock; a time-lock-0 twin that
+#    executes a harmless proposal; the same proposal on the governance multisig, refused inside the time lock;
 #    then the PQ + guardian hand-off of the upgrade authority to its vault.
 #    Note: Squads v4 on Devnet is upgradeable by an Ed25519 key.
-PAYER_KEYPAIR=~/.config/solana/id.json SEEDS_FILE=~/keys/solana-pq-vault/self-governance.json \
+export SEEDS_FILE=~/keys/solana-pq-vault/self-governance.json PAYER_KEYPAIR=~/.config/solana/id.json
 TIME_LOCK_SECONDS=86400 npm run self-governance:devnet -- setup
+TWIN=1 npm run self-governance:devnet -- setup-twin
+TWIN=1 npm run self-governance:devnet -- propose-memo
+TWIN=1 npm run self-governance:devnet -- approve 1
+TWIN=1 npm run self-governance:devnet -- execute 1
+npm run self-governance:devnet -- propose-memo
+npm run self-governance:devnet -- approve 1
+npm run self-governance:devnet -- try-execute 1   # refused: TimeLockNotReleased
 PAYER_KEYPAIR=~/.config/solana/id.json SEEDS_FILE=~/keys/solana-pq-vault/pq-governance.json \
 SQUADS_SEEDS_FILE=~/keys/solana-pq-vault/self-governance.json \
 CONFIRM_SQUADS_HANDOFF=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp \
   npm run pq-governance:devnet -- handoff-to-squads
 ```
 
-After step 4, upgrades go through `self-governance:devnet propose-upgrade` / `approve` / `execute` (24 hours), and
-`propose-upgrade` refuses a build without a passing rehearsal.
+From now on, upgrades go through `self-governance:devnet propose-upgrade` / `approve` / `execute` (24 hours), and
+`propose-upgrade` refuses a build without a passing rehearsal. Then `pq-governance:devnet record-deployment` and
+`npm run devnet:md` update the records.
 
 ## Not done, and why
 
-See whitepaper Section 15.3 and the roadmap (Section 17.1): no stage-2 governance (needs approval), no HSM, no
+See whitepaper Section 15.3 and the roadmap (Section 17.1): the three member seeds are held by one maintainer; no HSM, no
 independent review, no `@solana/kit` migration, no n = 24 TypeScript signer.
