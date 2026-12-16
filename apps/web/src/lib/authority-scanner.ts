@@ -25,13 +25,22 @@ export const SQUADS_V4 = new PublicKey('SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52
 export const SQUADS_V3 = new PublicKey('SMPLecH534NA9acpos4G6x7uf3LWbCAwZQE9e8ZekMu');
 export const SPL_GOVERNANCE = new PublicKey('GovER5Lthms3bLBqWub97yVrMmEogzX7xNjdXpPPCVZw');
 
-export type AuthorityClass = 'single-key' | 'squads-v4' | 'squads-v3' | 'spl-governance' | 'pq-wallet' | 'other-pda' | 'immutable';
+export type AuthorityClass =
+  | 'single-key'
+  | 'squads-v4'
+  | 'squads-v4-pq'
+  | 'squads-v3'
+  | 'spl-governance'
+  | 'pq-wallet'
+  | 'other-pda'
+  | 'immutable';
 export type Exposure = 'critical' | 'high' | 'medium' | 'low' | 'none';
 export type Confidence = 'verified' | 'heuristic' | 'structural';
 
 export const CLASS_LABEL: Record<AuthorityClass, string> = {
   'single-key': 'Single On-Curve Ed25519 Key',
   'squads-v4': 'Squads v4 Vault',
+  'squads-v4-pq': 'Squads v4 Vault of PQ Wallets',
   'squads-v3': 'Squads v3 Vault',
   'spl-governance': 'SPL Governance',
   'pq-wallet': 'PQ Wallet PDA',
@@ -164,6 +173,57 @@ export async function scanProgram(rpc: ScanRpc, programId: PublicKey, cluster: s
 
 type Meta = Pick<ProgramScan, 'loader' | 'programData' | 'lastDeploySlot' | 'programBytes'>;
 
+/** Members, threshold and time lock of a Squads v4 `Multisig` account (null if it is not one). */
+export function parseSquadsV4Multisig(d: Uint8Array): { threshold: number; timeLock: number; members: PublicKey[] } | null {
+  try {
+    const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    const threshold = v.getUint16(72, true);
+    const timeLock = v.getUint32(74, true);
+    let o = 94; // after create_key, config_authority, threshold, time_lock, transaction_index, stale_transaction_index
+    o += d[o] === 1 ? 33 : 1; // rent_collector: Option<Pubkey>
+    o += 1; // bump
+    const n = v.getUint32(o, true);
+    o += 4;
+    if (n === 0 || n > 65_535 || o + 33 * n > d.length) return null;
+    const members: PublicKey[] = [];
+    for (let i = 0; i < n; i++, o += 33) members.push(new PublicKey(d.subarray(o, o + 32)));
+    return { threshold, timeLock, members };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when every member of Squads v4 multisig `ms` re-derives as a Solana PQ
+ * Wallet PDA from the state accounts' stored seeds (verified, not inferred).
+ */
+async function squadsMembersArePq(rpc: ScanRpc, ms: PublicKey, evidence: string[]): Promise<boolean> {
+  if (!rpc.pqWalletSeeds) return false;
+  const [acc] = await rpc.getAccounts([ms]);
+  if (!acc || !acc.owner.equals(SQUADS_V4)) return false;
+  const m = parseSquadsV4Multisig(acc.data);
+  if (!m) return false;
+  let seeds: { bump: number; vaultId: Uint8Array }[];
+  try {
+    seeds = await rpc.pqWalletSeeds();
+  } catch {
+    return false;
+  }
+  const pqWallets = new Set<string>();
+  for (const { bump, vaultId } of seeds) {
+    try {
+      pqWallets.add(PublicKey.createProgramAddressSync([enc.encode('pq-wallet'), vaultId, Uint8Array.of(bump)], PQ_PROGRAM).toBase58());
+    } catch {
+      /* not a valid PDA seed */
+    }
+  }
+  const pq = m.members.filter((k) => pqWallets.has(k.toBase58())).length;
+  evidence.push(
+    `Multisig: ${m.threshold}-of-${m.members.length}, time lock ${m.timeLock} s; ${pq} of ${m.members.length} members re-derive as Solana PQ Wallet PDAs.`,
+  );
+  return pq === m.members.length;
+}
+
 async function classifyAuthority(
   rpc: ScanRpc,
   base: { programId: string; cluster: string },
@@ -233,25 +293,17 @@ async function classifyAuthority(
       /* not a v2 state account */
     }
   }
-  if (hint(PQ_PROGRAM).length) {
-    evidence.push('Recent transactions call the Solana PQ Wallet program with this account.');
-    return finish(base, meta, authority, 'pq-wallet', 'heuristic', evidence);
-  }
-
   for (const ix of hint(SQUADS_V4)) {
     for (const ms of ix.accounts.slice(0, 8)) {
       for (let i = 0; i < 8; i++) {
         const [pda] = PublicKey.findProgramAddressSync([enc.encode('multisig'), ms.toBytes(), enc.encode('vault'), Uint8Array.of(i)], SQUADS_V4);
         if (pda.equals(authority)) {
           evidence.push(`Re-derived as vault ${i} of Squads v4 multisig ${ms.toBase58()}.`);
-          return finish(base, meta, authority, 'squads-v4', 'verified', evidence);
+          const pq = await squadsMembersArePq(rpc, ms, evidence);
+          return finish(base, meta, authority, pq ? 'squads-v4-pq' : 'squads-v4', 'verified', evidence);
         }
       }
     }
-  }
-  if (hint(SQUADS_V4).length) {
-    evidence.push('Recent transactions run through the Squads v4 program with this account.');
-    return finish(base, meta, authority, 'squads-v4', 'heuristic', evidence);
   }
 
   for (const ix of hint(SQUADS_V3)) {
@@ -265,10 +317,6 @@ async function classifyAuthority(
       }
     }
   }
-  if (hint(SQUADS_V3).length) {
-    evidence.push('Recent transactions run through the Squads v3 program with this account.');
-    return finish(base, meta, authority, 'squads-v3', 'heuristic', evidence);
-  }
 
   for (const ix of hint(SPL_GOVERNANCE)) {
     for (const gov of ix.accounts.slice(0, 12)) {
@@ -279,9 +327,25 @@ async function classifyAuthority(
       }
     }
   }
+
+  if (hint(SQUADS_V4).length) {
+    evidence.push('Recent transactions run through the Squads v4 program with this account.');
+    return finish(base, meta, authority, 'squads-v4', 'heuristic', evidence);
+  }
+  if (hint(SQUADS_V3).length) {
+    evidence.push('Recent transactions run through the Squads v3 program with this account.');
+    return finish(base, meta, authority, 'squads-v3', 'heuristic', evidence);
+  }
   if (hint(SPL_GOVERNANCE).length) {
     evidence.push('Recent transactions run through SPL Governance with this account.');
     return finish(base, meta, authority, 'spl-governance', 'heuristic', evidence);
+  }
+
+  // Only after every verified derivation: Squads members that are PQ wallets
+  // call the PQ program with the vault in the same transaction.
+  if (hint(PQ_PROGRAM).length) {
+    evidence.push('Recent transactions call the Solana PQ Wallet program with this account.');
+    return finish(base, meta, authority, 'pq-wallet', 'heuristic', evidence);
   }
 
   evidence.push(
@@ -310,6 +374,12 @@ const PROFILE: Record<AuthorityClass, Pick<ProgramScan, 'exposure' | 'registry' 
     },
     recommendation: 'Keep Squads. Add a hash-based PQ signature in front of it: hand the authority to a PQ wallet whose guardian is this vault (defense in depth with Squads lattice signers).',
     authoritiesToMigrate: 1,
+  },
+  'squads-v4-pq': {
+    exposure: 'low',
+    registry: { status: 'already-pq', note: 'Every member is a Solana PQ Wallet: each approval is a hash-based (Merkle-Winternitz) signature.' },
+    recommendation: 'Keep it. Hold the member seeds with different people, keep the time lock, and rehearse every upgrade.',
+    authoritiesToMigrate: 0,
   },
   'squads-v3': {
     exposure: 'medium',
@@ -421,6 +491,7 @@ export function migrationCommand(scan: ProgramScan, rpcUrl: string): string {
       `# 3. After the rehearsal: propose loader-v3 SetAuthority(${scan.programData ?? '<programdata>'}, ${scan.authority}, <PQ_WALLET_PDA>)`,
       `#    as a Squads vault transaction, with this vault as the PQ wallet's hybrid guardian.`,
     ],
+    'squads-v4-pq': [`# 3. Already PQ-governed: upgrades are Squads proposals approved by PQ member wallets (npm run self-governance:devnet -- propose-upgrade).`],
     'squads-v3': [`# 3. After the rehearsal: propose the SetAuthority hand-off through the Squads v3 multisig.`],
     'spl-governance': [`# 3. After the rehearsal: submit a Realms proposal with loader-v3 SetAuthority to <PQ_WALLET_PDA>.`],
     'pq-wallet': [`# 3. Already PQ-governed: upgrade with PqUpgradeAuthority.upgrade() from @0xcf02/solana-pq/governance.`],

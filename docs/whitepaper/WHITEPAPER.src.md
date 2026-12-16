@@ -1131,4 +1131,5 @@ regression tests (Section 8.3). Stage 2 then moved the upgrade authority to a 2-
 a 24-hour time lock, after the proposal path was proven on a twin multisig; that run found that the SDK's v1 default
 could not load the Squads program (SR-67), and that the operator scripts tracked leaves only in memory, so a leaf
 seen by an RPC node in a failed preflight could have been signed again by a later run (SR-68); both fixed
-(Section 9.3).
+(Section 9.3). The production smoke test then found the web authority scanner labelling that Squads vault as a PQ
+wallet (SR-69, fixed).
