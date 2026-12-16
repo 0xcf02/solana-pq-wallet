@@ -1,0 +1,7 @@
+{
+  "generator": "scripts/count-tests.sh",
+  "rust": 116,
+  "sdk": 80,
+  "web": 36,
+  "allPassed": true
+}

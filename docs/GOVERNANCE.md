@@ -1,6 +1,27 @@
 # Governance of the Solana PQ Wallet program itself (SR-06, gap 4)
 
-Status on 2026-12-15: **stage 1 executed on Devnet; stage 2 designed, tested in LiteSVM and scripted.**
+Status on 2026-12-16: **stage 2 executed on Devnet.** The upgrade authority of `PqV5…` is the vault
+`733bFXbPGn9bc76Mgk98CWpDScHRUB5k7p8NqRwjFkp` of the Squads v4 multisig `95QqjuE9TfWBSBVhk4VmbVv4PbfZ3rTsp4d3dvZyJeu7`:
+2-of-3 PQ wallets of this program, time lock 86,400 s, no config authority (hand-off `5fg1m4AC…`, evidence in
+`docs/DEVNET.md`). Every upgrade must pass a rehearsal (v0.5.0). **Open:** one maintainer holds all three member
+seeds, so the threshold does not yet separate people.
+
+## 0a. The mandatory upgrade rehearsal (v0.5.0, second review item 13)
+
+The governance wallet is verified by the program it governs. An upgrade to a build whose authorization path is broken
+would lose the authority for good and freeze the program and every wallet. So every upgrade is rehearsed first:
+
+- **LiteSVM, in CI on every push** (`tests/integration/tests/upgrade_rehearsal.rs`): the ELF Devnet serves
+  (`node scripts/fetch-live-elf.mjs`, checked against `docs/deployment.json`) is deployed to a copy with the live
+  ProgramData capacity, handed to a PQ + Guardian wallet of the copy, upgraded to the candidate under the live code,
+  and the candidate upgrades **itself** again under its own code, then still authorizes PQ actions. Output:
+  `docs/assurance/upgrade-rehearsal.json`. A mutant whose `Execute` cannot reach loader-v3 passes the first upgrade and
+  fails the second: the rehearsal alone catches it.
+- **Devnet, on a throwaway copy** (`npm run pq-governance:devnet -- rehearse-upgrade`): the same sequence on chain,
+  recorded under `upgradeRehearsals[<candidate sha256>]` in `docs/pq-governance-evidence.json`.
+- `npm run pq-governance:devnet -- upgrade` refuses a candidate unless **both** records cover exactly the live →
+  candidate transition, and extends the ProgramData first if needed. The loader refuses an `ExtendProgram` below
+  10,240 bytes; the v4 build needs one (the live ProgramData holds 46,800 bytes).
 
 ## 0. Stage 1 (done): PQ + Guardian
 
@@ -30,12 +51,23 @@ Later upgrades from stage 1: write the build to a buffer, set the buffer's autho
 the guardian as fee payer. A build larger than the current 46,800-byte ProgramData needs a (permissionless)
 `ExtendProgram` first.
 
-## Stage 2 (designed): threshold and time lock
+## Stage 2 (done on 2026-12-16): threshold and time lock
 
-Moving from stage 1 to stage 2 is a PQ + guardian-signed `SetAuthority` to the Squads vault
-(`PqUpgradeAuthority.setAuthority(program, vault)`), not the Ed25519 `handoff` command below, which assumes the
-authority is still an Ed25519 key. Running it spends Devnet SOL and changes the authority again, so it waits for the
-operator's approval.
+Moving from stage 1 to stage 2 is a PQ + guardian-signed `SetAuthority` to the Squads vault:
+`npm run pq-governance:devnet -- handoff-to-squads`, after `self-governance:devnet setup` created the multisig. It
+refuses unless the multisig on chain is 2-of-3, has a time lock of at least 86,400 s, has no config authority, and its
+members are this program's PQ wallets from `SQUADS_SEEDS_FILE`. (The Ed25519 `handoff` of `self-governance:devnet`
+only applies while the authority is an Ed25519 key, which it no longer is.)
+
+A 24-hour time lock means no proposal can be executed on the day the multisig is created. Before the hand-off the
+proposal path was therefore proven on a twin multisig of the same three wallets with time lock 0 (`setup-twin`; a
+harmless SPL Memo signed by the vault, proposed, approved and executed), and on the governance multisig the same
+proposal was approved by two members and its execution refused on chain by the time lock (`try-execute`). The
+operator chose to hand off on that evidence. Each script keeps its PQ wallets' leaves in a file next to the seed file,
+so a leaf whose signature reached an RPC node in a failed preflight is never signed again (SR-68).
+
+**On Devnet, Squads v4 itself is upgradeable by an Ed25519 key** (`docs/ecosystem-onchain.json`), unlike mainnet,
+where it is immutable. A Devnet stage 2 therefore rests on a Squads program that a classical key can change.
 
 ## 1. Target state
 
@@ -75,9 +107,12 @@ stuck at that build. Mitigations, in order:
    members need. `scripts/verify-build.sh` ties the buffer's SHA-256 to that commit.
 3. **Time lock.** 24 hours between approval and execution, so a bad build can be withdrawn by approving
    nothing else and letting the proposal stay unexecuted.
-4. **Not done here: an independent PQ path.** A member that does not depend on this program (for example
-   a Squads native Falcon-512 or ML-DSA signer, which Squads reports for early Q1 2027) would remove the
-   circularity. Tracked in the roadmap.
+4. **Mandatory rehearsal** (section 0a): no upgrade is proposed for a build that has not upgraded itself on a copy.
+5. **An independent PQ path: tested, not deployable yet.** In LiteSVM a Blueshift Vector account controlled by a
+   Falcon-512 key voted beside two PQ wallets of this program in one 2-of-3 Squads multisig
+   (`tests/integration/tests/squads.rs`, `docs/vector-squads.json`). Such a member does not depend on this program.
+   Vector is not deployed (its README, commit `4a6177e`; no program at its id on Devnet or mainnet), and its deployed
+   verifiers are upgradeable by one Ed25519 key, so this waits for both to change.
 
 ## 4. Path to freezing
 
@@ -88,14 +123,16 @@ stuck at that build. Mitigations, in order:
    migration of wallets, which v3's separate pending account and version byte are designed to allow.
 4. Publish the frozen hash, verifiable with `PROGRAM_ID=… scripts/verify-build.sh <tag> <sha256>`.
 
-## 5. Commands (Devnet only; each needs approval)
+## 5. Commands (Devnet only; each needs the operator's approval)
 
 ```bash
 # Seeds of the three member wallets are written to SEEDS_FILE (mode 600). Never commit it.
 export PAYER_KEYPAIR=~/.config/solana/id.json SEEDS_FILE=~/keys/solana-pq-vault/self-governance.json
-npm run self-governance:devnet -- setup            # 3 PQ wallets + 2-of-3 multisig, 24 h time lock
-CONFIRM_HANDOFF=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp \
-  npm run self-governance:devnet -- handoff        # last Ed25519 act: authority -> Squads vault
+npm run self-governance:devnet -- setup            # 3 PQ wallets + 2-of-3 multisig, 24 h time lock (done)
+TWIN=1 npm run self-governance:devnet -- setup-twin # same members, time lock 0, to prove the path (done)
+# Stage 1 -> 2 hand-off, signed by the PQ + Guardian authority (done):
+SEEDS_FILE=~/keys/solana-pq-vault/pq-governance.json SQUADS_SEEDS_FILE=~/keys/solana-pq-vault/self-governance.json \
+CONFIRM_SQUADS_HANDOFF=PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp npm run pq-governance:devnet -- handoff-to-squads
 # Later upgrades:
 ELF_PATH=target/deploy/pq_wallet.so npm run self-governance:devnet -- propose-upgrade
 npm run self-governance:devnet -- approve <index>  # second PQ wallet

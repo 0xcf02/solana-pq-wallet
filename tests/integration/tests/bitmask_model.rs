@@ -2,9 +2,11 @@
 //! SBF program in LiteSVM, checked step by step against a reference model of
 //! the spent bitmask, the epoch and the pending rotation. It also replays
 //! every landed transaction's instruction later in the sequence, which must
-//! always fail.
+//! always fail, and (protocol v4) sends rotation stages without an expiry or
+//! after their expiry, which must fail without burning their leaf.
 //!
-//! PROPTEST_CASES overrides the number of sequences (default 24; CI runs 64).
+//! PROPTEST_CASES overrides the number of sequences (default 24; CI runs 256;
+//! the long campaign in docs/assurance runs 4,096).
 
 use pq_wallet_tests::pq_xmss::signer::XmssKeypair;
 use pq_wallet_tests::*;
@@ -17,6 +19,10 @@ enum Op {
     Transfer(u32),
     Revoke(u32, u64),
     Stage(u32),
+    /// A stage signed with expiry 0 (protocol v4: leaf 63 only).
+    StageNoExpiry(u32),
+    /// A stage signed with a 5-slot expiry, landed 6 slots later.
+    StageExpired(u32),
     Confirm(u32),
     ReplayLanded(usize),
 }
@@ -26,6 +32,8 @@ fn op() -> impl Strategy<Value = Op> {
         6 => (0u32..64).prop_map(Op::Transfer),
         2 => (0u32..64, any::<u64>()).prop_map(|(l, m)| Op::Revoke(l, m & !(1 << (l % 64)))),
         1 => prop_oneof![Just(63u32), 58u32..63].prop_map(Op::Stage),
+        1 => prop_oneof![Just(63u32), 0u32..63].prop_map(Op::StageNoExpiry),
+        1 => prop_oneof![Just(63u32), 0u32..63].prop_map(Op::StageExpired),
         1 => (0u32..64).prop_map(Op::Confirm),
         2 => (0usize..1000).prop_map(Op::ReplayLanded),
     ]
@@ -65,13 +73,25 @@ proptest! {
                     vault.revoke_leaves_ix(leaf, EXP, mask),
                     leaf != 63 && model.spent & (1 << leaf) == 0 && mask != 0 && mask & (1 << 63) == 0,
                 ),
-                Op::Stage(leaf) => {
-                    let (ix, next) = vault.rotate_root_ix(leaf, 0);
-                    let ok = model.spent & (1 << leaf) == 0;
+                Op::Stage(leaf) | Op::StageNoExpiry(leaf) => {
+                    let no_expiry = matches!(op, Op::StageNoExpiry(_));
+                    let (ix, next) = vault.rotate_root_ix(leaf, if no_expiry { 0 } else { EXP });
+                    let after = model.spent | (1 << leaf);
+                    // I5: only leaf 63 may omit the expiry. I7: leaf 63 replaces
+                    // a pending rotation only as the last unspent leaf.
+                    let ok = model.spent & (1 << leaf) == 0
+                        && (!no_expiry || leaf == 63)
+                        && (leaf != 63 || !model.staged || after == u64::MAX);
                     if ok {
                         staged_keys = Some(next);
                     }
                     (ix, ok)
+                }
+                Op::StageExpired(leaf) => {
+                    let ix = vault.rotate_root_ix(leaf, slot(&svm) + 5).0;
+                    let s = slot(&svm);
+                    svm.warp_to_slot(s + 6);
+                    (ix, false)
                 }
                 Op::Confirm(leaf) => match &staged_keys {
                     Some(next) if model.staged => (vault.confirm_rotation_ix(next, leaf, 0), leaf != 63),
@@ -94,7 +114,7 @@ proptest! {
                 match op {
                     Op::Transfer(leaf) => model.spent |= 1 << leaf,
                     Op::Revoke(leaf, mask) => model.spent |= (1 << leaf) | mask,
-                    Op::Stage(leaf) => {
+                    Op::Stage(leaf) | Op::StageNoExpiry(leaf) => {
                         model.spent |= 1 << leaf;
                         model.staged = true;
                     }
@@ -104,7 +124,7 @@ proptest! {
                         model.staged = false;
                         vault.keys = staged_keys.take().unwrap();
                     }
-                    Op::ReplayLanded(_) => unreachable!(),
+                    Op::ReplayLanded(_) | Op::StageExpired(_) => unreachable!(),
                 }
             }
             let st = read_state(&svm, &vault.state);

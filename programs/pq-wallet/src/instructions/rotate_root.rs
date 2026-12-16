@@ -11,6 +11,22 @@
 //!
 //! Signed body: `new_root || new_pub_seed` (unchanged from v2).
 //!
+//! Stale stages (protocol v4). A stage signature that never landed stays
+//! landable until its expiry. In protocol v3 the last stage to land replaced
+//! the pending one, and a stage on leaf 63 (which cannot be revoked) had no
+//! expiry, so a leaked, unlanded leaf-63 stage could replace a rotation the
+//! owner had staged at any later time in that epoch. In v4:
+//! * a leaf-63 stage keeps expiry 0, so it is the same bytes on every device
+//!   and every retry (one message per one-time key), but it may only create
+//!   a pending rotation, never replace one, unless leaf 63 is the last
+//!   unspent leaf (`policy::may_replace_pending`, invariant I7);
+//! * a stage on any other leaf needs an expiry and may replace a pending
+//!   rotation (that is how a wrong stage is corrected); a leaked one can be
+//!   revoked, and expires.
+//! Staging never installs anything: only `ConfirmRotation`, signed by the
+//! staged tree, does. Every confirmed rotation moves the epoch, which
+//! invalidates every stage signature of the previous tree.
+//!
 //! The signature comes from the current tree, usually its reserved leaf 63.
 //! The new tree is only *staged*: the current tree stays installed and keeps
 //! signing until `ConfirmRotation` proves, with a signature from the staged
@@ -21,21 +37,15 @@
 //! Leaf 63 of every tree can only be spent by `RotateRoot`, so a tree can
 //! never be exhausted without a successor.
 
-use super::{authorize, check_state, check_wallet, split_auth, Authorized, Tree};
+use super::{authorize, check_state, check_wallet, create_owned_pda, split_auth, Tree};
 use crate::{
     emit,
     error::VaultError,
-    pda_seeds, signer_seeds,
+    pda_seeds, policy,
     state::{Pending, VaultState, PENDING_LEN},
-    tag, PENDING_SEED, WALLET_SEED,
+    tag, PENDING_SEED,
 };
-use pinocchio::{
-    cpi::Signer,
-    error::ProgramError,
-    sysvars::{rent::Rent, Sysvar},
-    AccountView, Address, ProgramResult,
-};
-use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
+use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use pq_xmss::{Hash, N};
 
 pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> ProgramResult {
@@ -59,7 +69,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     let ok = authorize(program_id, accounts, state, tag::ROTATE_ROOT, &auth, &body, Tree::Current)?;
     check_wallet(wallet, &ok)?;
 
-    let next_epoch = {
+    let (next_epoch, spent_after) = {
         let mut state_view = *state;
         let mut data = state_view.try_borrow_mut()?;
         check_state(program_id, state, &data)?;
@@ -67,7 +77,7 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
         if st.root() == new_root && st.pub_seed() == new_pub_seed {
             return Err(VaultError::InvalidRotation.into());
         }
-        st.epoch().checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?
+        (st.epoch().checked_add(1).ok_or(ProgramError::ArithmeticOverflow)?, st.spent())
     };
 
     let (pending_pda, bump) = Address::find_program_address(&pda_seeds(PENDING_SEED, &ok.vault_id), program_id);
@@ -75,9 +85,11 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
         return Err(VaultError::InvalidPendingRotation.into());
     }
     if !pending.owned_by(program_id) {
-        create_pending(program_id, pending, wallet, &ok, bump)?;
+        create_owned_pda(program_id, pending, wallet, &ok, PENDING_SEED, bump, PENDING_LEN)?;
     } else if pending.data_len() != PENDING_LEN {
         return Err(VaultError::InvalidPendingRotation.into());
+    } else if !policy::may_replace_pending(auth.leaf, spent_after) {
+        return Err(VaultError::RotationAlreadyPending.into());
     }
 
     let mut pending_view = *pending;
@@ -87,31 +99,3 @@ pub fn process(program_id: &Address, accounts: &[AccountView], data: &[u8]) -> P
     Ok(())
 }
 
-/// Create the pending PDA, funded by the wallet PDA. A pre-funded address
-/// (anyone can send lamports to it) is topped up, allocated and assigned
-/// instead of failing, so a griefer cannot block rotation.
-fn create_pending(
-    program_id: &Address,
-    pending: &AccountView,
-    wallet: &AccountView,
-    ok: &Authorized,
-    bump: u8,
-) -> ProgramResult {
-    let rent = Rent::get()?.try_minimum_balance(PENDING_LEN)?;
-    let wallet_bump = [ok.wallet_bump];
-    let wallet_seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &wallet_bump);
-    let pending_bump = [bump];
-    let pending_seeds = signer_seeds(PENDING_SEED, &ok.vault_id, &pending_bump);
-    let pending_signer = Signer::from(&pending_seeds);
-    if pending.lamports() == 0 {
-        CreateAccount { from: wallet, to: pending, lamports: rent, space: PENDING_LEN as u64, owner: program_id }
-            .invoke_signed(&[Signer::from(&wallet_seeds), pending_signer])
-    } else {
-        let top_up = rent.saturating_sub(pending.lamports());
-        if top_up > 0 {
-            Transfer { from: wallet, to: pending, lamports: top_up }.invoke_signed(&[Signer::from(&wallet_seeds)])?;
-        }
-        Allocate { account: pending, space: PENDING_LEN as u64 }.invoke_signed(&[pending_signer.clone()])?;
-        Assign { account: pending, owner: program_id }.invoke_signed(&[pending_signer])
-    }
-}

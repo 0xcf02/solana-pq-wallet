@@ -1,20 +1,25 @@
+<!-- Generated from docs/whitepaper/WHITEPAPER.src.md by scripts/render-whitepaper.mjs.
+     Edit the source; every figure comes from a committed artifact (scripts/whitepaper-facts.mjs). -->
+
 # Solana PQ Wallet: Hash-Based Post-Quantum Authorization and Authority Governance for Solana
 
 **Technical and Architectural Whitepaper**
 
 | | |
 |---|---|
-| Document version | 2.1, December 15, 2026 (2.1 records the program's self-governance hand-off; changes in Appendix B) |
-| Software release | `v0.4.0` (protocol v3), repository [`0xcf02/solana-pq-wallet`](https://github.com/0xcf02/solana-pq-wallet) |
-| Program build measured here | Pinocchio 0.12, SBPFv3, 46,800-byte ELF, SHA-256 `c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5` (n = 16); category 3 build 47,656 B, `d64caf24…4f95e47` (n = 24) [R1][R11] |
-| Devnet | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) runs this protocol v3 build since 2026-12-15 21:44 UTC (upgrade `qTdn47EH…`); the on-chain ProgramData hashes to `c6f4c2d5…` [R10]. Since 22:25 UTC its upgrade authority is the PQ + Guardian wallet `E4tpG1EZ…HQoj` of the program itself (hand-off `3tTUu9ft…`, Section 9.3) |
-| Licensing | Open core: Apache-2.0 (cryptographic core, program, SDK core including every pre-signing safety check, clients) and Business Source License 1.1 (paymaster, metering, relayer policy, governance workflow and enterprise-onboarding modules) |
-| Assurance status | **Experimental. Devnet only. Not audited by a third-party security firm.** |
+| Document version | 3.0, December 16, 2026 (changes from version 2.1 in Appendix B; it answers a second external review) |
+| Software release | `v0.5.0` (protocol v4), repository [`0xcf02/solana-pq-wallet`](https://github.com/0xcf02/solana-pq-wallet) |
+| Builds measured here | n = 16: 51,296-byte SBPFv3 ELF, SHA-256 `8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d`; n = 24 (category 3): 52,216 B, `05acded5…`; HSS/LMS build: 36,864 B, `8209ad7a…` [R1][R11][R18] |
+| Devnet | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) runs **the n = 16 build measured here** (`8b1666ce…`, protocol v4) since 2026-12-16, upgraded by its own PQ + Guardian upgrade authority after a rehearsal on a throwaway copy; since 2026-12-16 the upgrade authority is the vault `733bFXbP…` of a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock (Section 9.3) [R5][R10] |
+| Licensing | Open core: Apache-2.0 (cryptographic core, programs, SDK core including every pre-signing safety check and the escape watcher, clients) and Business Source License 1.1 (paymaster, metering, relayer policy, governance workflow and enterprise-onboarding modules) |
+| Assurance status | **Experimental. Devnet only. Not audited by a third-party security firm. Every severity rating in this paper is self-assessed.** |
 
-> **Reading guide.** Every figure is taken from an artifact committed to this repository (`[R#]`), from an
-> external source read on the date given in the References (`[#]`), or is marked **Derived** (computed here
-> from cited inputs) or **Inference** (our conclusion). Appendix A maps every quantitative claim to its source.
-> Where a source was not read, the claim is not made.
+> **Reading guide.** This file is generated: `scripts/render-whitepaper.mjs` fills every figure from a committed
+> artifact (`[R#]`) through `scripts/whitepaper-facts.mjs`, and CI fails if the committed text and the artifacts
+> disagree. Numbers quoted from external sources (`[#]`, read on the date given in the References) are listed with
+> their source in `docs/whitepaper/literals.json`; no other number can appear. **Derived** marks a value computed
+> from cited inputs, **Inference** our conclusion. Appendix A maps claims to sources. Where a source was not read,
+> the claim is not made.
 
 ---
 
@@ -24,21 +29,27 @@ Every Solana account address is an Ed25519 public key, so a cryptographically re
 running Shor's algorithm [24] could derive the signing key of any address that has ever been seen. The Solana
 Foundation targets post-quantum protection of user assets on mainnet by March 31, 2027 [1][4]. The native path is
 a registry in which wallets commit, in advance, to post-quantum keys that patched validators would accept after a
-cluster halt and a snapshot restore [5]. Since December 11, 2026 that registry also accepts keys generated in HSMs
-and wallets without a readable seed [6].
+cluster halt and a snapshot restore [5][6].
 
-Solana PQ Wallet takes a complementary route that works today with no protocol change. It is a persistent smart
-wallet whose every outgoing action is authorized by a stateful hash-based signature (WOTS+ under a height-6 Merkle
-tree, $n = 16$ bytes) verified on chain with the `sol_sha256` syscall. Its security rests on SHA-256 alone. A
-spent-leaf bitmask, on-chain leaf revocation and two-phase key rotation with proof of possession enforce one-time
-use on chain. The wallet's persistent PDA can hold program upgrade authorities, sign as a Squads v4 multisig member,
-or be co-signed by a Squads vault, which gives M-of-N post-quantum thresholds with time locks.
+Solana PQ Wallet is a persistent smart wallet whose every outgoing action is authorized by a stateful hash-based
+signature (WOTS+ under a height-6 Merkle tree, $n = 16$ bytes) verified on chain with the `sol_sha256` syscall, so
+its security rests on SHA-256 alone and it protects assets now, without a halt. Protocol v4 enforces one-time
+use on chain with a spent-leaf bitmask, revocation of leaked leaves, a bounded expiry on every action that can be
+replayed harmfully, and two-phase rotation with proof of possession; a guardian escape now exists only by the owner's
+and guardian's joint opt-in, with a per-wallet delay in cluster seconds and a watcher that alerts on it.
 
-A SOL transfer costs 42,180 compute units (CU) on average in a 995-byte legacy transaction; a category 3 variant
-($n = 24$) costs 64,095 CU in a 1,727-byte v1 transaction [R1][R11]. Fifty-nine Devnet transactions, ten of them rejected attacks, exercise the deployed v3 build, including the hand-off of the program's own upgrade authority to a PQ + Guardian wallet [R5]. We report
-deterministic benchmarks over 568 samples, property tests, fuzzing, mutation testing of every new protection, a feasibility study of HSM-held
-LMS/HSS keys (72,522 CU per verification at SHA-256/192, W = 4) [R13], and composition with the real Squads v4
-program [R14]. We also state where other designs are better.
+A SOL transfer costs 42,180 compute units (CU) on average in a
+995-byte legacy transaction [R1]. A separate HSS/LMS build lets an HSM-held key
+(NIST SP 800-208) authorize the wallet with an on-chain monotone leaf index: 77,172 CU in a
+1,847-byte v1 transaction [R18]. **The category 3 build ($n = 24$) is a benchmark only:** it has
+no TypeScript signer and no deployment [R11]. Devnet runs the measured $n = 16$ build: 64 Devnet
+transactions under it or upgrading to it, 9 of them rejected attacks, exercise protocol v4
+including the opt-in escape [R5]. In LiteSVM the wallet composes with the real Squads v4
+program as member and guardian, and a Blueshift Vector account controlled by a Falcon-512 key votes beside PQ wallets
+in one Squads multisig [R14][R19]. We report deterministic benchmarks, property and model tests, long fuzz campaigns,
+mutation testing generated by `cargo-mutants` across the programs and crypto crates, a mandatory upgrade rehearsal
+of the self-governed program, and a review package of all code since v0.3.1 (protocol v3 and v4). We also state where other designs are
+better and what this release cannot claim (Section 15.3).
 
 ---
 
@@ -49,22 +60,22 @@ program [R14]. We also state where other designs are better.
 3. [Notation and parameter sets](#3-notation-and-parameter-sets)
 4. [Cryptographic construction](#4-cryptographic-construction)
 5. [Security analysis](#5-security-analysis)
-6. [On-chain architecture (protocol v3)](#6-on-chain-architecture-protocol-v3)
+6. [On-chain architecture (protocol v4)](#6-on-chain-architecture-protocol-v4)
 7. [Runtime mechanics and transaction formats](#7-runtime-mechanics-and-transaction-formats)
-8. [Hybrid mode, guardian escape and Squads guardians](#8-hybrid-mode-guardian-escape-and-squads-guardians)
+8. [Hybrid mode, the opt-in guardian escape and Squads guardians](#8-hybrid-mode-the-opt-in-guardian-escape-and-squads-guardians)
 9. [Authority governance and thresholds](#9-authority-governance-and-thresholds)
-10. [Key custody: where the seed lives, and HSMs](#10-key-custody-where-the-seed-lives-and-hsms)
+10. [Key custody: software seeds, HSMs and the HSS/LMS build](#10-key-custody-software-seeds-hsms-and-the-hsslms-build)
 11. [Fee payment and the relayer](#11-fee-payment-and-the-relayer)
 12. [Empirical evaluation](#12-empirical-evaluation)
 13. [Ecosystem positioning](#13-ecosystem-positioning)
 14. [Assurance](#14-assurance)
 15. [Threat model, trade-offs and limitations](#15-threat-model-trade-offs-and-limitations)
 16. [Open-core architecture](#16-open-core-architecture)
-17. [Roadmap, open items and audit scope](#17-roadmap-open-items-and-audit-scope)
+17. [Roadmap, mainnet path and audit scope](#17-roadmap-mainnet-path-and-audit-scope)
 18. [Reproducibility](#18-reproducibility)
 19. [References](#references)
 20. [Appendix A: claim provenance](#appendix-a-claim-provenance)
-21. [Appendix B: changes from version 1.0](#appendix-b-changes-from-version-10)
+21. [Appendix B: changes from version 2.1](#appendix-b-changes-from-version-21)
 
 ---
 
@@ -78,76 +89,68 @@ Because the public key is the address, an adversary can record keys today and at
 3-5% chance that a CRQC breaks 256-bit ECDLP within five years and cites estimates of fewer than 1,200-1,450
 logical qubits [9][10].
 
-### 1.2 What the native path covers (verified December 15, 2026)
+### 1.2 What the native path covers (verified December 16, 2026)
 
 The Foundation's plan has two parts: pre-registered recovery keys under several post-quantum schemes, with a
 native program "planned to be ready in Q1 2027", and hash-based consensus (Quantumglow) by the end of 2027 [1].
 The reference implementation of the registry is `solana-program/pq-key-registry` [5]. Its protocol document,
-read at commit `0bf08a2`, states:
+`docs/PROTOCOL.md` (last changed at commit `0bf08a2`; repository read at `359cd0b`), states:
 
-- a wallet commits a Merkle root over post-quantum public keys (by default one ML-DSA-44, one FN-DSA-R3-512 and
-  one SLH-DSA-SHA2-128s key) and registers it with its Ed25519 signature plus an update lock;
-- at Q-day "the cluster halts and restores registry state from a snapshot", and "patched validators then stop
-  trusting ed25519 and instead accept a PQ signature from any key in the wallet's registered root";
-- the program "has no fixed program ID yet" and nothing "has been audited" (status: demo);
-- "any committed key can spend alone, so a tree is 1-of-n over its keys";
-- "PDAs may not register, so a PDA stays under the program that derives it";
-- the post-Q-day spend is "about 1.8 KB for FN-DSA-R3-512, 3.9 KB for ML-DSA-44 and 8.1 KB for SLH-DSA-128s",
-  above today's legacy limit.
-
-Pull request #28, merged on December 11, 2026, added **imported keys** (post-quantum keys generated elsewhere,
-"for example in an HSM") and a **passphrase lock** for "a wallet whose client cannot read its ed25519 seed
-(hardware wallet, MPC, remote signer)" [6]. Version 1.0 of this paper said that HSM and MPC keys cannot use the
-registry. **That is no longer true, and we withdraw it.** The registry protocol does not use the Ed25519 PoKoS
-proof [11]; the Foundation separately asks developers to "plan to support backup key registration and
-Ed25519-PoKoS proofs" [1].
+- a wallet commits a Merkle root over post-quantum public keys and registers it with its Ed25519 signature plus an
+  update lock; keys generated elsewhere, "for example in an HSM", can be imported [6];
+- at Q-day "the cluster halts and restores registry state from a snapshot", whose slot is "a decision made at the
+  halt";
+- "any committed key can spend alone, so a tree is 1-of-n over its keys", and "a wallet that needs a threshold
+  after Q-day keeps it in a multisig program whose members each register";
+- "PDAs may not register";
+- the post-Q-day spend is "about 1.8 KB for FN-DSA-R3-512, 3.9 KB for ML-DSA-44 and 8.1 KB for SLH-DSA-128s".
 
 ### 1.3 What this project offers, and when another design is better
 
-**Inference.** Against that baseline, three properties remain distinctive:
+**Inference.** Two properties remain distinctive against that baseline:
 
 1. **Active now, without a halt.** Every action of this wallet is authorized by a hash-based signature that an
-   ordinary program verifies today. The registry protects a key only after a coordinated halt, a snapshot
-   restore whose slot is "a decision made at the halt", and a validator patch that is "not this repository" [5].
-2. **One assumption: SHA-256.** Security reduces to second-preimage resistance of SHA-256 truncated to 128 bits
-   (or 192 bits at $n = 24$). The registry can also hold a hash-only key (SLH-DSA-SHA2-128s), but its
-   post-quantum spend part alone is about 8.1 KB [5]; **Inference:** with the rest of a transaction that leaves
-   little or no room even under the proposed 8,192-byte v1 limit [19]. Our hash-only authorization fits a
-   995-byte legacy transaction.
-3. **Authority governance.** Upgrade, mint and treasury authorities need thresholds, time locks and auditable
-   hand-offs, not only key replacement. Registry roots are 1-of-n per wallet and PDAs cannot register [5]. Our
-   wallet PDA holds loader-v3 authorities directly (Section 9), acts as a member of a Squads v4 multisig, and can
-   require a Squads vault as co-signer, which gives M-of-N post-quantum control with a time lock [R14].
+   ordinary program verifies today. The registry protects a key only after a coordinated halt, a snapshot restore
+   and a validator patch [5].
+2. **One assumption: SHA-256.** Security reduces to second-preimage resistance of SHA-256 truncated to 128 bits.
+   The registry can also hold a hash-only key (SLH-DSA-SHA2-128s), but its post-quantum spend alone is about
+   8.1 KB [5]; our hash-only authorization fits a 995-byte legacy transaction.
+
+**Governance, narrowed (second review, item 12).** Version 2.1 listed authority governance as a third
+differentiator. That claim was too broad: the registry's own protocol tells a wallet that needs a threshold after
+Q-day to keep it in a multisig "whose members each register" [5], so a Squads multisig of registered Ed25519
+members obtains M-of-N control after the recovery without this wallet, and a multisig vault (a PDA) does not need
+to register itself. What remains true is narrower and is the first property again: **before** a halt, such a
+multisig is only as strong as its Ed25519 members, which a CRQC could forge; a multisig of PQ wallets of this
+program (Section 9.2) has every vote verified post-quantum today. Holding loader-v3 authorities directly in a PQ
+wallet PDA is a convenience, not a capability the registry path lacks.
 
 Where others are better:
 
-- **Coverage.** Once deployed, the registry protects every Ed25519 account in place, including fee payers, with
-  no per-action cost and no change of address. This wallet protects only what is moved into it.
-- **Stateless schemes.** ML-DSA and Falcon have no one-time-key state to manage. Squads reports Falcon-512
-  signing on mainnet and plans "a broader production rollout in early Q1 2027" [12][4].
-- **Standards.** Our WOTS+ construction is not FIPS 205 or SP 800-208 conformant (Section 5.8). LMS/HSS, which
-  is, is studied in Section 10.3 but not integrated.
+- **Coverage.** Once deployed, the registry protects every Ed25519 account in place, including fee payers, with no
+  per-action cost and no change of address. This wallet protects only what is moved into it.
+- **Stateless schemes.** ML-DSA and Falcon have no one-time-key state to manage. Squads reports "a working
+  implementation of Falcon-512 (FN-DSA-512) signing on Solana mainnet" and plans "a broader production rollout in
+  early Q1 2027" [12].
+- **Standards.** Our WOTS+ construction is not FIPS 205 or SP 800-208 conformant (Section 5.8). The HSS/LMS build
+  (Section 10.3) uses the standard scheme, but is new, unaudited and not deployed.
 
-### 1.4 Contributions of release v0.4.0
+### 1.4 Contributions of release v0.5.0
 
-1. A stateful hash-based authorization program with on-chain one-time-key safety: bitmask, **revocation** of
-   leaked leaves, **mandatory bounded expiry**, and **two-phase rotation with proof of possession** (Section 6).
-2. Composition with Squads v4: PQ wallets as members (M-of-N thresholds, time locks) and a Squads vault as hybrid
-   guardian, measured against the real immutable program [R14].
-3. A category 3 parameter set ($n = 24$) with measured size and cost [R11].
-4. Transaction formats: legacy, v0 with lookup tables and v1 in the SDK and relayer, with the v1 encoder checked
-   byte for byte against Rust `solana-message` [R12].
-5. An HSS/LMS (RFC 8554, SHA-256/192) verifier prototype with on-chain cost measurements and an HSM
-   feasibility study [R13].
-6. Deterministic benchmarks, property and model tests, fuzzing, mutation and proof-of-concept checks, and CI that
-   regenerates every committed measurement (Section 14).
-7. Self-governance on Devnet: the program's own upgrade authority is a PQ + Guardian wallet of the program, and a
-   self-upgrade through `Execute` has landed on chain (Section 9.3).
+1. Protocol v4: a leaf-63 rotation stage keeps its deterministic expiry 0 but can no longer replace a pending
+   rotation (invariant I7); a stage from any other leaf needs an expiry; the guardian escape is opt-in with a
+   per-wallet delay in cluster seconds (Sections 5.4, 5.7, 8.2).
+2. An HSS/LMS authorization build with an on-chain monotone leaf index, for HSM-held keys (Section 10.3).
+3. A mandatory upgrade rehearsal of the self-governed program, run in CI against the ELF Devnet serves (Section 9.3).
+4. A Blueshift Vector Falcon-512 account voting beside PQ wallets in one Squads multisig (Section 9.4).
+5. An escape watcher, two fixes to the SDK's leaf-history scan, and an exposure analysis of Squads guardians.
+6. Assurance: long fuzz campaigns, tool-generated mutation testing across the programs and crypto crates, model tests,
+   a review package of all code since v0.3.1, and a whitepaper whose figures CI regenerates.
 
 ### 1.5 Non-claims
 
-We do **not** claim: FIPS 205, RFC 8391 or SP 800-208 conformance; protection of transaction fee-payer keys;
-production readiness; or third-party audit assurance.
+We do **not** claim: FIPS 205, RFC 8391 or SP 800-208 conformance of the WOTS+ wallet; protection of transaction
+fee-payer keys; production readiness; independent review; or that the $n = 24$ or HSS/LMS builds run anywhere but LiteSVM.
 
 ---
 
@@ -155,31 +158,25 @@ production readiness; or third-party audit assurance.
 
 ### 2.1 Transaction size
 
-Legacy and v0 transactions are limited to 1,232 bytes. SIMD-0385 defines a v1 format with a 4,096-byte limit and
-no address lookup tables; its feature gate was read as active on mainnet (slot 447,120,000) and Devnet (slot
-492,480,000) [7][R4]. SIMD-0742, merged as a Draft on November 30, 2026, proposes 8,192 bytes [19].
-
-SIMD-0385 also states that in v1 "if bit 2 is not set, the requested compute-unit-limit is 0" and that an unset
-loaded-accounts data size is "treated ... as reserving 1 page of loaded account data, or 32KiB" [7]. We confirmed
-both effects in LiteSVM: a v1 transaction without them fails with `MaxLoadedAccountsDataSizeExceeded` or "exceeded
-CUs meter" [R1]. The SDK therefore always sets both (Section 7.3).
+Legacy and v0 transactions are limited to 1,232 bytes. SIMD-0385 defines a v1 format with a 4,096-byte limit and no
+address lookup tables; its feature gate was read as active on mainnet (slot 447,120,000) and Devnet (slot
+492,480,000) [7][R4]. SIMD-0742, merged as a Draft on November 30, 2026, proposes 8,192 bytes [19]. SIMD-0385 also
+states that a v1 transaction without a compute-unit limit gets a limit of 0 and, without a loaded-accounts limit,
+32 KiB; LiteSVM confirms both, so the SDK always sets them [7][R1].
 
 ### 2.2 Cryptographic syscalls
 
 | Primitive | Status (read December 15, 2026) | Source |
 |---|---|---|
 | `sol_sha256` | Available | runtime |
-| Falcon verification syscall | SIMD-0461, closed without merging on 2026-06-17 | [8][R4] |
-| `sol_keccak_p1600` | SIMD-0579 file status *Idea*, no feature gate; listed by the Foundation as a **Q1 2027** milestone that "reduces the cost of post-quantum signatures by half" | [13][1] |
-
-SIMD-0579 prices one Keccak-p[1600] permutation at 130 CU (24 rounds) or 70 CU (12 rounds), against about 12k or
-6k CU in BPF [13]. Section 13.2 discusses what this changes.
+| Falcon verification syscall | SIMD-0461, closed without merging | [8][R4] |
+| `sol_keccak_p1600` | SIMD-0579 status *Idea*; a **Q1 2027** Foundation milestone that "reduces the cost of post-quantum signatures by half" | [13][1] |
 
 ### 2.3 Hash-based signatures
 
 Winternitz one-time signatures sign one message per key. XMSS [21] and LMS [16] place $2^h$ one-time keys under a
-Merkle tree and must never reuse one, which SP 800-208 treats as a first-class requirement [18]. SLH-DSA removes
-the state at a large size cost: 7,856 bytes for SLH-DSA-SHA2-128s [17], against 672 bytes for this scheme's
+Merkle tree and must never reuse one, which SP 800-208 treats as a first-class requirement [18]. SLH-DSA removes the
+state at a large size cost: 7,856 bytes for SLH-DSA-SHA2-128s [17], against 672 bytes for this scheme's
 signature, path and randomizer.
 
 ---
@@ -193,28 +190,34 @@ $\mathrm{be}_k$ little- and big-endian encodings, $H$ = SHA-256 [23].
 |---|---:|---:|---|
 | $n$ | 16 | 24 | bytes per hash value |
 | $w$ | 16 | 16 | Winternitz parameter |
-| $\ell_1$ | 32 | 48 | message digits, $8n/4$ |
-| $\ell_2$ | 3 | 3 | checksum digits (max checksum 480 / 720 < $16^3$) |
+| $\ell_1$, $\ell_2$ | 32, 3 | 48, 3 | message and checksum digits |
 | $h$ | 6 | 6 | tree height, $L = 64$ leaves |
 | $\lvert\sigma\rvert$ | 560 B | 1,224 B | $(\ell_1+\ell_2)\,n$ |
 | $\lvert\pi\rvert$ | 96 B | 144 B | $h\,n$ |
-| auth header | 684 B | 1,020 B | leaf 4 + expiry 8 + $R$ ($n$) + $\sigma$ + $\pi$ |
+| auth header | 684 B | 1,404 B | leaf 4 + expiry 8 + $R$ ($n$) + $\sigma$ + $\pi$ (`AUTH_HEADER_LEN`) |
 | state account | 128 B | 160 B | Section 6.2 |
 | NIST category | 1 | 3 | [25] |
 
-Every value is a constant in `crates/pq-xmss` and checked by `parameters_are_consistent` under both features [R2].
+Version 2.1 gave the $n = 24$ header as 1,020 bytes; the code's `AUTH_HEADER_LEN` is 1,404 bytes
+($4 + 8 + 24 + 1,224 + 144$), the value the benchmark harness records and the one the $n = 24$ transaction sizes of
+Section 12.3 add up with [R11]. The constant's doc comment carried the same wrong figure and is fixed.
 
-**The $n = 24$ set.** The program is format agnostic: it verifies instruction data and never sees the transaction
-format. The $n = 24$ set is a separate build (a separate program id) because the state layout and the PDA seeds
-change: a 48-byte wallet id is passed as two 24-byte seeds, since a seed is at most 32 bytes. Its transactions
-need v1 only because of their size: a SOL transfer is 1,727 bytes [R11]. Each chain step hashes 64 bytes, two
-SHA-256 blocks instead of one, which is part of the 1.52 times higher cost (**Derived**: 64,095 / 42,180) [R1][R11].
+**The $n = 24$ set is a benchmark only.** It is a separate build (a separate program id) because the state layout
+and the PDA seeds change. A SOL transfer is 1,727 bytes, so it needs v1. Its cost is
+1.52 times that of $n = 16$ (**Derived**: 64,095 /
+42,180) [R1][R11]. There is a Rust signer, no TypeScript signer and no deployment;
+the custody work of Section 10.3 was prioritized over it.
 
 ---
 
 ## 4. Cryptographic construction
 
-The construction is unchanged from protocol v2, so v2 signatures and trees remain valid under v3.
+**What is unchanged, and what is not (second review, item 5).** The tweakable hash, the key derivation, the trees
+and the intent digest are unchanged since protocol v2, and the v4 program reads v2 and v3 state accounts.
+Version 2.1 went further and said that "v2 signatures remain valid under v3". That was wrong: the *verification* is the
+same, but the *acceptance rules* are not. Since v3 a signature with expiry 0 is refused on every action but
+rotation and revocation, so a v2 intent signed without an expiry no longer lands; since v4 a rotation stage from
+any leaf other than 63 needs an expiry as well.
 
 ### 4.1 Tweakable hash, addresses and keys
 
@@ -226,27 +229,20 @@ $$
 $$
 
 and a 16-byte address $\mathsf{ADRS} = \text{type} \Vert \text{chain} \Vert \text{step} \Vert \text{height} \Vert
-\mathrm{be}_4(e) \Vert \mathrm{be}_4(\text{leaf}) \Vert \mathrm{be}_4(\text{index})$ with types `WOTS_HASH`,
-`WOTS_PK`, `TREE` and `WOTS_PRF`. At $n = 16$ a chain step hashes $16 + 16 + 16 = 48$ bytes, one SHA-256 block.
-Keys derive from a 32-byte master seed $m$: $\mathsf{SK.seed}_e = H(\text{".../sk-seed"} \Vert m \Vert
-\mathrm{le}_4(e))$, $\mathsf{PK.seed}_e = \mathrm{Trunc}_n(H(\text{".../pub-seed"} \Vert m \Vert \mathrm{le}_4(e)))$,
-chain secrets $T(\mathsf{seed}_e, \mathsf{ADRS}(\texttt{WOTS\_PRF}, i, e, j), \mathsf{SK.seed}_e)$ [R2].
+\mathrm{be}_4(e) \Vert \mathrm{be}_4(\text{leaf}) \Vert \mathrm{be}_4(\text{index})$. Keys derive from a 32-byte master
+seed $m$ per epoch $e$ [R2].
 
 ### 4.2 WOTS+ and the Merkle tree
 
 Leaf $j$ compresses the 35 (or 51) chain ends; nodes hash two children under a `TREE` address; the root is
-$\rho_e$. A digest is split into base-16 digits followed by the checksum $c = \sum (15 - d_i)$ in three digits.
-Signing advances chain $i$ by $d_i$ steps; verification advances by $15 - d_i$, compresses, folds the 6-node path
-and compares with $\rho_e$ in constant time [R2].
+$\rho_e$. Verification advances chain $i$ by $15 - d_i$ steps, compresses, folds the 6-node path and compares with
+$\rho_e$ in constant time [R2].
 
 ### 4.3 Randomized, wallet-bound intent digest
 
 $$
 \delta = \mathrm{Trunc}_n\Bigl(H\bigl(\text{"SOLANA-PQ-WALLET-v2"} \Vert R \Vert \mathsf{program\_id} \Vert \mathsf{state} \Vert \mathsf{wallet} \Vert \mathrm{le}_4(e) \Vert \mathrm{le}_4(j) \Vert \mathrm{le}_8(\mathrm{expiry}) \Vert \text{tag} \Vert \text{body}\bigr)\Bigr)
 $$
-
-with a deterministic randomizer $R = \mathrm{Trunc}_n(H(\text{".../msg-rand"} \Vert \mathsf{SK.seed}_e \Vert
-\mathrm{le}_4(j) \Vert \text{message}))$ sent in the instruction. The signed bodies:
 
 | Action (tag) | Signed body |
 |---|---|
@@ -258,28 +254,31 @@ with a deterministic randomizer $R = \mathrm{Trunc}_n(H(\text{".../msg-rand"} \V
 | `RevokeLeaves` (6) | `mask` (u64) |
 | `ConfirmRotation` (7) | `current_root ‖ current_pub_seed`, signed by the **staged** tree under epoch $e+1$ |
 | `GuardianEscape` (8) | `current_guardian` |
+| `SetEscapeDelay` (9, v4) | `delay_secs` (u64) |
 
-Without transfer-hook accounts the `TransferToken` body is byte-identical to protocol v2. The Solana blockhash is
-not signed, so an intent can be produced offline and submitted later by any relayer, bounded by its expiry.
+The blockhash is not signed, so an intent can be produced offline and submitted later by any relayer, within its
+expiry.
 
-### 4.4 Verification algorithm (on chain, protocol v3)
+### 4.4 Verification algorithm (on chain, protocol v4)
 
 ```text
 authorize(tag, auth = (j, expiry, R, σ, π), body, tree ∈ {current, pending}):
-  1  require j < 64 and (j != 63 or tag == RotateRoot)                       InvalidLeafIndex / ReservedLeaf
-  2  if expiry == 0: require tag ∈ {RotateRoot, ConfirmRotation, RevokeLeaves}  ExpiryRequired
-     else: require slot <= expiry <= slot + 1,512,000                        SignatureExpired / ExpiryTooFar
-  3  require state owned by program, writable, 128 B, disc 0x50, version ∈ {2, 3}
-                                                     InvalidStateAccount / UnsupportedStateVersion
-  4  if tree == current: require bit j of spent == 0                         LeafAlreadySpent
-  5  if guardian set and tag != GuardianEscape: require guardian signed      GuardianSignatureMissing
+  1  require j < 64 and (j != 63 or tag == RotateRoot)                     InvalidLeafIndex / ReservedLeaf
+  2  if expiry == 0: require tag ∈ {ConfirmRotation, RevokeLeaves}
+                     or (tag == RotateRoot and j == 63)                    ExpiryRequired
+     else: require slot <= expiry <= slot + MAX_EXPIRY_HORIZON_SLOTS       SignatureExpired / ExpiryTooFar
+  3  require state owned, writable, 128 B, disc 0x50, version ∈ {2, 3, 4}  InvalidStateAccount / UnsupportedStateVersion
+  4  if tree == current: require bit j of spent == 0                       LeafAlreadySpent
+  5  if guardian set and tag != GuardianEscape: require guardian signed    GuardianSignatureMissing
                                                 and clear any escape timer
-  6  δ := digest(...); require verify(root(tree), seed(tree), j, δ, σ, π)   InvalidSignature
-  7  if tree == current: spent |= 1 << j ;  actions += 1 ; version := 3      (before any CPI)
+  6  δ := digest(...); require verify(root(tree), seed(tree), j, δ, σ, π) InvalidSignature
+  7  if tree == current: spent |= 1 << j ;  actions += 1 ; version := 4    (before any CPI)
+RotateRoot, after authorize: if a rotation is pending and j == 63, require
+     every other leaf spent                                                RotationAlreadyPending (I7)
 ```
 
-The pure rules of steps 1, 2 and 4 live in `programs/pq-wallet/src/policy.rs`, which property tests and fuzz
-targets call directly [R3][R15].
+The pure rules live in `programs/pq-wallet/src/policy.rs`; property tests and fuzz targets call them directly
+[R3][R15]. `MAX_EXPIRY_HORIZON_SLOTS` is 1,512,000 slots (about 7 days at 400 ms).
 
 ---
 
@@ -289,9 +288,10 @@ targets call directly [R3][R15].
 
 - **A1 (hash).** $T$ under a fixed $(\mathsf{seed}, \mathsf{ADRS})$ behaves as an independent random function to
   $n$-byte outputs for preimage and second-preimage search, the assumption under SLH-DSA [17].
-- **A2 (runtime).** The runtime enforces ownership, PDA signing, transaction signatures and the clock.
-- **A3 (state).** No leaf signs two different digests. The program enforces this for landed transactions and,
-  since v3, can be told to burn any leaf whose signature leaked (Section 6.4).
+- **A2 (runtime).** The runtime enforces ownership, PDA signing, transaction signatures and the clock (slot and
+  the bounded unix timestamp of Section 8.4).
+- **A3 (state).** No leaf signs two different digests. The program enforces it for landed transactions; revocation
+  and expiry bound what an unlanded signature can do; the client must not sign a leaf twice.
 
 ### 5.2 Forgery bounds
 
@@ -300,72 +300,91 @@ targets call directly [R3][R15].
 | Sign a new digest under an unused leaf | $\approx 2^{128}$ | $\approx 2^{64}$ | $2^{192}$ / $2^{96}$ |
 | Second preimage of a signed digest, $R$ fixed | $\approx 2^{128}$ | $\approx 2^{64}$ | $2^{192}$ / $2^{96}$ |
 | Forge a Merkle node | $\approx 2^{128}$ | $\approx 2^{64}$ | $2^{192}$ / $2^{96}$ |
-| Digest collision by the action composer without $R$ | $\approx 2^{64}$ | n/a | closed by $R$ |
-| **Forgery after one leaf signs two digests** | median $2^{29.05}$; 1st-99th percentile $2^{14.2}$ to $2^{44.6}$ | n/a | |
+| **Forgery after one leaf signs two digests** | median $2^{ 29.05 }$; 1st-99th percentile $2^{ 14.17 }$ to $2^{ 44.61 }$ | n/a | |
 
-**Derivation of the last row** [R16]. After signatures on digests $d$ and $d'$ the forger knows chain $i$ from
-$a_i = \min(d_i, d'_i)$ upward for all 35 chains and can sign any digest $m$ with $m_i \ge a_i$ everywhere,
-checksum digits included. The verifier accepts any randomizer, so the forger grinds $R$ at one hash per try. The
-success probability per try is computed exactly by dynamic programming over the checksum and checked against
-direct sampling. Over 20,000 random digest pairs the expected work has median $2^{29.05}$, mean of the exponent
-27.85, and quartiles $2^{20.0}$ and $2^{34.3}$. Version 1.0 quoted "$2^{20}$ to $2^{26}$" without a derivation; that
-range is roughly the lower quartile, and an independent estimate near $2^{29}$ is confirmed. One leaked second
-signature is therefore practically exploitable, which is why A3 is enforced on chain in v3.
+After signatures on two digests the forger knows each chain from the lower of the two digits upward and can sign
+any digest that dominates them, checksum included, grinding $R$ at one hash per try. The success probability is
+computed exactly by dynamic programming and checked by sampling; over 20,000 random pairs the expected
+work has median $2^{ 29.05 }$ and quartiles $2^{ 20.0 }$ and $2^{ 34.3 }$ [R16].
+**A second signature on any leaf is practically exploitable, and any leaf can sign any action, rotation
+included.** Every design choice below is weighed against this.
 
 ### 5.3 Multi-target resistance and the randomizer
 
 Each $(\mathsf{seed}_e, \mathsf{ADRS})$ names a distinct function across chain positions, leaves, trees, wallets
-and deployments, so preimage searches do not amortize across targets, the argument used for $n = 16$ in
-SLH-DSA-128 [17][21]. Without $R$, whoever composes an `Execute` could search offline for two colliding bodies in
-$\approx 2^{64}$ work; with $R$ unpredictable before signing, the attack becomes a second-preimage search.
+and deployments, so searches do not amortize across targets [17][21]. With $R$ unpredictable before signing, a
+composer of an `Execute` cannot pre-compute colliding bodies.
 
-### 5.4 Replay, binding and expiry
+### 5.4 Replay, binding and expiry: what is allowed without an expiry, and why
 
-Replay of a landed action fails at step 4; replay across wallets, deployments or trees fails at step 6, because
-the digest and the tweak seed differ. Since v3 every non-rotation intent carries an expiry at most 1,512,000 slots
-(7 days at 400 ms) ahead, so a signed intent that never landed cannot stay valid indefinitely (SR-10). Rotation
-and revocation may use expiry 0 because they are deterministic and only reduce what the keys can do.
+Replay of a landed action fails at step 4; replay across wallets, deployments or trees fails at step 6. Every action
+carries an expiry at most 1,512,000 slots ahead **except**:
 
-### 5.5 What hybrid mode is worth after a quantum break
+- **`RevokeLeaves`.** It only burns leaves: landing it late can only remove capability.
+- **`ConfirmRotation`.** It can only install the tree that is staged at that moment, over the current root its body
+  names, under epoch $e+1$; once it or any confirmation lands it can never verify again (Section 5.7).
+- **`RotateRoot` signed by leaf 63.** Version 2.1 justified expiry 0 for rotation as "only reducing what the keys can
+  do". **That justification was wrong for rotation (second review, item 8)**: a stage *changes* the pending tree,
+  and leaf 63 cannot be revoked, so a leaked, unlanded leaf-63 stage stayed landable for the whole epoch and could
+  replace a rotation the owner had staged. Protocol v4 keeps expiry 0 for a leaf-63 stage for a different reason
+  and closes the replacement. A leaf-63 stage without an expiry has a digest that depends only on the seed, the tree
+  and the leaf, so a retry on any device, including a restored one without the local record, signs **identical
+  bytes**; with an expiry, such a retry would put a second message on leaf 63, which by Section 5.2 allows a forged
+  stage of an attacker's tree and a takeover. Requiring an expiry on every stage was implemented first, and reverted
+  for exactly this reason (commit `b74b8e3`). Instead, v4 adds **I7: a leaf-63 stage may create a pending rotation
+  but never replace one**, unless leaf 63 is the last unspent leaf, so that I3 still holds.
 
-**Inference.** The Ed25519 guardian adds a second, independent assumption *before* a CRQC exists: an attacker
-then needs both a hash-based forgery (or a client bug that reuses a leaf, Section 5.2) and the guardian's key. After
-a CRQC can recover Ed25519 keys, the guardian contributes nothing to safety against that attacker, and the wallet
-is exactly as strong as its PQ signature. It does not become weaker: an attacker holding only the recovered
-guardian key can neither move funds nor start or cancel a guardian escape, because both need the PQ signature
-(Section 8.2). The recommended path is to replace an Ed25519 guardian by a post-quantum one before that point: a
-Squads vault whose members are PQ wallets, or Squads' own lattice signers [12], both of which this program accepts
-as guardian (Section 8.3).
+Every other stage needs an expiry and may replace a pending rotation (that is how a wrong stage is corrected); a
+leaked one can also be revoked. The SDK signs every expiring intent 300 slots ahead (about
+120 seconds at 400 ms), not days.
+
+**What a leaked stage can still do, exactly** (tested in `protocol_v3.rs` [R15]). With nothing staged, a leaked leaf-63
+stage can stage the tree it names, once (landing it burns leaf 63). If that tree is the owner's next tree, which the
+SDK always derives deterministically, nothing is lost. If it is a wrong tree (a client bug), the owner's confirmation
+fails, nothing is installed, and the owner restages from another leaf. A leaked stage from another leaf can replace a
+pending rotation only until its expiry, and not after the owner revokes it. A confirmed rotation moves the epoch,
+which kills every stage and confirmation signed for the previous tree. Residual: an owner who has spent every leaf
+but 63 and also leaked a wrong leaf-63 stage cannot rotate; we found no way to close this without giving up I3.
+
+### 5.5 What hybrid mode is worth, with and without the escape
+
+**Inference (aligned with Section 8, second review, item 7).** The Ed25519 guardian adds a second, independent
+factor before a CRQC exists, *but only for wallets that did not opt into the escape*:
+
+- **Escape off (the v4 default).** An attacker needs a hash-based forgery (or a client that reuses a leaf) **and**
+  the guardian's key, or the guardian's cooperation. A lost guardian then freezes the wallet.
+- **Escape on.** An attacker who holds the PQ seed alone can remove the guardian after the opted-in delay
+  (1 to 365 days) if the guardian co-signs nothing in between. The
+  guardian is then a delay and an alarm, not a second factor; the watcher of Section 8.3 is what makes the alarm
+  real. Version 2.1 described the guardian as a second factor without this condition, and the escape as always on.
+
+After a CRQC can recover Ed25519 keys, the guardian adds nothing against that attacker in either mode. It does
+not weaken the wallet: the guardian's key alone can neither move funds nor start, complete or cancel an escape
+alone in a way that helps it (cancellation only helps the owner).
 
 ### 5.6 Front-running `Initialize`
 
 `Initialize` takes no PQ signature, but the wallet id is the first root, so a front-runner can only create the
-identical state; a zero root is refused in v3; a pre-funded state address is topped up instead of failing [R3].
+identical state; a zero root is refused; a pre-funded state address is topped up instead of failing [R3].
 
 ### 5.7 Proof of possession at rotation
 
-Version 1.0 installed a new root on the old tree's signature alone, so a client bug could rotate to a tree nobody
-can sign under and freeze the wallet (SR-11). In v3, `RotateRoot` only *stages* the tree; `ConfirmRotation` must be
-signed by a leaf of the staged tree under epoch $e+1$ over the replaced root. Until then the current tree keeps
-working, and a spare leaf can restage. The mutation that authenticates `ConfirmRotation` with the current tree is
-caught by the tests [R15].
+`RotateRoot` only *stages* the tree; `ConfirmRotation` must be signed by a leaf of the staged tree under epoch
+$e+1$ over the replaced root. Until then the current tree keeps working. With I7, a stage that the owner landed
+cannot be replaced by a leaked leaf-63 stage (Section 5.4).
 
 ### 5.8 Comparison with NIST SP 800-208 and conformance
 
-| | SP 800-208 LMS/HSS, XMSS [18] | This scheme |
-|---|---|---|
-| Hash outputs | $n = 24$ or 32 (SHA-256/192, SHA-256, SHAKE256 variants) | $n = 16$ (or 24) |
-| Key generation and signing | "shall only be validated for use within hardware cryptographic modules", FIPS 140 Level 3 or higher, no export of private keys (§8.1) | software, from a 32-byte seed |
-| State | the module increments and persists the leaf index before releasing a signature (§8.1) | bitmask on chain; client reserves leaves; on-chain revocation |
-| Validation | CAVP/CMVP | none |
-
-The construction follows the WOTS+ and Merkle structure of SLH-DSA and RFC 8391's tweakable hashing, but it is not
-byte-compatible with either and uses $n = 16$, below SP 800-208's minimum. Rust and TypeScript implementations agree
-bit for bit through committed vectors [R2]. The standard-conformant path is Section 10.3.
+| | SP 800-208 LMS/HSS, XMSS [18] | This scheme | HSS/LMS build (Section 10.3) |
+|---|---|---|---|
+| Hash outputs | $n = 24$ or 32 | $n = 16$ (or 24) | $n = 24$ or 32 |
+| Key generation and signing | in a FIPS 140 Level 3 module, no key export (§8.1) | software seed | intended for an HSM; tests use a software signer |
+| State | the module persists the leaf index before releasing a signature | bitmask on chain; client reserves leaves | the module's counter, **and** an on-chain monotone index |
+| Validation | CAVP/CMVP | none | none (RFC test vectors only) |
 
 ---
 
-## 6. On-chain architecture (protocol v3)
+## 6. On-chain architecture (protocol v4)
 
 ### 6.1 Accounts
 
@@ -373,13 +392,14 @@ bit for bit through committed vectors [R2]. The standard-conformant path is Sect
 flowchart LR
   subgraph Client["Client: SDK in web, extension, mobile, CLI"]
     Seed["32-byte master seed"] -->|"PRF per epoch e"| Tree["64 WOTS+ keys<br/>Merkle tree, h = 6"]
-    Tree -->|"R, sign leaf j"| Auth["684-byte auth header"]
+    Tree -->|"R, sign leaf j"| Auth["auth header"]
   end
   FeePayer["Fee payer (no authority)"]
   subgraph Chain["Solana"]
     Prog["pq-wallet program"]
-    State["State PDA, 128 B"]
-    Pending["Pending PDA, 40 B<br/>(between stage and confirm)"]
+    State["State PDA"]
+    Pending["Pending PDA<br/>(between stage and confirm)"]
+    Escape["Escape-policy PDA<br/>(only if opted in, v4)"]
     Wallet["Wallet PDA (persistent address)"]
     Targets["System, SPL Token, Token-2022,<br/>loader-v3, Squads v4, any program"]
   end
@@ -388,20 +408,20 @@ flowchart LR
   Tx --> Prog
   Prog --> State
   Prog --> Pending
+  Prog --> Escape
   Prog -->|"invoke_signed"| Targets
   Wallet -. "signer / authority / Squads member" .-> Targets
 ```
 
-All PDAs are seeded with $\mathsf{vault\_id} = \rho_0 \Vert \mathsf{PK.seed}_0$: state (`pq-state`, program-owned),
-wallet (`pq-wallet`, system-owned, the user's address) and pending (`pq-pending`, program-owned, only while a
-rotation is staged).
+All PDAs are seeded with $\mathsf{vault\_id} = \rho_0 \Vert \mathsf{PK.seed}_0$: state (`pq-state`), wallet
+(`pq-wallet`, the user's address), pending (`pq-pending`) and, since v4, escape policy (`pq-escape`).
 
-### 6.2 State layout and version dispatch (SR-26)
+### 6.2 State layout and version dispatch
 
 | Offset | Size | Field |
 |---:|---:|---|
 | 0 | 1 | discriminator `0x50` |
-| 1 | 1 | version (3; a 2 is read and relabeled on the first action) |
+| 1 | 1 | version (4; 2 and 3 are read and relabeled on the first action) |
 | 2-3 | 2 | state and wallet bumps |
 | 4 | 4 | epoch |
 | 8 | 8 | spent bitmask |
@@ -410,12 +430,13 @@ rotation is staged).
 | 56 | 16 | root |
 | 72 | 16 | public seed |
 | 88 | 32 | guardian (zero = PQ only) |
-| 120 | 8 | `escape_after` slot (zero = none); reserved and zero in v2 |
+| 120 | 8 | `escape_after`: v4 a unix timestamp in seconds; v3 a slot, **never read as a v4 timer** |
 
-The v3 layout is byte-compatible with v2, so the in-place upgrade from the v0.3.1 build keeps every Devnet wallet
-usable, unlike the v1 → v2 upgrade (SR-26). Protocol v1 and unknown versions are refused with
-`UnsupportedStateVersion` rather than misread [R3]. A later layout change must add an account, as the pending
-rotation does, because Pinocchio 0.12 exposes no safe account-resize call.
+The 128-byte layout is unchanged, so every v2 and v3 wallet stays usable. The escape timer's unit changed;
+a v3 timer is ignored while the version byte is below 4 and is cleared or overwritten by the next guardian co-signed
+action or escape start (test `a_v3_escape_timer_does_not_survive_the_upgrade`) [R3][R15]. The escape policy is a
+separate 48-byte account: delay and the guardian it was made with. The pending account is 40
+bytes.
 
 ### 6.3 Instruction set
 
@@ -423,40 +444,52 @@ rotation does, because Pinocchio 0.12 exposes no safe account-resize call.
 |---:|---|---|---:|---:|---:|
 | 0 | `Initialize { root, pub_seed }` | n/a | 33 | 269 | 7,539 |
 | 1 | `TransferSol` | no | 693 | 995 | 42,180 |
-| 2 | `TransferToken` (`TransferChecked`, SPL Token and Token-2022, up to 8 hook accounts) | no | 694 (698 with 3 hooks) | 1,062 (1,165) | 41,142 (52,407) |
-| 3 | `Execute` (≤ 16 inner accounts) | no | 702 (system transfer) | 1,005 | 42,193 |
-| 4 | `RotateRoot` (stage) | yes | 717 | 1,019 | 43,524 |
-| 5 | `SetGuardian` | no | 717 | 1,018 | 41,576 |
-| 6 | `RevokeLeaves { mask }` | yes | 693 | 896 | 41,223 |
-| 7 | `ConfirmRotation` | yes | 685 | 954 | 42,778 |
-| 8 | `GuardianEscape` | no | 685 | 888 | 41,947 (start), 39,037 (complete) |
+| 2 | `TransferToken` (no hooks / 3 hook accounts) | no | 694 / 698 | 1,062 / 1,165 | 41,142 / 52,407 |
+| 3 | `Execute` (system transfer) | no | 702 | 1,005 | 42,193 |
+| 4 | `RotateRoot` (stage) | leaf 63 only | 717 | 1,019 | 43,881 |
+| 5 | `SetGuardian` | no | 717 | 1,018 | 41,575 |
+| 6 | `RevokeLeaves { mask }` | yes | 693 | 896 | 41,224 |
+| 7 | `ConfirmRotation` | yes | 685 | 954 | 42,777 |
+| 8 | `GuardianEscape` (start / complete) | no | 685 | 921 | 43,584 / 41,676 |
+| 9 | `SetEscapeDelay { delay_secs }` (v4) | no | 693 | 1,092 | 45,349 |
 
-Errors 16-24 are new in v3 (`ExpiryRequired`, `ExpiryTooFar`, `InvalidRevocation`, `InvalidPendingRotation`,
-`InvalidRotation`, `NoGuardian`, `EscapeNotReady`, `UnsupportedStateVersion`, `TooManyHookAccounts`). Every key
-management transition emits a `sol_log_data` event for monitoring (SR-47) [R3].
+**Transfer-hook accounts, measured per format (second review, item 6).** Version 2.1 said "up to 8 hook accounts".
+The program accepts up to 8, but each costs 34 bytes (key, index and
+signed flag), and the transaction must fit its format. Measured by serializing the real instruction: a legacy
+transaction fits **4** hook accounts (with five it is 1,233 bytes, one over the
+limit), a v1 transaction all 8; at $n = 24$, where every transfer already needs v1, legacy fits
+0 and v1 8 [R1][R11]. A v0 transaction can take hook accounts from lookup
+tables; we did not measure it. Errors 25-28 are new in v4 (`EscapeDisabled`, `InvalidEscapeDelay`,
+`InvalidEscapePolicy`, `RotationAlreadyPending`); every key-management transition emits a `sol_log_data` event.
 
 ### 6.4 One-time-key lifecycle
 
 ```mermaid
 stateDiagram-v2
   [*] --> Free
-  Free --> Reserved: SDK reserves leaf j (lock or compare-and-set)
+  Free --> Reserved: SDK reserves leaf j before signing (lock or compare-and-set)
   Reserved --> Spent: transaction lands, bit j set before any CPI
   Reserved --> Exposed: signature public, transaction failed or dropped
-  Exposed --> Spent: RevokeLeaves burns j on chain (v3)
-  Exposed --> [*]: expiry passes (v3: at most 7 days)
+  Exposed --> Spent: RevokeLeaves burns j on chain
+  Exposed --> Burned: intent expires unlanded
+  Burned --> Spent: RevokeLeaves (optional, makes it visible on chain)
   Spent --> [*]: ConfirmRotation starts tree e+1
+  Burned --> [*]: ConfirmRotation starts tree e+1
 ```
 
-Program invariants, each checked by property tests over the exact functions the program runs [R15]: (I1) within a
-tree a bit only goes from 0 to 1; (I2) a set bit never authorizes again; (I3) leaf 63 is spent only by
-`RotateRoot` and can never be revoked, so every tree keeps a path to a successor; (I4) `ConfirmRotation` is the
-only reset and leaves exactly the confirming leaf set; (I5) non-rotation actions carry a bounded expiry. A
-stateful test drives random sequences of transfers, revocations, stages, confirmations and replays through the
-real program and compares the bitmask, epoch and pending account with a model after every step [R15].
+**An exposed leaf stays burned (second review, item 9).** Version 2.1's diagram ended "Exposed → [*]: expiry
+passes", which read as if the leaf became usable again. It never does: an expired signature still reveals chain
+values, and a second signature on the leaf is exploitable (Section 5.2). The SDK records every leaf as attempted
+before anything is signed and never hands it out again in that tree, whatever happened to the transaction or its
+expiry (test `item 9: an exposed leaf stays burned after its intent expires`) [R6].
 
-The SDK keeps leaves 61 and 62 free as rotation fallbacks, so regular actions per tree are 60 in v3 (leaf 0 of
-every tree after the first confirms the rotation).
+Program invariants, each checked by property tests over the exact functions the program runs [R15]: (I1) within a
+tree a bit only goes from 0 to 1; (I2) a set bit never authorizes again; (I3) leaf 63 is spent only by `RotateRoot`
+and can never be revoked; (I4) `ConfirmRotation` is the only reset; (I5) every action but `ConfirmRotation`,
+`RevokeLeaves` and a leaf-63 stage carries a bounded expiry; (I6) no escape without an opt-in for the current
+guardian, and never before its delay; (I7) a leaf-63 stage never replaces a pending rotation unless it is the last
+leaf. Two stateful model tests drive random sequences through the real program and compare its state with a model
+after every step (Section 14.2).
 
 ---
 
@@ -471,53 +504,84 @@ every tree after the first confirms the rotation).
 | Account keys (fee payer, state, wallet, destination, System, program) | 1 + 192 |
 | Blockhash | 32 |
 | Instruction header and 4 account indices | 3 + 4 |
-| Data length + data ($1 + 684 + 8$) | 2 + 693 |
+| Data length + data | 2 + 693 |
 | **Total** | **995** |
-
-This reproduces the measured value exactly (**Derived** from [R1]).
 
 ### 7.2 Formats
 
 | Format | Limit | Lookup tables | Built by | Used for |
 |---|---:|---|---|---|
-| legacy | 1,232 B | no | web3.js | default; every n = 16 action |
-| v0 | 1,232 B | yes | web3.js `MessageV0` | many-account `Execute` (DeFi routes) |
-| v1 | 4,096 B | no | `src/tx-format.ts`, from SIMD-0385 | n = 24, 16-account `Execute`, atomic rotation, Squads proposals |
+| legacy | 1,232 B | no | web3.js | default for every $n = 16$ action |
+| v0 | 1,232 B | yes | web3.js `MessageV0` | many-account `Execute` |
+| v1 | 4,096 B | no | `src/tx-format.ts`, from SIMD-0385 | $n = 24$, HSS/LMS, 16-account `Execute`, atomic rotation, Squads, Vector |
 
-The same SOL transfer is 1,007 bytes in v1 (12 bytes of config values and headers more than legacy) at the same
-cost [R1]. A rotation's two steps fit one v1 transaction (1,723 B, 90,200 CU), so v1 clients rotate atomically.
-A 16-account `Execute` needs v1 (1,493 B) [R1].
-
-### 7.3 v1 configuration
-
-Every v1 transaction built by the SDK sets a compute-unit limit (default 400,000) and a loaded-accounts data
-limit (default 256 KiB; the integration tests use 4 MiB because Token-2022 is large). The v1 encoder reproduces
-the messages of Rust `solana-message` 4.6 byte for byte, and LiteSVM executes the vector [R12].
+The same SOL transfer is 1,007 bytes in v1 (42,604 CU). A rotation's
+two steps fit one v1 transaction (1,723 B,
+93,153 CU). The v1 encoder reproduces Rust `solana-message` byte for
+byte [R1][R12]. The SDK is built on `@solana/web3.js` 1.x, not on its successor `@solana/kit`; Section 17.1 records
+the migration.
 
 ---
 
-## 8. Hybrid mode, guardian escape and Squads guardians
+## 8. Hybrid mode, the opt-in guardian escape and Squads guardians
 
 ### 8.1 Hybrid mode
 
-`SetGuardian` stores an account that must sign every PQ-authorized instruction (except `GuardianEscape`). Enabling
-or changing it requires the PQ signature, the current guardian and the new guardian (proof of possession).
-Guardian = fee payer costs 1 byte (996 B); a separate guardian costs 97 bytes (1,092 B) [R1].
+`SetGuardian` stores an account that must co-sign every PQ-authorized instruction except `GuardianEscape`.
+Enabling or changing it requires the PQ signature, the current guardian and the new guardian. Guardian = fee payer
+costs one byte (996 B); a separate guardian
+1,092 B [R1].
 
-### 8.2 Timelocked escape from a lost guardian (gap 10)
+### 8.2 The escape is opt-in (second review, items 7 and 17)
 
-A lost guardian used to freeze a hybrid wallet. `GuardianEscape`, signed by the PQ key alone, starts a timer of
-1,512,000 slots (about 7 days); a second call after it removes the guardian. Any action co-signed by the guardian
-in between, including `SetGuardian`, cancels the timer. An attacker with only the PQ key must therefore stay
-undetected for 7 days while the guardian is reachable; an attacker with only the guardian key can neither start
-nor cancel an escape [R3][R15].
+Version 2.1 let the PQ key alone remove any guardian after 7 days. In v4, `GuardianEscape` fails with
+`EscapeDisabled` unless the owner **and** the current guardian signed `SetEscapeDelay`, which stores a per-wallet
+delay between 1 and 365 days in a policy account bound to that guardian; a
+later guardian must opt in again. With the escape on: the first PQ-only `GuardianEscape` starts a timer, a second one
+after the delay removes the guardian, and any action the guardian co-signs in between cancels it. With the escape off
+the PQ key alone can never remove the guardian, and a lost guardian freezes the wallet: the owner chooses which risk
+to carry. Tests: `escape_is_off_unless_owner_and_guardian_opt_in`,
+`escape_opt_in_is_bound_to_the_guardian_it_was_made_with`, and the escape model test [R15].
 
-### 8.3 A Squads vault as guardian
+### 8.3 The watcher
 
-The guardian may be any signer, including a program PDA. In LiteSVM, a 2-of-2 Ed25519 Squads v4 multisig's vault
-was set as guardian through `vault_transaction_execute`; afterwards a PQ transfer needed both the PQ signature and
-the Squads approval, and a forged PQ signature with Squads approval failed [R14]. The Squads-executed PQ transfer
-costs 70,540 CU in a 584-byte v1 transaction (the PQ signature travels in the stored Squads transaction).
+`packages/sdk/src/monitor.ts` decodes the program's events, only from the wallet program's own log frames (a program
+called through `Execute` cannot forge one), and `scripts/escape-watch.ts` polls each wallet's state and history and
+prints or POSTs an alert: critical for an escape started, completed or running, warning for opt-in changes and
+guardian changes. It is read-only and Apache-2.0 [R6]. Run once against the Devnet wallet whose escape was started and
+cancelled (Section 12.4), it reported the escape start as critical and the opt-in, opt-out and guardian changes as
+warnings (`docs/assurance/escape-watch-devnet.log`). That run first crashed: the watcher, the leaf-history scan and
+the web authority scanner asked the RPC for transaction version 0 at most, and the RPC refuses the v1 (SIMD-0385)
+transactions this SDK sends. A restored device could not sign for a wallet that had ever sent one (the scan fails
+closed), and the watcher stopped before any alert. All three now accept version 1, the tests' fake RPC refuses a
+version above the one stated, and two regression tests fail on the old code (SR-65) [R6]. The watcher also no longer exits
+when one polling pass fails (SR-66).
+
+### 8.4 Seconds, not slots, for the escape; slots for expiry (item 17)
+
+The escape timer uses `Clock::unix_timestamp`. Agave computes it as the stake-weighted median of validators' vote
+timestamps and bounds it, since the start of the epoch, to at most 25% faster and 150% slower than the
+proof-of-history estimate (`MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST = 25`, `..._SLOW_V2 = 150`) [26]. A day-scale delay
+exists for a human to notice, so it should be measured in the human's time: a slot count is exact for the program but
+its wall-clock length varies with slot times, which the protocol does not bound. The timestamp's bounds also say what
+it costs: moving it requires a stake-weighted majority of vote timestamps, and even then an escape can complete no
+earlier than about four fifths of the opted-in delay of estimated time. Signature expiry stays in slots: it is short,
+the signer reads the slot it signs at, and a tight exact bound on exposure matters more there than wall-clock meaning.
+
+### 8.5 A Squads vault as guardian, and its exposure (second review, item 10)
+
+The guardian may be any signer, including a Squads vault. In LiteSVM a 2-of-2 multisig's vault became the guardian
+through `vault_transaction_execute` (57,988 CU, 485 B); a PQ transfer then needed the PQ
+signature and the Squads approval (70,539 CU, 584 B) [R14]. The price: **the PQ signature
+is stored in the Squads transaction account when the transfer is proposed, so it is public through approvals and the
+time lock**. The test `squads_guardian_pq_signature_is_public_before_execution` shows that the signature bytes are
+readable in that account; that it cannot land outside Squads (`GuardianSignatureMissing`); that a time lock longer
+than the expiry makes execution fail with `SignatureExpired`, leaving an unspent leaf whose signature is public; and
+that the owner then burns it with `RevokeLeaves`, which needs another Squads proposal [R14]. The SDK's
+`squadsGuardianExpiry` sizes the expiry to cover time lock and voting at 350 ms per slot and refuses
+combinations beyond the horizon (about 6.1 days in total). A public, unlanded signature is not a
+forgery risk by itself (one signature per leaf); it becomes one only if the client later signs that leaf again, which
+the SDK prevents (Section 6.4).
 
 ---
 
@@ -526,15 +590,14 @@ costs 70,540 CU in a 584-byte v1 transaction (the PQ signature travels in the st
 ### 9.1 Loader-v3 authority held by the wallet
 
 A program's upgrade authority can be the wallet PDA; upgrades and hand-offs are loader-v3 instructions wrapped in
-`Execute`, signed byte for byte. Before signing an upgrade the SDK requires the buffer's authority to be the wallet
-and its SHA-256 to match the expected ELF (SR-05), in the Apache-2.0 core (`loader-v3.ts`). A PQ-signed upgrade
-costs 46,154 CU mean in 1,135 bytes [R1].
+`Execute`. Before signing an upgrade the SDK checks that the buffer's authority is the wallet and that its SHA-256
+matches the expected ELF. A PQ-signed upgrade costs 46,154 CU in
+1,135 bytes [R1].
 
-### 9.2 M-of-N post-quantum thresholds and time locks through Squads (gaps 2, 10)
+### 9.2 M-of-N post-quantum thresholds and time locks through Squads
 
-Squads v4 checks a member as a `Signer` and does not distinguish wallets from PDAs (`proposal_vote.rs`, read via
-[14]). In LiteSVM, three PQ wallet PDAs formed a 2-of-3 Squads multisig with a one-hour time lock whose vault held a
-program's upgrade authority. Every Squads call was a PQ-signed `Execute` [R14]:
+Squads v4 checks a member as a `Signer` and does not distinguish wallets from PDAs [14]. In LiteSVM three PQ wallet
+PDAs formed a 2-of-3 multisig with a one-hour time lock whose vault held a program's upgrade authority [R14]:
 
 | Step | CU | Bytes (v1) |
 |---|---:|---:|
@@ -542,97 +605,152 @@ program's upgrade authority. Every Squads call was a PQ-signed `Execute` [R14]:
 | PQ `Execute` → `vault_transaction_create` (upgrade) | 76,894 | 1,367 |
 | PQ `Execute` → `proposal_create` | 50,450 | 1,092 |
 | PQ `Execute` → `proposal_approve` | 49,462 | 1,048 |
-| PQ `Execute` → `vault_transaction_execute` → loader-v3 `Upgrade` | 71,308 | 1,321 |
+| PQ `Execute` → `vault_transaction_execute` → loader-v3 `Upgrade` | 71,306 | 1,321 |
 
-One approval was refused (`InvalidProposalStatus`), two approvals inside the time lock were refused
-(`TimeLockNotReleased`), and after one hour the upgrade landed. The Squads v4 mainnet program has no upgrade
-authority (read on chain) [R14]. **Inference:** we do not implement thresholds in the wallet program, because
-Squads v4 is audited and immutable, and an in-program threshold would add state, signatures (684 B each) and
-unaudited code to the trust anchor.
+One approval was refused, approvals inside the time lock were refused, and after the time lock the upgrade landed.
+The Squads v4 program is immutable on mainnet; **on Devnet it is upgradeable by an Ed25519 key**
+(`HM5y4mz3…`, read 2026-12-16), so the Devnet stage 2 below rests on a
+Squads program that a classical key can change [R20].
 
-### 9.3 Governance of this program (SR-06)
+### 9.3 Governance of this program and the mandatory upgrade rehearsal (second review, item 13)
 
-Since December 15, 2026, 22:25 UTC, the Devnet program's upgrade authority is no longer an Ed25519 key. It is
-`E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj`, a PQ wallet PDA of the program itself (state
-`Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS`) in hybrid mode, with the former deployer key
-`EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB` as guardian. The order was `Initialize`, `SetGuardian`, then the
-deployer's loader-v3 `SetAuthority` (`3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y`),
-so the PDA never held the authority without the guardian [R5].
+Since December 15, 2026 the Devnet program's upgrade authority is `E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj`, a PQ
+wallet PDA of the program itself in hybrid mode with the former deployer key as guardian; an Ed25519-signed upgrade
+and a PQ signature without the guardian both failed on chain, and a PQ + guardian self-upgrade to the identical ELF
+landed (40,194 CU, 1,104 B) [R5]. On 2026-12-16 the same authority
+upgraded the program from `c6f4c2d5…` (v0.4.0, 46,800 B) to the build measured here
+(`8b1666ce…`): a permissionless `ExtendProgram` of 10,240 bytes (4,496 needed; the
+loader's minimum is larger), then a PQ + guardian `Execute` into loader-v3 `Upgrade` (42,254 CU,
+1,104 B); the upgraded ProgramData was read back and hashes to the measured ELF [R5][R10].
 
-An upgrade now needs a Merkle-Winternitz signature and the guardian's co-signature. On chain, an upgrade signed
-by the former Ed25519 authority failed (`IncorrectAuthority`), and so did a valid PQ signature without the
-guardian (`GuardianSignatureMissing`). A PQ + guardian `Execute` of loader-v3 `Upgrade` then redeployed the identical
-ELF (40,194 CU, 1,104 B); the hash is still `c6f4c2d5…`. A wallet governing the program that verifies its
-signatures had not been tested before, so the whole sequence first ran on a throwaway copy of the same ELF. That run
-also showed that `ExtendProgram` stays permissionless after the hand-off and that PQ + guardian can hand the
-authority back to an Ed25519 key, the emergency path if a future build must be rolled back by hand. The copy was
-closed afterwards [R5].
+**The circularity.** The wallet that governs the program is verified by the program. An upgrade to a build whose
+authorization path is broken would therefore lose the authority for good and freeze the program, and every wallet.
+v0.5.0 makes a rehearsal of every upgrade mandatory (`tests/integration/tests/upgrade_rehearsal.rs`, run in CI on
+every push):
 
-What this does and does not give. A stolen Ed25519 key, or a CRQC that recovers it, can no longer change the
-program, because the PQ signature is required. One maintainer still holds both factors, and there is no time lock.
-`docs/GOVERNANCE.md` [R17] keeps the next step: a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock,
-scripted in `self-governance-devnet.ts`, then a freeze after review and bake-in. It also states the circular
-dependency (the members sign through the program they govern) and its mitigations. The build is verifiable: `scripts/verify-build.sh`
-rebuilds any tag from a clean archive with the pinned toolchain; v0.3.1 rebuilds to the hash Devnet serves, and CI
-rebuilds the release on a clean runner [R17].
+1. the ELF Devnet serves today (fetched read-only and checked against `docs/deployment.json`) is deployed to a copy
+   with the live ProgramData capacity;
+2. the copy's authority goes to a PQ + Guardian wallet of the copy;
+3. the ProgramData is extended if the candidate does not fit (permissionless; the loader refuses extensions below
+   10,240 bytes);
+4. the copy is upgraded to the candidate under the live code;
+5. **the candidate upgrades itself again under its own code**;
+6. the candidate still authorizes PQ actions on state written by the live build, and can hand the authority back.
+
+A mutant whose `Execute` cannot reach loader-v3 passes step 4 and fails step 5: the rehearsal alone kills it [R15].
+`pq-governance:devnet upgrade` refuses a candidate unless both this record and a Devnet rehearsal on a throwaway copy
+(`rehearse-upgrade`) cover exactly the live → candidate transition. Both ran before the upgrade above: the LiteSVM
+rehearsal from `c6f4c2d5…` (it found that the v4 build needs an `ExtendProgram`; its record is in the git
+history of `docs/assurance/upgrade-rehearsal.json`), and a Devnet rehearsal of
+13 transactions on a copy closed afterwards (2 rejected attacks; the upgrades signed
+under the live code and under the candidate cost 42,263 and 40,233 CU) [R5]. The first
+Devnet attempt stopped after both upgrades had passed, at a test transfer from a governance wallet the script had not
+funded; the script was fixed and the rehearsal rerun in full, and the first copy was recovered and closed. Since the
+upgrade, CI rehearses the live build (`8b1666ce…`) upgrading to the candidate, today the same build
+(`8b1666ce…`: 42,250 CU under the live code, 46,250 CU under the candidate): the gate for the
+next upgrade. After the upgrade the loader left the ProgramData exactly as large as the new ELF, so a larger build
+will need another extension.
+
+**Stage 2 (run on 2026-12-16).** The authority now sits with the vault `733bFXbP…` of the Squads multisig
+`95QqjuE9…`: 2-of-3, a time lock of 86,400 seconds, no config authority, and three
+members that are PQ wallets of this program. An upgrade needs two PQ-signed approvals and the time lock; no Ed25519
+key and no single PQ seed can change the program. `handoff-to-squads`, signed by the stage-1 PQ + guardian authority
+(45,517 CU), refuses unless the multisig on chain is exactly that. A 24-hour time lock
+means no proposal of this multisig can be executed on the day it is created, so the proposal path was proven first
+on a twin multisig of the same three wallets with time lock 0 (a harmless SPL Memo signed by the vault: created,
+approved, executed; 111,707 CU for the execution), and on the real multisig the same proposal was approved
+by two members and its execution refused on chain by the time lock (16 transactions, 1 rejected
+attempt) [R5]. The operator chose to hand off on that evidence rather than wait a day for the real multisig to
+execute it. Running the path on Devnet found that the SDK's v1 default limit on loaded account data (256 KiB) could
+not load the Squads program at all; LiteSVM does not enforce that limit, so the composition tests of Section 9.2
+had not seen it (SR-67, fixed). **Limits:** the three member seeds are held today by one maintainer, so the
+threshold guards against one leaked seed, not against that maintainer; the members are wallets of the program they
+govern, so the circularity above remains and the rehearsal stays mandatory; and on Devnet Squads itself is
+upgradeable by an Ed25519 key (Section 9.2).
+
+### 9.4 A member that does not depend on this program (second review, item 11)
+
+The roadmap of v2.1 deferred a non-circular member because "no lattice signer program" existed to test against. That
+was out of date. Verified at the origin on 2026-12-16: Blueshift's Vector README (commit `4a6177e`)
+says "Vector 2.0 is not deployed and no audit of it is complete", and its program id holds no program on Devnet or
+mainnet; Vector's Falcon-512, ML-DSA-44 and XMSS verifier programs are deployed on both clusters, all upgradeable by
+one system-owned (Ed25519) key `b1ueHzJn…`; the Winternitz verifier's id is a placeholder [27][R20].
+The claim that Squads tested a Vector PDA as a multisig member is **not supported by any source we read** (the Squads
+v4 and smart-account repositories, Vector's issues, and Altitude's framework page); we did not rely on it.
+
+We tested it ourselves. In LiteSVM, against the real Squads v4 program, a Vector account controlled by a Falcon-512 key
+(Vector and its verifier at commit `4a6177e`, SHA-256 pinned) joined two PQ wallets of this program in a
+2-of-3 multisig. One PQ approval plus the Vector approval (Falcon `Verify`, `Advance` and `Passthrough` to
+`proposal_approve`: 185,831 CU, 1,116 B) executed a vault transfer (68,386 CU); replaying the
+Vector approval failed [R19]. These costs are from one run: the Falcon key and signature are random, so the CU vary
+from run to run, and CI does not compare this file byte for byte. **Inference.** Such a multisig needs one hash-based and one lattice-based approval, so a
+break of either family alone does not reach the threshold, and a defect in this program cannot stop the Vector member
+from voting. It is not deployable on Devnet today (Vector is not deployed), and the Falcon member's security also
+rests on its verifier's Ed25519 upgrade key.
 
 ---
 
-## 10. Key custody: where the seed lives, and HSMs
+## 10. Key custody: software seeds, HSMs and the HSS/LMS build
 
-### 10.1 Where the seed lives today
+### 10.1 Where the seed lives today (SR-12 still open)
 
 All one-time keys of all trees derive from one 32-byte master seed. Whoever reads it controls the wallet.
 
 | Client | Storage of the master seed | Source |
 |---|---|---|
-| Browser extension | encrypted with AES-256-GCM under PBKDF2-HMAC-SHA256 (600,000 iterations) from the user's password; decrypted copy held in session storage until the browser closes (SR-12, open) | `apps/extension/src/crypto-store.ts` |
+| Browser extension | AES-256-GCM under PBKDF2-HMAC-SHA256 from the user's password; decrypted copy held in session storage until the browser closes (SR-12, open) | `apps/extension/src/crypto-store.ts` |
 | Mobile (Expo) | platform secure storage, `WHEN_UNLOCKED_THIS_DEVICE_ONLY` | `apps/mobile/App.tsx` |
 | Web Playground | plaintext `localStorage` (Devnet demo only, SR-19) | `apps/web/src/components/Playground.tsx` |
 | SDK | supplied by the integrator | `packages/sdk/src/wallet.ts` |
 
-The leaf record must follow the seed: restoring a seed on a second device without the record is the scenario of
-SR-01. Since v3 the on-chain revocation and the history scan bound that risk, and a `compareAndSet` store makes
-reservation safe across hosts (SR-16).
+### 10.2 Two fixes to the leaf-history scan
 
-### 10.2 Why no HSM signs this scheme
+The SDK rebuilds a lost local leaf record from the chain before its first signature in a tree. Reviewing the v3
+delta found two defects in v0.4.0: the scan ignored every tag above `SetGuardian`, so a leaf exposed by a failed
+`RevokeLeaves` or `GuardianEscape` on another device stayed invisible to a restored install, which could sign it
+again; and it stopped at the newest successful `RotateRoot`, which since protocol v3 only stages a tree, so with a
+rotation pending it missed older exposures of the current tree. Both are fixed, and both regression tests fail on the
+v0.4.0 code [R6].
 
-No HSM implements this nonstandard WOTS+. SP 800-208 requires stateful hash-based key generation and signing in a
-FIPS 140 Level 3 module that never exports private keys and persists the leaf index before releasing a signature
-[18]. Thales reports LMS and HSS in Luna T-Series HSMs from firmware 7.13.0 (June 2023) [20]; we did not verify
-which parameter sets it supports.
+### 10.3 The HSS/LMS build (second review, item 15)
 
-### 10.3 Feasibility of HSM-held LMS/HSS keys (gap 8)
+`programs/pq-wallet-lms` is a separate program (its own id; the governed main program is unchanged) whose wallet is
+authorized by an HSS/LMS key (RFC 8554 with the SHA-256/192 sets of RFC 9858 [15][16]), the scheme SP 800-208
+approves and HSMs implement [18]. Every HSS signature carries the leaf index of each level;
+`lms_verify::hss_verify_indexed` returns their concatenation, and the program accepts an index only if it is at
+least `next_index`, which then becomes `index + 1`. So a cloned or rolled-back HSM can land a one-time key at most
+once, and landing index $k$ kills every published but unlanded signature below $k$ [R18]. `ReplaceKey` needs the
+current key's signature and a proof of possession by the new key. Every action carries a bounded expiry.
 
-We implemented an allocation-free HSS/LMS verifier (RFC 8554 [16] with the SHA-256/192 sets of RFC 9858 [15]),
-checked against the four SHA-256 vectors of both RFCs; its reference signer regenerates two published signatures
-byte for byte from their seeds. On-chain cost in LiteSVM [R13]:
+| Case (LiteSVM, v1) | Mean CU | Signature (B) | Tx (B) |
+|---|---:|---:|---:|
+| `Execute` transfer, HSS L=1, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W4 (20 leaves) | 77,172 | 1,504 | 1,847 |
+| `Execute` transfer, HSS L=2, M24_H5 / N24_W4 at both levels | 151,102 | 2,812 | 3,155 |
+| `ReplaceKey` (two L=1 signatures) | 151,979 | | 3,322 |
 
-| Parameter set | Signature (B) | Mean CU | Format |
-|---|---:|---:|---|
-| HSS L=1, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W4 | 1,504 | 72,522 | v1 |
-| HSS L=1, M24_H20 / N24_W4 (RFC 9858 A.4) | 1,744 | 83,032 | v1 |
-| HSS L=1, M24_H10 / N24_W8 | 904 | 516,177 | legacy size, raised CU limit |
-| HSS L=2, M24_H10 both levels, W4 | 3,052 | 147,966 | v1 |
-| HSS L=2, M32_H10 W4 over H5 W8 (RFC 8554 TC2) | 3,860 | does not fit v1 | |
+A complete HSS L=1 action costs 1.83 times a WOTS+ transfer (**Derived**). The verifier alone, from
+the earlier feasibility study, costs 72,610 CU for the same set; RFC 9858's $H = 20$ set costs
+83,120 CU with a 1,744-byte signature, and W8 sets cost several hundred thousand CU [R13].
+Tests cover reuse of an index with the same and with a different message, skipping ahead, forged, expired and
+expiry-0 intents, key replacement with a wrong proof, a two-level key across subtrees, and unsupported keys; five
+mutants of the index, expiry and proof rules are killed [R15]. Mutation testing of `lms-verify` led to tests that found a real defect: a truncated
+multi-level signature made the verifier panic instead of returning an error (SR-64, fixed; a transaction carrying it
+failed, so nothing was accepted). A fuzz target now covers the verifier.
 
-**Inference.** HSM custody is feasible on v1 transactions at about 1.7 times the cost of today's action (W = 4).
-An integration would store an HSS public key and the last accepted leaf index $q$, require a strictly increasing
-$q$ (matching the HSM's monotone counter), and keep the same intent digest. It is designed in
-`docs/LMS_HSS_FEASIBILITY.md` but not implemented, and no HSM was exercised.
+**What this is not.** It is not deployed. No HSM was exercised: the tests sign with the reference signer of
+`lms-verify`, and we did not verify which parameter sets any HSM supports (Thales reports LMS and HSS in Luna T-Series
+firmware `7.13.0` [20]). It has no guardian, no revocation and no token instruction (`Execute` covers any CPI). The
+WOTS+ wallet's custody therefore remains a software seed (SR-12), and the HSS/LMS build is the path for keys that must
+not leave a module.
 
 ---
 
 ## 11. Fee payment and the relayer
 
-Solana requires an Ed25519 fee payer, which remains quantum-exposed without protocol changes [9]; SIMD-0759,
-"Typed Transaction Signers", proposed by Blueshift and Anza, would allow post-quantum fee payment and is an open
-pull request [4][R4]. Here the fee payer has no authority over the wallet. The Devnet relayer (`/api/relay`)
-sponsors fees under a policy (BSL), now for legacy, v0 (lookup tables resolved on chain, at most two) and v1
-transactions, holding the v1 config mask to the same caps as Compute Budget instructions (compute-unit limit
-≤ 400,000, priority fee ≤ 400 lamports). Budgets (per IP, per wallet, global, sponsored rent) are reserved
-atomically before simulation and released if it fails; with a Redis REST store they are shared across serverless
-instances, and `GET /api/relay` reports whether they are (SR-09) [R8].
+Solana requires an Ed25519 fee payer, which remains quantum-exposed without protocol changes [9]; SIMD-0759 would
+allow post-quantum fee payment and is an open proposal [4][R4]. The fee payer has no authority over the wallet. The
+Devnet relayer sponsors fees under a policy (BSL) for legacy, v0 and v1 transactions and every instruction tag of
+protocol v4; `SetEscapeDelay`'s policy account is paid by the wallet PDA, never by the relayer [R8].
 
 ---
 
@@ -640,13 +758,13 @@ instances, and `GET /api/relay` reports whether they are (SR-09) [R8].
 
 ### 12.1 Methodology
 
-LiteSVM 0.18.4 (Agave 4.3 SVM) runs the SBPFv3 builds. WOTS+ cost depends on the digest, so each action is sampled
-over many leaves. Every key, mint, buffer and destination is seeded and the clock is pinned, so a rerun against the
-same ELF gives byte-identical results; each file records the ELF's SHA-256, and CI regenerates and compares them
-[R1][R11]. (The v0.3.1 benchmark used random destinations, so its means were one random draw: a rerun of the same
-ELF moved the SOL-transfer mean from 42,728 to 41,089 CU.)
+LiteSVM 0.18.4 runs the SBPFv3 builds. WOTS+ cost depends on the digest, so each action is sampled over many leaves.
+Every key, mint, buffer and destination is seeded and the clock is pinned (slot and unix time), so a rerun against
+the same ELF gives byte-identical results; each file records the ELF's SHA-256, and CI regenerates and compares them
+[R1][R11][R18]. Falcon-512 signatures are randomized, so the Vector composition figures [R19] vary run to run and are
+not compared byte for byte.
 
-### 12.2 n = 16 (304 samples) [R1]
+### 12.2 n = 16 (314 samples) [R1]
 
 | Action | Format | Samples | CU min | CU mean | CU max | Tx (B) |
 |---|---|---:|---:|---:|---:|---:|
@@ -654,149 +772,134 @@ ELF moved the SOL-transfer mean from 42,728 to 41,089 CU.)
 | SOL transfer | legacy | 62 | 34,414 | **42,180** | 50,398 | **995** |
 | SOL transfer | v1 | 30 | 32,432 | 42,604 | 52,383 | 1,007 |
 | SPL transfer | legacy | 30 | 38,739 | 41,142 | 48,731 | 1,062 |
-| Token-2022 transfer with hook | legacy | 10 | 46,423 | 52,407 | 60,398 | 1,165 |
+| Token-2022 transfer, 3 hook accounts | legacy | 10 | 46,423 | 52,407 | 60,398 | 1,165 |
 | `Execute` (system transfer) | legacy | 30 | 36,868 | 42,193 | 50,846 | 1,005 |
-| `RotateRoot` (stage) | legacy | 10 | 36,534 | 43,524 | 48,514 | 1,019 |
-| `ConfirmRotation` | legacy | 10 | 37,181 | 42,778 | 51,151 | 954 |
-| Stage + confirm, one transaction | v1 | 10 | 80,210 | 90,200 | 98,190 | 1,723 |
-| `RevokeLeaves` | legacy | 9 | 33,460 | 41,223 | 47,430 | 896 |
-| Hybrid transfer, guardian = fee payer | legacy | 30 | 36,487 | 41,623 | 46,490 | 996 |
-| Hybrid transfer, separate guardian | legacy | 30 | 34,499 | 41,558 | 48,486 | 1,092 |
-| `SetGuardian` | legacy | 2 | 41,533 | 41,576 | 41,619 | 1,018 |
-| `GuardianEscape` start / complete | legacy | 10 / 10 | 35,768 / 33,640 | 41,947 / 39,037 | 47,738 / 45,635 | 888 |
+| `RotateRoot` (stage) | legacy | 10 | 38,703 | 43,881 | 50,663 | 1,019 |
+| `ConfirmRotation` | legacy | 10 | 37,180 | 42,777 | 51,150 | 954 |
+| Stage + confirm, one transaction | v1 | 10 | 88,348 | 93,153 | 104,338 | 1,723 |
+| `RevokeLeaves` | legacy | 9 | 33,461 | 41,224 | 47,431 | 896 |
+| Hybrid transfer, guardian = fee payer | legacy | 30 | 36,488 | 41,624 | 46,491 | 996 |
+| Hybrid transfer, separate guardian | legacy | 30 | 34,500 | 41,559 | 48,487 | 1,092 |
+| `SetGuardian` | legacy | 2 | 41,532 | 41,575 | 41,619 | 1,018 |
+| `SetEscapeDelay` (v4) | legacy | 10 | 36,770 | 45,349 | 53,735 | 1,092 |
+| `GuardianEscape` start | legacy | 10 | 37,405 | 43,584 | 49,375 | 921 |
+| `GuardianEscape` complete | legacy | 10 | 33,292 | 41,676 | 51,257 | 921 |
 | `Execute` + loader-v3 `Upgrade` | legacy | 10 | 39,761 | **46,154** | 51,747 | **1,135** |
 | `Execute` + loader-v3 `SetAuthority` | legacy | 1 | 43,231 | 43,231 | 43,231 | 1,031 |
 
-### 12.3 n = 24, v1 only (264 samples) [R11]
+### 12.3 n = 24, a benchmark only (274 samples) [R11]
 
 | Action | CU mean | Tx (B) |
 |---|---:|---:|
 | SOL transfer | 64,095 | 1,727 |
 | SPL transfer | 66,028 | 1,794 |
 | `Execute` (system transfer) | 63,787 | 1,737 |
-| `RotateRoot` / `ConfirmRotation` | 69,762 / 62,661 | 1,767 / 1,686 |
-| Stage + confirm, one transaction | 134,790 | 3,179 |
-| Hybrid transfer, separate guardian | 64,559 | 1,824 |
+| `RotateRoot` / `ConfirmRotation` | 70,996 / 62,661 | 1,767 / 1,686 |
+| Stage + confirm, one transaction | 136,887 | 3,179 |
+| `SetEscapeDelay` | 66,613 | 1,824 |
 | `Execute` + loader-v3 `Upgrade` | 64,751 | 1,867 |
 
-### 12.4 Composition and HSS/LMS
+### 12.4 Devnet evidence
 
-See Sections 9.2 [R14] and 10.3 [R13].
-
-### 12.5 Devnet evidence (protocol v3 build)
-
-On December 15, 2026 the Devnet program was upgraded in place to the build measured here: `ExtendProgram` by
-12,216 bytes (`5zrcKeDE…`), then `Upgrade` (`qTdn47EH…`). The on-chain ProgramData hashes to `c6f4c2d5…`
-[R10]. Wallets created under protocol v2 keep working (Section 6.2). `npm run e2e:devnet` and
-`npm run governance:devnet` then recorded 40 transactions, and `npm run pq-governance:devnet` 17 more for the
-program's self-governance (Section 9.3) [R5]:
+Devnet serves the build measured above (`8b1666ce…`, protocol v4) since 2026-12-16;
+the end-to-end run was recorded against it on 2026-12-16. The governance demo and the hand-off of `PqV5…` to its
+own PQ + Guardian wallet ran on December 15, 2026 under the previous build (v0.4.0, `c6f4c2d5…`). Counts are
+computed from the evidence files; an attack counts only if the program returned the error the step names [R5][R10]:
 
 | Lifecycle | Transactions | Rejected attacks |
 |---|---:|---:|
-| Program upgrade (extend + upgrade) | 2 | 0 |
+| Upgrade rehearsal on a throwaway copy (v0.4.0 → this build; copy closed) | 13 | 2 |
+| Upgrade of `PqV5…` to this build (extend + PQ + guardian upgrade) | 2 | 0 |
+| Stage 2: PQ member wallets, governance and twin multisigs, harmless proposal, time-lock refusal, hand-off | 16 | 1 |
 | Core wallet (funding, initialize, transfers, SPL, CPI, two-phase rotation) | 14 | 2 |
 | Protocol v3 (leak, revocation, replay of the revoked leak, v1 transfer) | 4 | 1 |
 | Hybrid Ed25519 + XMSS | 5 | 1 |
-| Gas relayer (`/api/relay`, local instance with the Devnet relayer key) | 4 | 0 |
-| Program governance (PQ upgrade authority of a demo program) | 13 | 2 |
-| Self-governance rehearsal (copy of the same ELF, closed afterwards) | 11 | 2 |
-| Self-governance of `PqV5…` (PQ + Guardian hand-off, self-upgrade) | 6 | 2 |
-| **Total** | **59** | **10** |
+| Protocol v4: escape refused before the opt-in, opt-in, escape started, completion refused before the delay, cancelled by the guardian, opt-out | 6 | 2 |
+| Gas relayer | 4 | 0 |
+| **This build** | **64** | **9** |
+| Program governance (demo program), v0.4.0 build | 13 | 2 |
+| Self-governance rehearsal (copy, closed afterwards), v0.4.0 build | 11 | 2 |
+| Self-governance hand-off of `PqV5…`, v0.4.0 build | 6 | 2 |
+| **Total** | **94** | **15** |
 
-The protocol v3 section contains one deliberate failure besides the attacks: a transfer for more than the wallet
-holds, which publishes leaf 2's signature without landing. `RevokeLeaves` then burned leaf 2 (896 B, 45,289 CU),
-and resubmitting the leaked signature failed with `LeafAlreadySpent`. A PQ transfer sent as a v1 transaction
-landed in 1,007 bytes (42,401 CU), the same size as in LiteSVM.
-
-| Action | Devnet | LiteSVM [R1] |
-|---|---|---|
-| PQ SOL transfer (7 runs, legacy) | 34,411-48,391 CU, 995 B | 34,414-50,398 CU, 995 B |
-| `RotateRoot` stage / `ConfirmRotation` | 42,524 / 41,176 CU; 1,019 / 954 B | 36,534-48,514 / 37,181-51,151 CU; 1,019 / 954 B |
-| `RevokeLeaves` | 45,289 CU, 896 B | 33,460-47,430 CU, 896 B |
-| v1 SOL transfer | 42,401 CU, 1,007 B | 32,432-52,383 CU, 1,007 B |
-| Hybrid transfer, separate guardian | 46,475 CU, 1,092 B | 34,499-48,486 CU, 1,092 B |
-| PQ program upgrade (hybrid) | 51,871 CU, 1,136 B | 39,761-51,747 CU (non-hybrid), 1,135 B |
-
-Sizes match exactly where the transaction shape matches. CU values come from different digests, so they are
-compared as ranges; the Devnet minimum transfer cost (34,411) lies 3 CU below the LiteSVM sample minimum, and the
-hybrid upgrade (51,871) lies 124 CU above the non-hybrid LiteSVM maximum, as expected from different samples and
-the guardian check. Heavier CPI targets cost more: SPL Memo through `Execute` reached 80,309 CU, and an SPL
-transfer that also creates the recipient's token account reached 1,168 B, 64 B under the legacy limit [R5].
-Not exercised on Devnet: Squads composition, guardian escape (its 7-day delay), transfer hooks and the $n = 24$
-build; those rest on LiteSVM evidence.
+Version 2.1's Appendix A gave 42 and 6 while its abstract gave 59 and 10; all counts now come from the same files.
+Version 3.0 as first issued also counted the two transactions of the v0.4.0 upgrade from `docs/deployment.json`;
+that record now describes this build, so they are no longer counted. The escape on Devnet ran with the minimum delay
+and was cancelled, so its completion after the delay rests on LiteSVM evidence, as do Squads composition, Vector,
+transfer hooks, $n = 24$ and the HSS/LMS build.
 
 ---
 
 ## 13. Ecosystem positioning
 
-### 13.1 Comparison (sources read December 15, 2026)
+### 13.1 Comparison (sources read December 15-16, 2026)
 
-| | **Solana PQ Wallet v0.4.0** | PQ Key Registry [5][6] | Squads / Altitude [12][4][14] | Blueshift Vector [R4] | Blueshift `solana-falcon512` [R4] | Anza Quantumglow [9] |
-|---|---|---|---|---|---|---|
-| Purpose | PQ smart wallet + authority governance | pre-commit PQ keys for every Ed25519 wallet | PQ signers for multisig smart accounts | PDA accounts with offline signing, per-scheme verifiers | Falcon-512 verifier crate | PQ consensus |
-| Family | hash-based (WOTS+/Merkle, SHA-256) | ML-DSA, FN-DSA-R3, SLH-DSA (key set chosen by the wallet) | Falcon-512 on mainnet; ML-DSA being added; target "lattice-based and hash-based" | Winternitz, XMSS (Keccak), ML-DSA-44 | lattice | hash-based "Ax" |
-| When it protects | now | after a halt, snapshot restore and validator patch | now (per account) | now | n/a | 2027 target |
-| Spend / auth size | 672 B (n = 16), 1,392 B (n = 24) | 1.8 KB (FN-DSA) to 8.1 KB (SLH-DSA) | not published in sources read | Winternitz 849 B, XMSS 1,037 B | 666 B sig + 897 B key | n/a |
-| Cost | 42,180 CU (complete transfer) | none per action (runtime check) | not published | Winternitz 36.2k, XMSS 37.8k CU (verify + advance); ML-DSA-44 ~264k CU | 174,931 CU (SHAKE256), 132,742 (TurboSHAKE) | n/a |
-| Thresholds / time locks | via Squads v4 (shown) | 1-of-n per wallet | native multisig | no | no | n/a |
-| PDAs / program authorities | wallet PDA holds them | "PDAs may not register" | vault PDAs | PDA accounts | n/a | n/a |
-| Status | LiteSVM; Devnet runs protocol v2 | demo, no program id, unaudited | Falcon on mainnet; broader rollout "early Q1 2027" | (per PR #13) | not audited | proposal |
+| | **Solana PQ Wallet v0.5.0** | PQ Key Registry [5][6] | Squads / Altitude [12][14] | Blueshift Vector [27][R20] | Anza Quantumglow [9] |
+|---|---|---|---|---|---|
+| Purpose | PQ smart wallet + authority governance | pre-commit PQ keys for every Ed25519 wallet | PQ signers for multisig smart accounts | accounts controlled by any scheme's verifier program, signing whole transactions | PQ consensus |
+| Family | hash-based (WOTS+/Merkle; HSS/LMS build) | ML-DSA, FN-DSA, SLH-DSA | Falcon-512 on mainnet; ML-DSA being added | per verifier: Falcon-512, ML-DSA-44, XMSS, Winternitz, MAYO-2, classical | hash-based |
+| When it protects | now | after a halt, snapshot restore and validator patch | now | not deployed | target 2027 |
+| Spend / auth size | 672 B (n = 16) | about 1.8 KB to 8.1 KB | not published in sources read | Falcon-512 666 B sig + 897 B key; XMSS 1,037 B; Winternitz 849 B | n/a |
+| Cost | 42,180 CU, complete transfer | none per action | not published | Falcon about 174K, ML-DSA-44 260K, XMSS 37.8K, Winternitz 36.2K CU (one signer's verify + advance) | n/a |
+| Thresholds / time locks | via Squads v4 (tested) | 1-of-n per wallet; thresholds in a multisig of registered members | native | via Squads (tested here, Section 9.4) | n/a |
+| On chain today | Devnet, this build (protocol v4) | demo, no program id | Squads v4 immutable on mainnet | Vector: no program; verifiers deployed, upgradeable by one Ed25519 key | proposal |
 
-**Comparability caveat.** Vector and Falcon figures cover verification only; ours cover a complete action
-(verification, state update and CPI).
+**Vector's own hash-based verifiers (second review, item 11).** Vector's XMSS verifier (256 signatures per key) and
+Winternitz verifier (one signature per key) are the closest designs: Keccak-based, verified by a separate program,
+with the transaction digest bound by Vector's nonce. Against them this wallet costs more per action
+(42,180 CU for a complete transfer against 37.8K and 36.2K for one signer's verification
+and advance; the figures are not like for like) and holds more one-time keys per tree only by rotation (64 leaves).
+It differs in three ways that matter for this paper's claims: it uses `sol_sha256`, a syscall, so SIMD-0579 does not
+change its cost; its state rules (bitmask, revocation, expiry, I7) are in one program with a governance path; and it
+is deployed on Devnet while Vector is not. Vector's design is more general: any scheme, any number of signers per
+transaction, migration between schemes.
 
 ### 13.2 If SIMD-0579 lands
 
 SIMD-0579 replaces a BPF Keccak-p[1600] permutation of about 12,000 CU by a 130-CU syscall [13], and the Foundation
-expects it to halve the cost of post-quantum signatures [1]. Our cost does not change: we already use a
-syscall-backed hash. **Inference** (a projection from the Foundation's "by half", not a measurement): Falcon-512
-verification would fall from 174,931 to roughly 87,000 CU, and ML-DSA-44 from about 264,000 to roughly 132,000 CU.
-Against our complete 42,180-CU transfer the ratio would fall from 4.1× to about 2.1× for Falcon and from 6.3× to
-about 3.1× for ML-DSA-44. Compute cost would then be a minor argument; the case for this design rests on the
-SHA-256-only assumption, on being active without a halt, and on governance.
+expects it to halve the cost of post-quantum signatures [1]. Our cost does not change. **Inference** (a projection
+from "by half", not a measurement): Falcon-512 verification would fall from 174,931 to about
+87,000 CU and ML-DSA-44 from 260,000 to about 130,000 CU; against our complete
+transfer the ratios would fall from 4.1× to 2.1× and from
+6.2× to 3.1×. Cost would then be a minor argument; the case rests on the
+SHA-256-only assumption and on protection without a halt.
 
 ### 13.3 Complementarity
 
-**Inference.** A wallet can register its Ed25519 key in the registry and keep high-value authorities in a PQ
-wallet or a Squads multisig of PQ wallets. A Squads multisig can mix members of different families (a PQ wallet,
-a Falcon signer), so a break of one family does not open it. The registry remains the only mechanism that protects
-fee payers and ordinary accounts in place.
+**Inference.** A wallet can register its Ed25519 key in the registry and keep high-value authorities in a PQ wallet
+or in a Squads multisig that mixes PQ wallets with lattice members (Section 9.4). The registry remains the only
+mechanism that protects fee payers and ordinary accounts in place.
 
 ---
 
 ## 14. Assurance
 
-### 14.1 Structured review and v0.4.0 status
+### 14.1 Structured review, and what is self-assessed
 
-A Solana Audit Skill review examined commit `921c1ad` [R7] (not a third-party audit). Its five Medium findings
-were fixed in v0.3.1; v0.4.0 adds executable proofs: `scripts/poc-check.mjs` reverts each fix and requires the
-exploit-replaying test to fail, and all are killed, as is the SR-09 mutant [R15]. Re-rated and closed in this
-release (details in `docs/SECURITY_REVIEW.md`, v0.4.0 addendum):
-
-| ID | v0.3.1 rating | Re-rated | v0.4.0 |
-|---|---|---|---|
-| SR-10 expiry 0 never expires | Low 3 | Medium 5: a leaked intent could land at any later time | fixed on chain |
-| SR-11 rotation without proof of possession | Low 3 | Medium 6: total loss of access on a client bug | fixed on chain |
-| SR-56 (new) failed transactions leave landable signatures | n/a | Medium 6 | fixed: `RevokeLeaves` + bounded expiry |
-| SR-14 rotation without a lock | Low 3 | Medium 5: leaf reuse leads to a $\sim 2^{29}$ forgery | fixed in SDK |
-| SR-16 reservation not atomic across hosts | Low 3 | Medium 6: same consequence | fixed with `compareAndSet`; bounded by revocation |
-| SR-09 relayer counters per instance | Low 4 | Low 4 | fixed |
-| SR-21, SR-24, SR-26, SR-45, SR-47, SR-50 | Low / Info | unchanged | fixed |
-| SR-06 single Ed25519 program authority | Low 4 (acknowledged) | Medium 6 on Devnet; Critical on mainnet | mitigated on Devnet: PQ + Guardian authority, self-upgrade proven; no time lock yet (Section 9.3) |
+A Solana Audit Skill review examined commit `921c1ad` [R7]; it is **not** a third-party audit, and every rating in
+`docs/SECURITY_REVIEW.md` and in this paper is self-assessed. No code after v0.3.1 (protocol v3 and v4) has been reviewed by anyone outside
+the project. `docs/review/` is a self-contained package for an outside reviewer (Section 17.2).
 
 ### 14.2 Tests and checks
 
-| Check | Count / result | Artifact |
+| Check | Result | Artifact |
 |---|---|---|
-| Rust: crypto unit tests (both $n$), LMS RFC vectors, policy unit and property tests, LiteSVM integration and model tests | 67 distinct tests, all passing | `cargo test` (CI) |
-| TypeScript: SDK and web | 70 + 36 = 106, all passing | `npm test` (CI) |
-| Property tests of the policy | 6 properties × 4,096 cases | `programs/pq-wallet/tests/policy_props.rs` |
-| Stateful model test against the program | 64 random sequences in CI | `tests/integration/tests/bitmask_model.rs` |
-| Fuzzing (parsers + policy; verify differential) | 43.5 M and 464 k executions, no finding | [R15] `docs/assurance/fuzz.txt` |
-| Program mutation check | 6 of 6 mutants killed | [R15] `docs/assurance/mutants.txt` |
-| SDK / relayer PoC check | 6 of 6 killed | [R15] `docs/assurance/pocs.txt` |
-| Cross-language vectors | WOTS+ (Rust ↔ TS), v1 messages, Squads instructions | [R2][R12][R14] |
-| CI | build, reproducible hash, clippy, all suites, regenerated artifacts, fuzz, mutation, audits | `.github/workflows/ci.yml` |
+| Rust: crypto, LMS, policy and property tests, LiteSVM integration, model and rehearsal tests | 116 tests, all passing | `cargo test` (CI) |
+| TypeScript: SDK and web | 80 + 36 tests, all passing | `npm test` (CI) |
+| Stateful model tests (bitmask and rotation; escape) | 4,096 random sequences each in the long run; 256 in CI | `bitmask_model.rs`, `escape_model.rs` |
+| Long fuzz campaign (parsers + policy; verify differential) | at least 1,073,741,824 and 36,071,056 executions, 4 workers each, 1.2 h (planned 2 h; stopped early by host memory pressure), no crash; HSS/LMS verifier target (added after SR-64): 537,197,913 executions in 15 min, no crash | [R15] `docs/assurance/fuzz.txt` |
+| Hand-written protection mutants (program, LMS build), build-guarded | 22 of 22 killed | `scripts/mutation-check.sh` |
+| `cargo-mutants`, on-chain programs through SBF + LiteSVM | `pq-wallet`: 336 killed, 0 survived of 336 that change the ELF; `pq-wallet-lms`: 145 / 152 | `scripts/mutants-sbf.py`, `docs/assurance/mutants-sbf.json` |
+| `cargo-mutants`, crypto crates with their own tests | `pq-xmss`: 182 caught, 2 missed of 187; `lms-verify`: 264 / 277 | `docs/assurance/mutants-crates.json` |
+| Mandatory upgrade rehearsal (live ELF → candidate → candidate) | passed | `docs/assurance/upgrade-rehearsal.json` |
+| Whitepaper figures | regenerated from the artifacts, CI fails on any difference or untracked number | `scripts/render-whitepaper.mjs --check` |
+
+Every surviving mutant is listed in `docs/assurance/mutants-sbf.json` and `docs/assurance/mutants-crates.json`, and
+analysed one by one in `docs/assurance/mutation-survivors.md`: each remaining one is equivalent, equivalent for
+acceptance, or unreachable from the crate's host tests; every gap found along the way was closed with a test, and one
+of those tests found a defect (SR-64). Timeouts count as detected.
+Mutants the build refuses (unviable) and mutants of code the deployed build does not contain (`NOT-IN-ELF`:
+host-only and feature-gated code) are counted separately and not as kills.
 
 ---
 
@@ -806,29 +909,37 @@ release (details in `docs/SECURITY_REVIEW.md`, v0.4.0 addendum):
 
 | Adversary | Outcome |
 |---|---|
-| Quantum (Shor) | No Ed25519 key controls funds in PQ-only mode; hybrid guardian then adds nothing (5.5); fee payers are drainable |
-| Quantum (Grover) | about $2^{64}$ sequential queries at $n = 16$, $2^{96}$ at $n = 24$ |
-| Malicious relayer or RPC | cannot change signed bytes; can censor or delay; fake replies rejected for every format (SR-02) |
-| Malicious dApp | collisions defeated by $R$; hostile CPIs are a client-side review, not a program guarantee |
-| Leaked signature (failed transaction) | landable only until revoked or expired (≤ 7 days) |
-| Compromised guardian | cannot move funds; cannot start or cancel an escape |
-| Lost guardian | escape after 7 days with the PQ key |
+| Quantum (Shor) | No Ed25519 key controls funds in PQ-only mode; the guardian then adds nothing; fee payers are drainable |
+| Quantum (Grover) | about $2^{64}$ sequential queries at $n = 16$ |
+| Malicious relayer or RPC | cannot change signed bytes; can censor or delay; fake replies rejected |
+| Leaked signature (failed transaction) | landable only until revoked or expired; a leaked leaf-63 stage can stage its tree once, never replace a pending rotation |
+| PQ seed stolen, escape **off** | can sign anything the guardian also co-signs: nothing alone |
+| PQ seed stolen, escape **on** | can remove the guardian after the opted-in delay unless the guardian co-signs first: the watcher is the defense |
+| Compromised guardian | cannot move funds or complete an escape |
+| Cloned or rolled-back HSM (HSS/LMS build) | a reused index lands at most once |
 
 ### 15.2 Limitations
 
-- **Stateful keys.** Leaf safety still depends on the client reserving leaves before signing. The program now
-  enforces bounded expiry and lets any device revoke leaked leaves, but a client that signs two digests on one
-  leaf before either reaches the chain is not protected.
-- **Category.** $n = 16$ is category 1; category 3 needs the separate $n = 24$ build and v1 transactions.
-- **Fee payers** remain Ed25519 until SIMD-0759 or similar lands.
-- **Single action per transaction** (684-byte header) in legacy; v1 fits two.
-- **`Execute` is a general CPI**: hostile-instruction protection is client-side.
-- **Program authority** on Devnet is a PQ + Guardian wallet (SR-06 mitigated), but one maintainer holds both
-  factors and there is no time lock or threshold yet.
-- **Squads dependence** for thresholds: Squads v4 is audited and immutable, but its members' PQ property comes from
-  this program, which governs itself through the same members (Section 9.3).
-- **Assurance**: Devnet only; no third-party audit. Squads composition, guardian escape, transfer hooks and $n = 24$
-  have LiteSVM evidence only.
+- **Stateful keys.** Leaf safety still depends on the client reserving leaves before signing; a client that signs two
+  digests on one leaf before either reaches the chain is not protected.
+- **Custody.** The WOTS+ wallet's seed is software (SR-12, open). The HSS/LMS build is not deployed and was not
+  exercised with an HSM.
+- **Category 3** is a benchmark only.
+- **Fee payers** remain Ed25519.
+- **Program authority** on Devnet is a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock, but one
+  maintainer holds all three member seeds, and Squads on Devnet is upgradeable by an Ed25519 key.
+- **Devnet coverage**: the escape ran on Devnet only up to its cancellation; its completion, I7 and the HSS/LMS build
+  rest on LiteSVM evidence.
+- **Assurance**: no third-party audit; self-assessed ratings.
+
+### 15.3 What this release cannot claim
+
+It cannot claim that any of the code was reviewed by an independent party, that the HSS/LMS build works with a real
+HSM, or that a hybrid wallet with the escape enabled is protected by two factors. It can claim that every figure in this paper is computed from an artifact that CI regenerates, that each
+weakness named by the second review is fixed in code with tests and killed mutants or stated above, that Devnet
+serves the measured build, that the self-governed program reached it through a rehearsed PQ + guardian upgrade, and
+that its upgrade authority is now a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock (whose three seeds
+one maintainer still holds).
 
 ---
 
@@ -836,148 +947,134 @@ release (details in `docs/SECURITY_REVIEW.md`, v0.4.0 addendum):
 
 | Layer | License |
 |---|---|
-| `crates/pq-xmss`, `crates/lms-verify`, `programs/*`, SDK core (wallet, client, formats, relay client, loader-v3, swap checks, Squads builders), extension, mobile, hub UI | Apache-2.0 |
-| relayer route and policy, metering, `governance.ts` and `swap-fee.ts` workflows, paymaster, enterprise scanner | BSL 1.1, Change Date 2030-12-16 |
+| `crates/*`, `programs/*`, SDK core (wallet, client, formats, relay client, loader-v3, swap checks, Squads builders, monitor), the escape watcher, extension, mobile, hub UI | Apache-2.0 |
+| relayer route and policy, metering, `governance.ts` and `swap-fee.ts` workflows, paymaster, enterprise scanner | BSL 1.1 |
 
-Every check that protects the wallet owner before something is signed is defined in an Apache-2.0 file;
-`test/license-boundary.test.ts` reads `LICENSE-BSL` and fails otherwise (gap 5). Key rotation (both steps) is
-never billed by the metering layer.
+Every check that protects the wallet owner before something is signed, and the watcher, are Apache-2.0;
+`test/license-boundary.test.ts` enforces the boundary.
 
 ---
 
-## 17. Roadmap, open items and audit scope
+## 17. Roadmap, mainnet path and audit scope
 
 ### 17.1 Roadmap
 
-| Item | Status | Tracking |
+| Item | Status | Reason or next step |
 |---|---|---|
-| Deploy protocol v3 to Devnet and regenerate Devnet evidence | **done** 2026-12-15 (Section 12.5) | `docs/DEVNET.md` |
-| Program self-governance by a PQ + Guardian wallet of the program | **done** 2026-12-15 (Section 9.3) | `docs/DEVNET.md` |
-| Threshold and time lock (2-of-3 PQ Squads, 24 h), then freeze | scripted; next step | `docs/GOVERNANCE.md` |
-| Independent PQ path for program governance (non-circular member, e.g. Squads lattice signer) | deferred: no lattice signer program to test against | roadmap |
-| LMS/HSS authorization with an on-chain monotone $q$ (HSM custody) | designed and measured; not integrated | `docs/LMS_HSS_FEASIBILITY.md` |
-| SDK and clients for $n = 24$ (TypeScript signer) | deferred: Rust signer and program exist; no deployment | roadmap |
-| `solana-verify` registry submission | deferred: needs a Docker image with platform-tools v1.58 (not verified to exist) | `scripts/verify-build.sh` meanwhile |
-| Native in-program thresholds | not planned (Squads composition) | Section 9.2 |
-| Registry bridge (register the PQ wallet's owner keys) | research | |
-| Formal verification of I1-I5 | planned; property tests today | |
-| Third-party audit | optional, client- or grant-funded | 17.2 |
+| Deploy protocol v4 to Devnet, regenerate Devnet evidence | done (2026-12-16) | rehearsed on a copy, then upgraded through PQ + guardian (Section 9.3) |
+| Stage 2: 2-of-3 PQ Squads, 24 h time lock | done (2026-12-16) | next: member seeds held by different people |
+| Non-circular governance member | tested in LiteSVM (Vector Falcon-512) | Vector is not deployed; its verifiers' upgrade key is Ed25519 |
+| HSS/LMS build with an HSM | built and tested with a software signer | an HSM with LMS support and a deployment |
+| $n = 24$ TypeScript signer and deployment | deferred | custody (HSS/LMS) was prioritized; $n = 24$ remains a benchmark |
+| SDK on `@solana/kit` | planned | the SDK and clients use `@solana/web3.js` 1.x, inherited from the start of the project; SR-20 (open) recommends the move |
+| Formal verification of I1-I7 | planned | property and model tests today |
+| Third-party audit | prerequisite for mainnet | `docs/review/` is ready |
 
-### 17.2 What a third-party audit should cover
+### 17.2 What an outside reviewer should examine first
 
-1. `programs/pq-wallet`: `authorize` ordering, the pending-account lifecycle (creation from the wallet PDA,
-   pre-funded addresses, close and refund), `ConfirmRotation` binding, revocation mask rules, escape timer and its
-   cancellation, `TransferToken` hook forwarding and privilege handling, `Execute` CPI construction, version
-   dispatch.
-2. `crates/pq-xmss`: WOTS+ checksum and chain bounds, tweak and ADRS uniqueness, constant-time comparison, $n = 24$.
-3. SDK: leaf reservation (lock and compare-and-set), history scan, rotation resume paths, v1 encoder and decoder,
-   relay reply verification, Squads builders, loader-v3 buffer checks.
-4. Relayer: format decoding, v0 lookup-table resolution, v1 config caps, atomic budgets.
-5. Squads composition assumptions, the self-governance circularity, and the freeze procedure.
-6. `crates/lms-verify` if HSS authorization is integrated.
+1. `programs/pq-wallet/src/instructions/rotate_root.rs` and `policy.rs`: I7 and the expiry rule by leaf (Section 5.4).
+2. `guardian_escape.rs`, `set_escape_delay.rs`, `state.rs`: opt-in binding to the guardian, the v3 → v4 timer unit.
+3. `programs/pq-wallet-lms` and `lms_verify::hss_verify_indexed`: the composite index and the proof of possession.
+4. `packages/sdk/src/history.ts` and the rotation leaf choice in `client.ts`.
+5. `tests/integration/tests/upgrade_rehearsal.rs` and the governance scripts' refusal rules.
 
-### 17.3 Devnet commands awaiting approval
+`docs/review/README.md` lists the delta, the invariants and the commands.
 
-The program upgrade, the evidence runs and the PQ + Guardian hand-off of this program's upgrade authority were
-approved and executed on 2026-12-15. The Squads threshold and time lock (`docs/GOVERNANCE.md`) and the freeze
-still await approval.
+### 17.3 Mainnet path, and Devnet commands awaiting approval
+
+`docs/MAINNET_CANARY.md` sets the canary criteria (second review, item 18): a third-party audit of the exact build,
+stage-2 governance with a time lock, deposit limits per wallet and in total, published freeze conditions, a bake-in
+period on Devnet with the watcher running, and no deployment before all of them hold. Nothing was deployed to mainnet.
+Every Devnet step of this release, all run with the operator's approval, is listed in `docs/RELEASE_NOTES_v0.5.0.md`.
 
 ---
 
 ## 18. Reproducibility
 
 ```bash
-bash scripts/build-program.sh            # all SBF programs; prints SHA-256 of each
-bash scripts/test-program.sh             # Rust suites; regenerates docs/benchmarks.json
-cargo +1.97.1 test -p pq-wallet-tests --release --features n24 --test benchmarks   # docs/benchmarks-n24.json
-node scripts/fetch-squads-fixture.mjs    # Squads v4 ELF for squads.rs (read-only mainnet RPC)
+bash scripts/build-program.sh                 # every SBF program; prints SHA-256 of each
+node scripts/fetch-squads-fixture.mjs         # Squads v4 ELF (read-only mainnet RPC)
+node scripts/fetch-vector-fixture.mjs         # Vector + Falcon-512 verifier, pinned
+node scripts/fetch-live-elf.mjs               # the ELF Devnet serves, for the rehearsal
+bash scripts/test-program.sh                  # Rust suites; regenerates the benchmark JSON
+cargo +1.97.1 test -p pq-wallet-tests --release --features n24 --test benchmarks
 npm ci && npm run build:sdk && npm test && npm run typecheck
-bash scripts/fuzz.sh 120 ; bash scripts/mutation-check.sh ; node scripts/poc-check.mjs
-python3 scripts/forgery-after-reuse.py 20000 20261215
-scripts/verify-build.sh v0.4.0 c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5
+bash scripts/mutation-check.sh ; python3 scripts/mutants-sbf.py pq-wallet 2 out/
+node scripts/ecosystem-onchain.mjs            # read-only on-chain snapshot
+node scripts/render-whitepaper.mjs --check    # this paper against the artifacts
+npm run devnet:md -w @0xcf02/solana-pq -- --check   # docs/DEVNET.md against the Devnet JSON
 ```
 
 ---
 
 ## References
 
-Access date for every external source: December 15, 2026.
+Access dates: December 15-16, 2026 (Section 13.1 gives the day for on-chain reads).
 
 ### Repository artifacts
 
-- **[R1]** `docs/benchmarks.json`: deterministic LiteSVM benchmarks, n = 16, ELF `c6f4c2d5…`.
-- **[R2]** `crates/pq-xmss`: parameters, construction, unit tests; `packages/sdk/test/vectors.json`.
+- **[R1]** `docs/benchmarks.json`: deterministic LiteSVM benchmarks, n = 16, ELF `8b1666ce…`, with the
+  measured hook capacity and auth header size.
+- **[R2]** `crates/pq-xmss`; `packages/sdk/test/vectors.json`.
 - **[R3]** `programs/pq-wallet/src`: handlers, `policy.rs`, state, errors.
-- **[R4]** `docs/REFERENCES.md`: notes on SIMD-0385, SIMD-0461, SIMD-0759, Blueshift Vector and Falcon-512, PoKoS,
-  Quantumglow.
-- **[R5]** `docs/DEVNET.md`, `docs/devnet-evidence.json`, `docs/governance-evidence.json`, `docs/pq-governance-evidence.json`: Devnet evidence of the
-  protocol v3 build (2026-12-15).
-- **[R7]** `docs/SECURITY_REVIEW.md`, with the v0.4.0 addendum.
-- **[R10]** `docs/deployment.json`: program id, ELF size and SHA-256, extend and upgrade transactions; check with
-  `scripts/onchain-program-hash.mjs`.
-- **[R8]** `apps/web/src/app/api/relay/route.ts`, `apps/web/src/lib/relay-policy.ts`, `rate-store.ts`.
-- **[R11]** `docs/benchmarks-n24.json`: n = 24, ELF `d64caf24…`.
-- **[R12]** `packages/sdk/src/tx-format.ts`, `packages/sdk/test/tx-v1-vectors.json`, `tests/integration/tests/tx_v1_vectors.rs`.
+- **[R4]** `docs/REFERENCES.md`: notes on SIMD-0385, SIMD-0461, SIMD-0759, PoKoS, Quantumglow.
+- **[R5]** `docs/DEVNET.md`, `docs/devnet-evidence.json`, `docs/governance-evidence.json`,
+  `docs/pq-governance-evidence.json`: Devnet evidence (Section 12.4 says which build each part ran under).
+- **[R6]** `packages/sdk/src` (`history.ts`, `client.ts`, `leaf-tracker.ts`, `monitor.ts`, `squads.ts`),
+  `packages/sdk/scripts/escape-watch.ts`, `packages/sdk/test/protocol-v4.test.ts`.
+- **[R7]** `docs/SECURITY_REVIEW.md`.
+- **[R8]** `apps/web/src/lib/relay-policy.ts`.
+- **[R10]** `docs/deployment.json`.
+- **[R11]** `docs/benchmarks-n24.json`: n = 24, ELF `05acded5…`.
+- **[R12]** `packages/sdk/src/tx-format.ts`, `tests/integration/tests/tx_v1_vectors.rs`.
 - **[R13]** `docs/LMS_HSS_FEASIBILITY.md`, `docs/lms-benchmarks.json`, `crates/lms-verify`.
-- **[R14]** `tests/integration/tests/squads.rs`, `docs/squads-benchmarks.json`, `scripts/fetch-squads-fixture.mjs`.
-- **[R15]** `programs/pq-wallet/tests/policy_props.rs`, `tests/integration/tests/{protocol_v3,bitmask_model,transfer_hook}.rs`,
-  `fuzz/`, `docs/assurance/{fuzz,mutants,pocs}.txt`.
+- **[R14]** `tests/integration/tests/squads.rs`, `docs/squads-benchmarks.json`.
+- **[R15]** `programs/pq-wallet/tests/policy_props.rs`, `tests/integration/tests/{protocol_v3,bitmask_model,escape_model,upgrade_rehearsal,lms_wallet}.rs`,
+  `fuzz/`, `docs/assurance/`.
 - **[R16]** `scripts/forgery-after-reuse.py`, `docs/assurance/forgery-after-reuse.json`.
-- **[R17]** `docs/GOVERNANCE.md`, `scripts/verify-build.sh`, `packages/sdk/scripts/self-governance-devnet.ts`,
-  `packages/sdk/scripts/pq-governance-devnet.ts`.
+- **[R17]** `docs/GOVERNANCE.md`, `packages/sdk/scripts/pq-governance-devnet.ts`, `self-governance-devnet.ts`.
+- **[R18]** `programs/pq-wallet-lms`, `docs/lms-wallet-benchmarks.json` (ELF `8209ad7a…`).
+- **[R19]** `docs/vector-squads.json`, `scripts/fetch-vector-fixture.mjs`.
+- **[R20]** `docs/ecosystem-onchain.json`, `scripts/ecosystem-onchain.mjs` (read 2026-12-16).
 
 ### Solana Foundation, Anza and ecosystem (primary sources)
 
-1. Solana Foundation, "Solana Is Going Post-Quantum: Lands on Mainnet by March 2027", published 2026-12-03.
-   <https://solana.com/news/solana-is-going-post-quantum>. Read from its source,
-   `solana-foundation/solana-com/apps/media/content/posts/solana-is-going-post-quantum.mdx` (the web page
-   rate-limits automated reads).
-2. *(withdrawn: news report, replaced by [1])*
-3. *(withdrawn: news report, replaced by [1], [5])*
-4. Solana Foundation, "Post-Quantum Update: December 14", published 2026-12-14.
-   <https://solana.com/news/post-quantum-update-december-14>, read from
-   `solana-com/apps/media/content/posts/post-quantum-update-december-14.mdx`.
-5. `solana-program/pq-key-registry`, README and `docs/PROTOCOL.md` at commit `0bf08a2` (2026-12-15).
-   <https://github.com/solana-program/pq-key-registry>
-6. `solana-program/pq-key-registry` pull request #28, "Support imported keys, passphrase locks and offline
-   signing", merged 2026-12-11T23:58:05Z. <https://github.com/solana-program/pq-key-registry/pull/28>
-7. *SIMD-0385: Transaction V1 Format*, including "Transaction Config" defaults.
-   <https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md>
-8. *SIMD-0461* pull request, closed without merging 2026-06-17.
-   <https://github.com/solana-foundation/solana-improvement-documents/pull/461>
-9. Anza, "Quantumglow: Will Solana's performance survive quantum computing?", 2026-07-30.
-   <https://www.anza.xyz/blog/quantumglow-will-solana%E2%80%99s-performance-survive-quantum-computing> (notes in [R4]).
-10. Anza, "Securing Solana against a powerful quantum adversary", 2026-04-27, linked from [9] (notes in [R4]).
-11. Anza, Ed25519 PoKoS. <https://github.com/solana-program/ed25519-pokos-program> (notes in [R4]).
-12. Altitude (Squads), "Introducing the Altitude Asset Defense Framework", updated 2026-12-07.
+1. Solana Foundation, "Solana Is Going Post-Quantum: Lands on Mainnet by March 2027", 2026-12-03,
+   <https://solana.com/news/solana-is-going-post-quantum>, read from its source in `solana-foundation/solana-com`.
+2. *(withdrawn in version 2.0)*
+3. *(withdrawn in version 2.0)*
+4. Solana Foundation, "Post-Quantum Update: December 14", 2026-12-14, <https://solana.com/news/post-quantum-update-december-14>.
+5. `solana-program/pq-key-registry`, `docs/PROTOCOL.md` (last changed at `0bf08a2`, repository at `359cd0b`, read
+   2026-12-16). <https://github.com/solana-program/pq-key-registry>
+6. `solana-program/pq-key-registry` pull request #28, merged 2026-12-11. <https://github.com/solana-program/pq-key-registry/pull/28>
+7. *SIMD-0385: Transaction V1 Format*. <https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md>
+8. *SIMD-0461* pull request, closed without merging. <https://github.com/solana-foundation/solana-improvement-documents/pull/461>
+9. Anza, "Quantumglow: Will Solana's performance survive quantum computing?", 2026-07-30 (notes in [R4]).
+10. Anza, "Securing Solana against a powerful quantum adversary", 2026-04-27 (notes in [R4]).
+11. Anza, Ed25519 PoKoS. <https://github.com/solana-program/ed25519-pokos-program>
+12. Altitude (Squads), "Introducing the Altitude Asset Defense Framework", updated 2026-12-07, read 2026-12-16.
     <https://altitude.xyz/blog/asset-defense-framework>
-13. *SIMD-0579: Keccak-p[1600] Syscall* (status Idea).
-    <https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0579-keccak-p1600-syscall.md>
-14. Squads Protocol v4, README and `programs/squads_multisig_program/src/instructions/proposal_vote.rs`,
-    `vault_transaction_execute.rs`, IDL. <https://github.com/Squads-Protocol/v4>
+13. *SIMD-0579: Keccak-p[1600] Syscall* (status Idea). <https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0579-keccak-p1600-syscall.md>
+14. Squads Protocol v4, sources and IDL. <https://github.com/Squads-Protocol/v4>
 
 ### Standards and cryptography
 
-15. S. Fluhrer, Q. Dang, *RFC 9858: Additional Parameter Sets for HSS/LMS Hash-Based Signatures*, October 2025,
-    with errata 8749 (verified) and 8896 (reported). <https://www.rfc-editor.org/rfc/rfc9858>
-16. D. McGrew, M. Curcio, S. Fluhrer, *RFC 8554: Leighton-Micali Hash-Based Signatures*, April 2019.
-    <https://www.rfc-editor.org/rfc/rfc8554>
+15. S. Fluhrer, Q. Dang, *RFC 9858*, October 2025. <https://www.rfc-editor.org/rfc/rfc9858>
+16. D. McGrew, M. Curcio, S. Fluhrer, *RFC 8554*, April 2019. <https://www.rfc-editor.org/rfc/rfc8554>
 17. NIST, *FIPS 205: SLH-DSA*, August 2024. <https://doi.org/10.6028/NIST.FIPS.205>
-18. NIST, *SP 800-208: Recommendation for Stateful Hash-Based Signature Schemes*, October 2020, §8.1-8.2.
-    <https://doi.org/10.6028/NIST.SP.800-208>
-19. *SIMD-0742: Increase TxV1 Size Limit to 8192 Bytes* (status Draft, merged 2026-11-30).
-    <https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0742-increase-txv1-size-limit.md>
-20. Thales TCT, "Quantum-Resistant Code Signing Secured by Hardware Security Modules", white paper, January 2024.
+18. NIST, *SP 800-208*, October 2020, §8.1-8.2. <https://doi.org/10.6028/NIST.SP.800-208>
+19. *SIMD-0742: Increase TxV1 Size Limit to 8192 Bytes* (Draft). <https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0742-increase-txv1-size-limit.md>
+20. Thales TCT, "Quantum-Resistant Code Signing Secured by Hardware Security Modules", January 2024.
     <https://www.thalestct.com/wp-content/uploads/2024/01/quantum-resistant-code-signing-wp-1-18-24.pdf>
 21. A. Hülsing et al., *RFC 8391: XMSS*, May 2018. <https://www.rfc-editor.org/rfc/rfc8391>
 22. A. Hülsing, "W-OTS+", AFRICACRYPT 2013. <https://eprint.iacr.org/2017/965>
-23. NIST, *FIPS 180-4: Secure Hash Standard*. <https://doi.org/10.6028/NIST.FIPS.180-4>
+23. NIST, *FIPS 180-4*. <https://doi.org/10.6028/NIST.FIPS.180-4>
 24. P. W. Shor, SIAM J. Comput. 26(5), 1997. <https://arxiv.org/abs/quant-ph/9508027>
 25. NIST, PQC call for proposals, security categories, 2016.
-    <https://csrc.nist.gov/CSRC/media/Projects/Post-Quantum-Cryptography/documents/call-for-proposals-final-dec-2016.pdf>
-
-Version 1.0 cited news reports and an IACR ePrint that was not read (it returned HTTP 403); they are no longer
-relied on.
+26. Anza, Agave, `runtime/src/stake_weighted_timestamp.rs` and `runtime/src/bank.rs` at commit `0562f087`
+    (2026-12-16). <https://github.com/anza-xyz/agave>
+27. Blueshift, Vector, README at commit `4a6177e` (2026-12-13), with `tests/verifiers/Readme.md`, read 2026-12-16.
+    <https://github.com/blueshift-gg/vector>
 
 ---
 
@@ -985,50 +1082,56 @@ relied on.
 
 | Claim | Value | Source |
 |---|---|---|
-| Program ELF (n = 16 / 24) | 46,800 B `c6f4c2d5…` / 47,656 B `d64caf24…` | [R1] `programSha256`, [R11] |
-| Devnet program build | protocol v3, `c6f4c2d5…` (since 21:44 UTC; before: v0.3.1 `54c04daa…`) | [R10]; `scripts/onchain-program-hash.mjs` |
-| Devnet upgrade authority | PQ + Guardian wallet `E4tpG1EZ…`, guardian `EHdhi7ST…`, hand-off `3tTUu9ft…`, self-upgrade `3mCpiXEY…` | [R5] `docs/pq-governance-evidence.json` |
-| Parameters, sizes (560 / 96 / 684; 1,224 / 144 / 1,020) | as stated | [R2] `parameters_are_consistent` |
-| State 128 B v2-compatible; pending 40 B | as stated | [R3] `state.rs` |
-| Instruction sizes and mean CU (Section 6.3, 12.2) | as stated | [R1] |
-| n = 24 sizes and CU (12.3) | as stated | [R11] |
-| 1.52× n = 24 / n = 16 transfer cost | 64,095 / 42,180 | **Derived** [R1][R11] |
-| Benchmark samples | 304 + 264 = 568 | [R1][R11] `totalSamples` |
-| v0.3.1 benchmark drift | 42,728 → 41,089 CU | commit `27d7c9d` message (rerun of the unchanged ELF) |
-| Expiry horizon, escape delay | 1,512,000 slots each | [R3] `policy.rs` |
+| Builds measured | n = 16 `8b1666ce…` (51,296 B), n = 24 `05acded5…`, HSS/LMS `8209ad7a…` | [R1] [R11] [R18] `programSha256` |
+| Devnet build | v0.5.0 `8b1666ce…` (51,296 B), the measured $n = 16$ build; before it `c6f4c2d5…` | [R10], checked equal to [R1] `programSha256` |
+| Auth header n = 16 / n = 24 | 684 / 1,404 B | [R1] [R11] `authHeaderBytes` (`AUTH_HEADER_LEN`) |
+| Instruction sizes and CU | Sections 6.3, 12.2, 12.3 | [R1] [R11] |
+| Hook capacity per format | legacy 4, v1 8, 34 B each | [R1] `hookCapacity` |
+| Benchmark samples | 314 + 274 = 588 | [R1] [R11] `totalSamples` |
+| Expiry horizon, escape bounds, SDK expiry | 1,512,000 slots; 86,400 to 31,536,000 s; 300 slots | `policy.rs`, `constants.ts` |
 | Forgery after reuse | median 2^29.05; p1 2^14.17; p99 2^44.61 | [R16] |
-| v1 defaults (CU limit 0, data 32 KiB) | as stated | [7]; LiteSVM confirmation in [R1] harness |
-| v1 SOL transfer 1,007 B; atomic rotation 1,723 B; 16-account Execute 1,493 B | as stated | [R1]; `protocol_v3.rs` output |
-| Squads steps (9.2), guardian (8.3) | as stated | [R14] |
-| Squads v4 immutable | `upgradeAuthority: null` | [R14] fetch metadata |
-| LMS/HSS costs | as stated | [R13] |
-| Registry facts (halt, demo, 1-of-n, PDAs, spend sizes) | quoted | [5] |
-| HSM / MPC support in registry | merged 2026-12-11 | [6] |
-| SIMD-0579 Q1 2027 milestone, "by half" | quoted | [1] |
-| SIMD-0579 130 / 70 CU, BPF 12k / 6k | as stated | [13] |
-| Falcon 174,931 / 132,742 CU; Vector 849 B / 36.2k, 1,037 B / 37.8k, ML-DSA-44 ~264k | as stated | [R4] |
-| Post-SIMD-0579 projections (87k, 132k; 2.1×, 3.1×) | **Inference** | [1] and the figures above |
-| Squads Falcon on mainnet, rollout "early Q1 2027" | quoted | [12], [4] |
-| SP 800-208 §8.1 requirements | quoted | [18] |
-| Thales Luna 7.13.0 LMS/HSS | quoted | [20] |
-| Seed storage per client | as stated | source files in Section 10.1 |
-| Test counts | 67 Rust, 70 SDK, 36 web | CI; runs of 2026-12-15 |
-| Fuzz executions | 43,467,297 / 464,541 | [R15] `fuzz.txt` |
-| Mutants / PoCs killed | 6 / 6, 6 / 6 | [R15] |
-| Devnet transactions (v3 build) | 42, 6 rejected attacks | [R5] (40 recorded steps) + [R10] (extend, upgrade) |
-| Devnet CU and sizes (12.5) | as stated | [R5] |
+| Devnet transactions | this build 64 (9 rejected attacks); all 94 (15) | [R5] (attack steps counted by name) |
+| Devnet upgrade | c6f4c2d5 → 8b1666ce; extend 10,240 B; rehearsal 13 tx | [R5] `lastUpgrade`, `upgradeRehearsals`; [R10] |
+| CI upgrade rehearsal | 8b1666ce → 8b1666ce | `docs/assurance/upgrade-rehearsal.json` |
+| Escape watcher on Devnet | critical alert for the escape start | `docs/assurance/escape-watch-devnet.log` |
+| Stage-2 governance | vault `733bFXbP…`, 2-of-3, time lock 86,400 s; 16 tx | [R5] `stage2`, `docs/self-governance-evidence.json`; [R10] `governance` |
+| HSS/LMS build costs | Section 10.3 | [R18] |
+| Squads composition | Sections 8.5, 9.2 | [R14] |
+| Vector member | 185,831 CU approve | [R19] |
+| Vector and verifier status | not deployed; verifiers upgradeable by an Ed25519 key | [27] [R20] |
+| Registry quotes | Section 1.2 | [5] |
+| Clock timestamp bounds | 25% fast, 150% slow | [26] |
+| SIMD-0579 projection | 87,000, 130,000 CU | **Derived** from [1], [27] and the inputs in `whitepaper-facts.mjs` |
 
-## Appendix B: changes from version 1.0
+## Appendix B: changes from version 2.1
 
-- **Withdrawn:** "HSM and MPC keys cannot use the PQ Key Registry" (false since [6]); "the registry's proof of
-  eligibility is PoKoS" (not in [5]); SIMD-0579 as only "Idea" without the Foundation's Q1 2027 milestone; the
-  unsupported "$2^{20}$ to $2^{26}$" forgery range; "n = 24 needs v1 in the program build"; news-site references
-  and the unread ePrint.
-- **Corrected:** benchmark figures now deterministic and from the v3 build; the Squads row of the comparison.
-- **Added:** protocol v3 (revocation, expiry rules, two-phase rotation, guardian escape, transfer hooks, version
-  dispatch, events), Squads composition, n = 24, transaction formats, HSS/LMS study, custody section, hybrid
-  value after a break, SP 800-208 comparison, derivations and assurance artifacts.
+**Errors corrected (second review, items 1-6).** The $n = 24$ auth header is 1,404 bytes, not 1,020 (Section 3).
+Appendix A's Devnet counts disagreed with the abstract; all counts are now computed from the evidence files
+(Section 12.4). Table 13.1 said "Devnet runs protocol v2" and listed Vector as protecting "now"; Devnet now runs the
+measured protocol v4 build and Vector is not deployed (Sections 9.4, 13.1). Section 9.3 said "v0.3.1 rebuilds
+to the hash Devnet serves"; the rehearsal now fetches the live ELF and checks its hash, and the paper's generator
+refuses to render if Devnet serves another build than the one measured. Section 4 said v2 signatures
+remain valid under v3; they verify, but expiry rules refuse some of them. Section 6.3 said "up to 8 hook accounts";
+the limit is now measured per format.
 
-**Version 2.1 (same day).** Records the PQ + Guardian hand-off of the Devnet program's upgrade authority, its
-rehearsal and the on-chain self-upgrade (Sections 9.3, 12.5, 17), and moves the release to `v0.4.0`. Nothing
-measured in 2.0 changed.
+**Arguments that did not hold (items 7-12).** The escape is opt-in, and the hybrid claim is conditioned on it
+(Sections 5.5, 8.2). The expiry-0 justification for rotation is replaced by the determinism argument and invariant I7
+(Section 5.4). The lifecycle diagram no longer suggests an expired leaf is reusable (Section 6.4). The Squads guardian
+exposure is analysed and tested (Section 8.5). The non-circular member is tested with Vector (Section 9.4). The
+governance claim is narrowed (Section 1.3).
+
+**Gaps (items 13-18).** Mandatory upgrade rehearsal (Section 9.3); assurance campaigns and a review package
+(Section 14); the HSS/LMS build (Section 10.3); category 3 declared a benchmark (Abstract, Section 3); seconds for the
+escape (Section 8.4); the mainnet canary criteria (Section 17.3). Also: two SDK fixes found while reviewing the v3
+delta (Section 10.2), a panic on malformed input in `lms-verify` found by mutation testing (Section 10.3), and a
+correction to our own mutation script, which had credited one kill to a build that failed (`docs/assurance/mutants.txt`).
+
+**Devnet (after the first issue of version 3.0).** With the operator's approval, the program was rehearsed on a
+throwaway copy and upgraded on Devnet to the measured build through its own PQ + guardian authority, and the
+end-to-end evidence was regenerated with a protocol v4 section (Sections 9.3, 12.4). Running the escape watcher
+against that evidence found that the SDK could not read its own v1 transactions back from the RPC; fixed with
+regression tests (Section 8.3). Stage 2 then moved the upgrade authority to a 2-of-3 Squads multisig of PQ wallets with
+a 24-hour time lock, after the proposal path was proven on a twin multisig; that run found that the SDK's v1 default
+could not load the Squads program (SR-67), and that the operator scripts tracked leaves only in memory, so a leaf
+seen by an RPC node in a failed preflight could have been signed again by a later run (SR-68); both fixed
+(Section 9.3).

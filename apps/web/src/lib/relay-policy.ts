@@ -54,11 +54,12 @@ export const LIMITS = {
   /** Largest account the relayer may create (an empty loader-v3 buffer is 37 bytes). */
   maxCreatedAccountSpace: 64,
   /**
-   * Every protocol v3 instruction: 0-5, plus RevokeLeaves (6), ConfirmRotation
-   * (7, the second half of a two-phase rotation) and GuardianEscape (8). None of
+   * Every protocol v4 instruction: 0-5, plus RevokeLeaves (6), ConfirmRotation
+   * (7, the second half of a two-phase rotation), GuardianEscape (8) and
+   * SetEscapeDelay (9, whose policy account the wallet PDA pays for). None of
    * them lists the relayer; the outflow cap and simulation still apply.
    */
-  pqWalletTags: [0, 1, 2, 3, 4, 5, 6, 7, 8],
+  pqWalletTags: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
   /** Most lamports one sponsored transaction may take from the relayer (fees and rent together). */
   maxRelayerOutflowLamports: 10_000_000,
 };

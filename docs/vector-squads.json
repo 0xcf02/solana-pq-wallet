@@ -1,0 +1,15 @@
+{
+  "generator": "tests/integration/tests/squads.rs (vector_falcon512_account_is_a_squads_member_beside_pq_wallets)",
+  "runtime": "LiteSVM 0.18.4 (Agave 4.3 SVM)",
+  "deterministic": false,
+  "note": "Falcon-512 signatures are randomized: compute units vary run to run; sizes do not",
+  "pqWalletSha256": "8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d",
+  "vectorCommit": "4a6177ecf1fe335c7172674c7c448b2b55312e51",
+  "vectorFiles": {"falcon512.so":{"bytes":105288,"path":"tests/verifiers/falcon512.so","sha256":"444b78a761ccf8c08c630fa56bb1264fbb35c4387cb6b1d4c691a8815a71e875"},"vector.so":{"bytes":35136,"path":"crates/testing/vector.so","sha256":"ef7c223d6383a84cc076dceb8529709c42e57ede38ef5290f2ebe17dbb51dd23"}},
+  "threshold": "2-of-3 (2 PQ wallets, 1 Vector Falcon-512 account)",
+  "results": [
+    {"step": "Vector Initialize (Falcon-512 key)", "cu": 8422, "txBytes": 1307},
+    {"step": "Vector (Falcon-512) Verify + Advance + Passthrough -> squads proposal_approve", "cu": 185831, "txBytes": 1116},
+    {"step": "PQ Execute -> squads vault_transaction_execute (approved by 1 PQ wallet + 1 Vector Falcon-512 account)", "cu": 68386, "txBytes": 1183}
+  ]
+}

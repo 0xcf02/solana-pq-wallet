@@ -178,9 +178,21 @@ test('instruction layouts and transaction sizes fit one packet', () => {
   assert.equal(size(rev.instruction), 896);
   assert.throws(() => wallet.revokeLeaves({ epoch: 0, leaf: 8, leaves: [63] }), /cannot revoke leaf 63/);
   const esc = wallet.guardianEscape({ epoch: 0, leaf: 9, expirySlot: 1_000n, currentGuardian: payer.publicKey });
-  assert.equal(size(esc.instruction), 888);
-  // SR-10: non-rotation actions refuse expiry 0 before signing.
+  assert.equal(size(esc.instruction), 921, 'protocol v4: + the escape-policy account');
+  assert.ok(esc.instruction.keys[1]!.pubkey.equals(wallet.escape));
+  // Protocol v4 opt-in: guardian = fee payer co-signs; matches docs/benchmarks.json with a separate guardian.
+  const opt = wallet.setEscapeDelay({ epoch: 0, leaf: 12, expirySlot: 1_000n, guardian: payer.publicKey, delaySecs: 86_400n });
+  assert.equal(opt.instructionDataBytes, AUTH_HEADER_BYTES + 8);
+  assert.equal(size(opt.instruction), 996, "1,092 B with a separate guardian (benchmarks)");
+  assert.throws(() => wallet.setEscapeDelay({ epoch: 0, leaf: 12, expirySlot: 1_000n, delaySecs: 86_400n }), /needs the current guardian/);
+  assert.throws(
+    () => wallet.setEscapeDelay({ epoch: 0, leaf: 12, expirySlot: 1_000n, guardian: payer.publicKey, delaySecs: 3_600n }),
+    /escape delay must be/,
+  );
+  // SR-10: actions refuse expiry 0 before signing; since v4 so does a spare-leaf stage.
   assert.throws(() => wallet.transferSol({ epoch: 0, leaf: 11, destination: dest, lamports: 1n }), /expirySlot is required/);
+  assert.throws(() => wallet.rotateRoot({ epoch: 0, leaf: 62 }), /expirySlot is required/);
+  assert.equal(wallet.rotateRoot({ epoch: 0, leaf: 62, expirySlot: 1_000n }).expirySlot, 1_000n);
 
   // Hybrid mode: guardian = fee payer costs one account-index byte...
   const hyb = wallet.transferSol({ epoch: 0, expirySlot: 1_000n, leaf: 4, destination: dest, lamports: 1n, guardian: payer.publicKey });
@@ -202,7 +214,7 @@ test('instruction layouts and transaction sizes fit one packet', () => {
   const unsigned = new Transaction({ feePayer: payer.publicKey, blockhash, lastValidBlockHeight: 1 }).add(sol.instruction);
   assert.equal(wireSize(unsigned), 995);
 
-  for (const s of [995, 1062, 1005, 1019, 954, 896, 888, 996, 1092, 921]) assert.ok(s < TX_PACKET_LIMIT);
+  for (const s of [995, 1062, 1005, 1019, 954, 896, 921, 996, 1092]) assert.ok(s < TX_PACKET_LIMIT);
   assert.throws(() => wallet.execute({ epoch: 0, expirySlot: 1_000n, leaf: 3, instruction: new TransactionInstruction({ programId: wallet.programId, keys: [], data: Buffer.alloc(0) }) }));
 });
 

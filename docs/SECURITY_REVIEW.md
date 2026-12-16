@@ -19,6 +19,7 @@
 
 ## Contents
 
+- [v0.5.0 addendum](#v050-addendum-2026-12-16-releasev050)
 - [v0.4.0 addendum](#v040-addendum-2026-12-15-releasev040)
 1. [Executive summary](#1-executive-summary)
 2. [Scope](#2-scope)
@@ -95,6 +96,34 @@ Findings that touch two layers are counted once, under the layer they are filed 
 findings of the review at `921c1ad`; the Medium findings of layers 3, 4 and 5 are mitigated in v0.3.1.
 
 ---
+
+## v0.5.0 addendum (2026-12-16, `release/v0.5.0`)
+
+**Self-assessed.** This addendum records what a second external review of v0.4.0 raised, what the project found while
+answering it, and what changed. It is written by the project, rates with the same 1-10 scale, and is not a new
+review; nothing after `v0.3.1` has been examined by anyone outside the project (`docs/review/README.md`).
+
+| ID | Rating (self-assessed) | Area | Finding | Status in v0.5.0-rc.1 |
+|---|---|---|---|---|
+| SR-57 | 5 | Program (v3) | A `RotateRoot` signed by leaf 63 had no expiry and that leaf cannot be revoked, so a leaked, unlanded leaf-63 stage stayed landable for the whole epoch and replaced whatever rotation was pending. No takeover (installation needs a confirmation signed by the staged tree), but the owner's rotation could be undone once per leaked stage. | **Fixed (protocol v4, I7):** a leaf-63 stage can create but never replace a pending rotation unless 63 is the last leaf; other stages need an expiry. A first fix that required an expiry on every stage was reverted: it broke byte-identical retries and would let a restored device sign leaf 63 twice (whitepaper Section 5.4) |
+| SR-58 | 6 | Program (v3) | `GuardianEscape` let the PQ seed alone remove any guardian after 7 days, on every hybrid wallet, with no monitoring: hybrid mode was not a second factor against a stolen PQ seed | **Fixed (protocol v4):** escape opt-in by owner and guardian (`SetEscapeDelay`), per-wallet delay of 1-365 days in cluster seconds, bound to the guardian; escape watcher in the SDK. A wallet that opts in still has a delay, not a second factor |
+| SR-59 | 6 | SDK | The leaf-history scan ignored tags above `SetGuardian`: a leaf exposed by a failed `RevokeLeaves` or `GuardianEscape` on another device stayed invisible to a restored install, which could sign it again (WOTS reuse, forgery at about 2^29 median work) | **Fixed** with a regression test that fails on v0.4.0 |
+| SR-60 | 5 | SDK | The scan stopped at the newest successful `RotateRoot`, which since protocol v3 only stages a tree; with a rotation pending, exposures of the current tree older than the stage were missed (same consequence as SR-59) | **Fixed** with a regression test that fails on v0.4.0 |
+| SR-61 | 3 | Program (v3) | With a Squads vault as guardian the PQ signature is public in the Squads transaction account before execution, and a time lock longer than the expiry leaves an unspent leaf with a public signature | **Documented and tested**; `squadsGuardianExpiry` sizes the expiry; burning the leaf needs another Squads proposal |
+| SR-62 | 4 | Governance | No rehearsal guarded the self-governed upgrade path: a build with a broken authorization path would have frozen the program and every wallet | **Fixed:** mandatory LiteSVM rehearsal against the live ELF in CI; Devnet `rehearse-upgrade`; `upgrade` refuses without both |
+| SR-63 | 3 | Assurance tooling | `scripts/mutation-check.sh` did not check that a mutant built: one mutant crashed rustc and was credited as killed against a stale ELF | **Fixed:** build guard (new ELF required) and named-test guard; the mutant was rewritten and is killed |
+| SR-64 | 3 | Crypto crate | `lms-verify` panicked (`split_at`, "mid > len") on a truncated multi-level HSS signature instead of returning `Malformed`; found by a test written to kill a cargo-mutants survivor. On chain a panic aborts the transaction, so no signature is accepted, but untrusted input must never panic. Present since the v0.4.0 prototype | **Fixed**, with truncation tests over every RFC vector and a new `hss_verify` fuzz target |
+| SR-65 | 5 | SDK | The leaf-history scan, the escape watcher and the web authority scanner asked the RPC for transaction version 0 at most, but the SDK sends SIMD-0385 v1 transactions, which the RPC then refuses: a restored or new device could not sign for a wallet that had ever sent one (fail-closed, `HistoryScanError`), the watcher crashed before any alert (it is the mitigation for SR-58), and the scanner skipped v1 transactions without a trace. Found by running the watcher against the protocol v4 escape on Devnet | **Fixed**; the tests' fake RPC refuses versions above the stated one, and two regression tests fail on the old code |
+| SR-66 | 2 | SDK tooling | The watcher exited on the first failed polling pass (for example an RPC rate limit), so a transient error stopped monitoring | **Fixed**: a failed pass is reported as a warning and retried with the cursor unchanged; `RPC_PACE_MS` paces reads |
+| SR-67 | 4 | SDK | The v1 default loaded-accounts data limit (256 KiB) could not load the Squads v4 program (1,774,845 B of ProgramData on Devnet), so every PQ `Execute` into Squads failed on a real cluster; LiteSVM does not enforce the limit, so the composition tests passed. Found running stage 2 on Devnet | **Fixed**: default 4 MiB (the relayer's ceiling); the test fails on the old default |
+| SR-68 | 4 | Operator scripts | The Devnet governance scripts tracked leaves in memory: a PQ signature that reached an RPC node in a failed preflight leaves no trace on chain, so the next run's history scan could not see it and would have signed that leaf again (one-time key reuse). Two such leaves occurred while running stage 2 | **Fixed** before any further signing: a file-backed leaf store next to each seed file (`scripts/file-store.ts`), and the exposed leaves recorded with `mark-exposed`; both messages were harmless, expired and single-use |
+| SR-12 | 3 | Extension | unchanged: decrypted seed in session storage | **Open** |
+| SR-20 | 3 | Supply chain | unchanged: advisories via `@solana/spl-token` 0.4 and `@solana/web3.js` 1.x | **Open**; the move to `@solana/kit` is on the roadmap |
+| SR-06 | 6 → 4 on Devnet | Program ops | One maintainer held both governance factors, with no time lock | **Mitigated on Devnet (2026-12-16)**: the upgrade authority is a 2-of-3 Squads v4 multisig of PQ wallets with a 24 h time lock (stage 2). Residual: one maintainer holds all three member seeds; the members are wallets of the program they govern; Squads on Devnet is upgradeable by an Ed25519 key |
+
+Errors in whitepaper 2.1 found by the same review (auth header size, Devnet counts, Table 13.1, Section 9.3's build,
+Section 4's compatibility claim, the hook limit) are corrected in whitepaper 3.0, whose figures are now generated
+from the artifacts and checked in CI.
 
 ## v0.4.0 addendum (2026-12-15, `release/v0.4.0`)
 

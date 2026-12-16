@@ -136,3 +136,8 @@ export function guardianEscapeBody(guardian: PublicKey): Uint8Array {
 export function setGuardianBody(newGuardian: PublicKey | null): Uint8Array {
   return newGuardian ? newGuardian.toBytes() : new Uint8Array(32);
 }
+
+/** `SetEscapeDelay` body and arguments: `delay_secs (u64 le)` (protocol v4). */
+export function setEscapeDelayBody(delaySecs: bigint): Uint8Array {
+  return u64le(delaySecs);
+}

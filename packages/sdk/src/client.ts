@@ -24,6 +24,7 @@ import {
 } from '@solana/spl-token';
 import {
   CONFIRM_LEAF,
+  DEFAULT_EXPIRY_SLOTS,
   PENDING_LEN,
   PROGRAM_ERRORS,
   ROTATION_FALLBACK_LEAVES,
@@ -43,7 +44,15 @@ import {
   type PendingIntent,
 } from './leaf-tracker.js';
 import { scanLeafExposures, type HistoryScanResult } from './history.js';
-import { decodePending, decodeState, isLeafSpent, type PendingRotation, type WalletState } from './state.js';
+import {
+  decodeEscapePolicy,
+  decodePending,
+  decodeState,
+  isLeafSpent,
+  type EscapePolicy,
+  type PendingRotation,
+  type WalletState,
+} from './state.js';
 import { expiryFrom, type PqWallet, type SignedAction } from './wallet.js';
 import type { TransactionSubmitter } from './relay.js';
 import {
@@ -55,6 +64,8 @@ import {
   type TxFormat,
   type V1Config,
 } from './tx-format.js';
+
+const SYSVAR_CLOCK = new PublicKey('SysvarC1ock11111111111111111111111111111111');
 
 /** A local Ed25519 fee payer, or a remote submitter that adds the fee-payer signature. */
 export type FeePayer = Signer | TransactionSubmitter;
@@ -176,7 +187,7 @@ export class PqWalletClient {
     this.tracker = opts.tracker ?? new MemoryLeafTracker();
     this.commitment = opts.commitment ?? 'confirmed';
     this.cluster = opts.cluster ?? 'devnet';
-    this.expirySlots = opts.expirySlots ?? 300;
+    this.expirySlots = opts.expirySlots ?? DEFAULT_EXPIRY_SLOTS;
     this.historyScan = opts.historyScan ?? true;
     this.pollIntervalMs = opts.pollIntervalMs ?? 1500;
     this.txFormat = opts.txFormat ?? 'legacy';
@@ -221,6 +232,24 @@ export class PqWalletClient {
     }
   }
 
+  /** The escape opt-in (protocol v4), if owner and guardian made one. */
+  async fetchEscapePolicy(): Promise<EscapePolicy | null> {
+    const acc = await this.connection.getAccountInfo(this.wallet.escape, this.commitment);
+    if (!acc || !acc.owner.equals(this.wallet.programId) || acc.lamports === 0) return null;
+    try {
+      return decodeEscapePolicy(acc.data);
+    } catch {
+      return null;
+    }
+  }
+
+  /** The cluster clock's unix timestamp (Clock sysvar), which the escape timer uses. */
+  async clusterUnixTime(): Promise<bigint> {
+    const acc = await this.connection.getAccountInfo(SYSVAR_CLOCK, this.commitment);
+    if (!acc || acc.data.length < 40) throw new PqWalletError('cannot read the Clock sysvar', null);
+    return Buffer.from(acc.data).readBigInt64LE(32);
+  }
+
   async getBalance(): Promise<number> {
     return this.connection.getBalance(this.wallet.address, this.commitment);
   }
@@ -241,7 +270,9 @@ export class PqWalletClient {
    * Regular actions leave the top `ROTATION_FALLBACK_LEAVES` regular leaves
    * free for rotation retries. A rotation uses leaf 63 first, then those.
    */
-  async nextAuth(opts: { rotation?: boolean } = {}): Promise<{ state: WalletState; leaf: number; expirySlot: bigint }> {
+  async nextAuth(
+    opts: { rotation?: boolean; replacePending?: boolean } = {},
+  ): Promise<{ state: WalletState; leaf: number; expirySlot: bigint }> {
     const state = await this.requireState();
     await this.syncLeafHistory(state);
     return { state, ...(await this.reserveAuth(state, opts)) };
@@ -294,13 +325,18 @@ export class PqWalletClient {
     return res;
   }
 
-  private async reserveAuth(state: WalletState, opts: { rotation?: boolean }): Promise<{ leaf: number; expirySlot: bigint }> {
+  private async reserveAuth(
+    state: WalletState,
+    opts: { rotation?: boolean; replacePending?: boolean },
+  ): Promise<{ leaf: number; expirySlot: bigint }> {
     const slot = await this.connection.getSlot(this.commitment);
     const leaf = await reserveLeaf(this.tracker, this.wallet.state.toBase58(), state.epoch, (attempted) => {
       if (!opts.rotation) return pickNextLeaf(state.spent, attempted, ROTATION_FALLBACK_LEAVES);
-      return !isLeafSpent(state.spent, ROTATION_LEAF) && !attempted.includes(ROTATION_LEAF)
-        ? ROTATION_LEAF
-        : pickNextLeaf(state.spent, attempted);
+      const leaf63Free = !isLeafSpent(state.spent, ROTATION_LEAF) && !attempted.includes(ROTATION_LEAF);
+      // Protocol v4 (I7): a leaf-63 stage cannot replace a pending rotation
+      // unless 63 is the last leaf, so replacing one uses a spare leaf first.
+      if (opts.replacePending) return pickNextLeaf(state.spent, attempted) ?? (leaf63Free ? ROTATION_LEAF : null);
+      return leaf63Free ? ROTATION_LEAF : pickNextLeaf(state.spent, attempted);
     });
     if (leaf === null) {
       throw new PqWalletError(
@@ -310,12 +346,15 @@ export class PqWalletClient {
         null,
       );
     }
-    // A rotation is signed with expiry 0 (never expires): its digest then
+    // A leaf-63 rotation stage is signed with expiry 0: its digest then
     // depends only on the seed, the tree and the leaf, so a retry on any
     // device, with or without the local record, re-signs byte-identical
     // bytes instead of a second message on the same one-time key (SR-01).
-    // Landing it late can only move the owner to their own next tree.
-    return { leaf, expirySlot: opts.rotation ? 0n : expiryFrom(slot, this.expirySlots) };
+    // Landing it late can only stage the owner's own next tree, and never
+    // replace a pending rotation (protocol v4, I7). Every other leaf, a spare
+    // rotation leaf included, signs with an expiry (required since v4).
+    const noExpiry = opts.rotation && leaf === ROTATION_LEAF;
+    return { leaf, expirySlot: noExpiry ? 0n : expiryFrom(slot, this.expirySlots) };
   }
 
   async transferSol(destination: PublicKey, lamports: bigint): Promise<SendResult> {
@@ -384,8 +423,10 @@ export class PqWalletClient {
    * (protocol v3, two phases).
    *
    * 1. `RotateRoot` stages the next tree, signed with expiry 0 on leaf 63
-   *    (falling back to 62 and 61 if 63 already carries another signature),
-   *    so its bytes are the same on every attempt and device. The intent is
+   *    (falling back to 62 and 61, with an expiry, if 63 already carries
+   *    another signature or a foreign tree is staged, which a leaf-63 stage
+   *    cannot replace in protocol v4), so its bytes are the same on every
+   *    attempt and device. The intent is
    *    persisted before broadcast and resent byte for byte on retry, with the
    *    current guardian (not part of the digest). A rotation intent stored by
    *    v0.3.x (same digest, v2 account list) is resent with the v3 accounts.
@@ -422,13 +463,17 @@ export class PqWalletClient {
       if (!ours) {
         const stored = await this.tracker.loadPendingRotation!(stateKey);
         let stage: TransactionInstruction;
-        if (stored && (await this.pendingStillValid(stored, state))) {
+        // Protocol v4 (I7): a stored leaf-63 stage cannot replace the foreign tree
+        // staged now, so it is never resent; its leaf stays burned and a spare
+        // leaf, with an expiry, restages.
+        const blocked = !!onChain && stored?.leaf === ROTATION_LEAF;
+        if (stored && !blocked && (await this.pendingStillValid(stored, state))) {
           stage = this.pendingInstruction(stored, state.guardian);
           resumed = true;
         } else {
           if (stored) await this.clearPendingRotation(stateKey);
           if (!onChain) await this.requirePendingRent();
-          const { leaf, expirySlot } = await this.reserveAuth(state, { rotation: true });
+          const { leaf, expirySlot } = await this.reserveAuth(state, { rotation: true, replacePending: !!onChain });
           const action = this.wallet.rotateRoot({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian });
           // Persist before the signature leaves this process; a failed write aborts.
           await this.tracker.savePendingRotation!(stateKey, actionToPending(action));
@@ -499,23 +544,43 @@ export class PqWalletClient {
   }
 
   /**
-   * Guardian escape (gap 10), PQ-only: the first call starts the timer, a
-   * call after `state.escapeAfter` removes the guardian. Throws before
-   * signing if the delay has not passed.
+   * Guardian escape (gap 10), PQ-only, on a wallet whose owner and current
+   * guardian opted in (`setEscapeDelay`, protocol v4): the first call starts
+   * the timer, a call after `state.escapeAfter` (unix seconds of the cluster
+   * clock) removes the guardian. Throws before signing if there is no valid
+   * opt-in or the delay has not passed.
    */
   async guardianEscape(): Promise<SendResult & { completed: boolean }> {
     const state = await this.requireState();
     if (!state.guardian) throw new PqWalletError('the wallet has no guardian', null);
+    const policy = await this.fetchEscapePolicy();
+    if (!policy || !policy.guardian.equals(state.guardian)) {
+      throw new PqWalletError('guardian escape is off: owner and the current guardian never opted in (setEscapeDelay)', null);
+    }
     if (state.escapeAfter !== 0n) {
-      const slot = BigInt(await this.connection.getSlot(this.commitment));
-      if (slot < state.escapeAfter) {
-        throw new PqWalletError(`guardian escape completes at slot ${state.escapeAfter} (now ${slot})`, null);
+      const now = await this.clusterUnixTime();
+      if (now < state.escapeAfter) {
+        throw new PqWalletError(`guardian escape completes at unix time ${state.escapeAfter} (cluster clock now ${now})`, null);
       }
     }
     const { leaf, expirySlot } = await this.nextAuth();
     const action = this.wallet.guardianEscape({ epoch: state.epoch, leaf, expirySlot, currentGuardian: state.guardian });
     const res = await this.sendAction(action);
     return { ...res, completed: state.escapeAfter !== 0n };
+  }
+
+  /**
+   * Opt into the guardian escape with `delaySecs` (1 to 365 days), change the
+   * delay, or turn it off with 0n (protocol v4). The current guardian must
+   * co-sign. Turning it on means the PQ seed alone can remove the guardian
+   * after `delaySecs` unless the guardian co-signs any action first: run
+   * `scripts/escape-watch.ts` so the guardian learns when an escape starts.
+   */
+  async setEscapeDelay(delaySecs: bigint): Promise<SendResult> {
+    const { state, leaf, expirySlot } = await this.nextAuth();
+    if (!state.guardian) throw new PqWalletError('the wallet has no guardian', null);
+    const action = this.wallet.setEscapeDelay({ epoch: state.epoch, leaf, expirySlot, guardian: state.guardian, delaySecs });
+    return this.sendAction(action, [], this.guardianSigners(state.guardian));
   }
 
   /** Rebuild a stored stage intent with the current guardian and the v3 accounts. */

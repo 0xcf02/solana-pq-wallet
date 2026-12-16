@@ -24,10 +24,12 @@ export default function Home() {
     ((governance as { evidence?: unknown[] }).evidence?.length ?? 0) +
     ((deployment as { deployTx?: string }).deployTx ? 1 : 0);
 
+  const { release, protocol } = deployment as { release?: string; protocol?: number };
   const metrics = [
     { v: meanCu ? `~${Math.round(meanCu / 1000)}k CU` : '~43k CU', k: 'per transfer' },
     { v: `${maxTx.toLocaleString('en-US')} B`, k: 'max tx' },
-    { v: '0', k: 'Crit/High/Med' },
+    // Self-assessed (docs/SECURITY_REVIEW.md): no open Critical or High; SR-06 (program authority) is an open Medium.
+    { v: '0', k: 'open Crit/High' },
     { v: `${proofs}`, k: 'Devnet proofs' },
   ];
 
@@ -39,7 +41,7 @@ export default function Home() {
             href="/#specs"
             className="inline-flex items-center gap-2 rounded-full border border-edge bg-panel/70 px-3 py-1 text-xs text-mute hover:border-pq/50 hover:text-pq"
           >
-            <span className="h-1.5 w-1.5 rounded-full bg-pq" /> Live on Solana Devnet · v0.3.1
+            <span className="h-1.5 w-1.5 rounded-full bg-pq" /> Live on Solana Devnet · {release} (protocol v{protocol})
           </Link>
           <h1 className="mt-5 text-4xl font-bold leading-[1.1] tracking-tight md:text-6xl">
             The Solana wallet <span className="text-pq">quantum computers can&apos;t drain.</span>

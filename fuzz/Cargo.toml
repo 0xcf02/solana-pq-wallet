@@ -13,6 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 pq-wallet = { path = "../programs/pq-wallet", features = ["no-entrypoint"] }
 pq-xmss = { path = "../crates/pq-xmss", features = ["signer"] }
+lms-verify = { path = "../crates/lms-verify" }
 
 # Standalone workspace: cargo-fuzz needs nightly and sanitizers, which the
 # main workspace does not use.
@@ -33,6 +34,13 @@ bench = false
 [[bin]]
 name = "verify"
 path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hss_verify"
+path = "fuzz_targets/hss_verify.rs"
 test = false
 doc = false
 bench = false

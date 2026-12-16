@@ -1,0 +1,17 @@
+{
+  "generator": "tests/integration/tests/upgrade_rehearsal.rs",
+  "runtime": "LiteSVM 0.18.4 (Agave 4.3 SVM)",
+  "fromElfSha256": "8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d",
+  "fromElfBytes": 51296,
+  "fromProgramDataCapacity": 51296,
+  "candidateElfSha256": "8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d",
+  "candidateElfBytes": 51296,
+  "extendBytesNeeded": 0,
+  "extendBytesRequested": 0,
+  "passed": true,
+  "steps": [
+    {"step": "PQ + guardian Execute -> Upgrade (signed under the live ELF)", "cu": 42250, "txBytes": 1212},
+    {"step": "PQ + guardian Execute -> Upgrade (signed under the candidate)", "cu": 46250, "txBytes": 1212},
+    {"step": "PQ + guardian TransferSol under the candidate", "cu": 46481, "txBytes": 1092}
+  ]
+}

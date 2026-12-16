@@ -6,25 +6,24 @@
  *   (must fail: InvalidSignature) -> PQ SPL transfer -> arbitrary CPI (SPL Memo
  *   signed by the wallet PDA) -> rotate_root -> spend from the new tree ->
  *   hybrid mode (SetGuardian, hybrid transfer, PQ-only attempt rejected,
- *   disable) -> optionally, a wallet driven entirely through the gas relayer.
+ *   disable), protocol v4 opt-in guardian escape (refused before the opt-in,
+ *   started, refused before the delay, cancelled by the guardian, turned off)
+ *   -> optionally, a wallet driven entirely through the gas relayer.
  *
  * Env: RPC_URL, PAYER_KEYPAIR (funds the burner; any Devnet keypair),
  *      RELAY_URL (optional, e.g. http://localhost:3000/api/relay).
  * Writes docs/devnet-evidence.json and docs/DEVNET.md (which also renders
  * docs/deployment.json and docs/governance-evidence.json).
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { selfGovernanceSection } from './devnet-md.js';
+import { renderDevnetMd } from './devnet-md.js';
 import { fileURLToPath } from 'node:url';
 import {
-  Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
-  sendAndConfirmTransaction,
   SystemProgram,
-  Transaction,
   TransactionInstruction,
 } from '@solana/web3.js';
 import {
@@ -144,11 +143,13 @@ async function main() {
     }
     const text = failure instanceof Error ? failure.message : 'landed without error';
     const err = decodeProgramError(text);
+    // "(expected Name)" in the step must be the error the program returned.
+    const want = /\(expected (\w+)\)/.exec(step)?.[1];
     log({
       step,
       signature: sig,
       explorer: explorerTxUrl(sig),
-      ok: failure !== null && err !== null,
+      ok: failure !== null && err !== null && (!want || err.name === want),
       txBytes: raw.length,
       error: err ? `${err.name} (0x${err.code.toString(16)})` : text,
       note: 'expected failure',
@@ -237,6 +238,28 @@ async function main() {
     await client.tracker.markAttempted(wallet.state.toBase58(), state.epoch, leaf);
     await sendExpectFailure('Attack: valid PQ signature without the guardian (expected GuardianSignatureMissing)', pqOnly.instruction);
   }
+
+  // Protocol v4: the guardian escape is off until owner and guardian opt in,
+  // runs on the cluster clock, and any guardian co-signature cancels it.
+  section = 'Protocol v4: opt-in guardian escape';
+  const pqOnlyEscape = async (step: string) => {
+    const { state, leaf, expirySlot } = await client.nextAuth();
+    const esc = wallet.guardianEscape({ epoch: state.epoch, leaf, expirySlot, currentGuardian: guardian.publicKey });
+    await sendExpectFailure(step, esc.instruction);
+  };
+  await pqOnlyEscape('Attack: PQ seed alone starts a guardian escape before any opt-in (expected EscapeDisabled)');
+  const ESCAPE_DELAY_SECS = 86_400n;
+  record(`SetEscapeDelay: owner + guardian opt in, delay ${ESCAPE_DELAY_SECS} s on the cluster clock`, await client.setEscapeDelay(ESCAPE_DELAY_SECS));
+  const started = await client.guardianEscape();
+  const armed = await client.requireState();
+  if (started.completed || armed.escapeAfter === 0n) throw new Error('the escape timer did not start');
+  record(`GuardianEscape: PQ seed alone starts the timer (ready at unix ${armed.escapeAfter})`, started);
+  await pqOnlyEscape('Attack: complete the escape before the delay (expected EscapeNotReady)');
+  record('Hybrid PQ transfer: the guardian co-signature cancels the pending escape', await client.transferSol(recipient, 100_000n));
+  if ((await client.requireState()).escapeAfter !== 0n) throw new Error('the guardian co-signature did not cancel the escape');
+  record('SetEscapeDelay 0: owner + guardian turn the escape off again', await client.setEscapeDelay(0n));
+
+  section = 'Hybrid Ed25519 + XMSS';
   record('SetGuardian: hybrid mode OFF (PQ + current guardian sign)', await client.setGuardian(null));
   record('PQ-only transfer after disabling hybrid mode', await client.transferSol(recipient, 100_000n));
 
@@ -306,63 +329,7 @@ relay wallet ${rWallet.address.toBase58()}`);
   };
   writeFileSync(resolve(here, '../../../docs/devnet-evidence.json'), JSON.stringify(summary, null, 2) + '\n');
 
-  const docs = resolve(here, '../../../docs');
-  const deployment = JSON.parse(readFileSync(resolve(docs, 'deployment.json'), 'utf8')) as Record<string, string | number>;
-  const gov = existsSync(resolve(docs, 'governance-evidence.json'))
-    ? (JSON.parse(readFileSync(resolve(docs, 'governance-evidence.json'), 'utf8')) as {
-        program: string;
-        governanceWallet: string;
-        authorityWallet: string;
-        institutionKey: string;
-        ranAt: string;
-        evidence: Evidence[];
-      })
-    : null;
-  const table = (rows: Evidence[]) =>
-    `| Step | Result | Tx bytes | CU | Error | Transaction |\n|------|--------|---------:|---:|-------|-------------|\n` +
-    rows
-      .map(
-        (e) =>
-          `| ${e.step} | ${e.ok ? (e.note ? 'rejected as expected' : 'success') : 'unexpected'} | ${e.txBytes ?? ''} | ${e.computeUnits ?? ''} | ${e.error ?? ''} | [${e.signature.slice(0, 8)}...](${e.explorer}) |`,
-      )
-      .join('\n');
-  const sections = [...new Set(evidence.map((e) => e.section ?? 'Core wallet'))];
-  const md = `# Devnet evidence
-
-Generated by \`npm run e2e:devnet\` on ${summary.ranAt}${gov ? ` and \`npm run governance:devnet\` on ${gov.ranAt}` : ''}.
-Every row links to a real Devnet transaction. Rows marked "rejected as expected" are attacks that
-were sent with preflight disabled so that the failure is recorded on chain.
-
-## Program (protocol v3)
-
-- Program: [\`${summary.programId}\`](${explorerAddressUrl(summary.programId)}), SBPFv3, ${deployment.elfBytes} bytes, sha256 \`${deployment.elfSha256}\`
-- Upgrade to protocol v3: [${String(deployment.deployTx).slice(0, 8)}...](${explorerTxUrl(String(deployment.deployTx))}) on ${deployment.deployedAt}
-- The on-chain ProgramData bytes match the local build (\`scripts/verify-build.sh\` / \`scripts/onchain-program-hash.mjs\`).
-
-## Wallet
-
-- Wallet PDA (persistent address): [\`${summary.wallet}\`](${summary.walletExplorer})
-- State PDA: \`${summary.state}\`
-- Ed25519 gas burner (fees only): \`${summary.gasBurner}\`
-- Key generation (64 leaves, Node.js): ${keygenMs} ms
-- Final state: epoch ${st.epoch}, ${Number(st.actions)} PQ actions, ${remainingLeaves(st.spent)} regular leaves left in the current tree
-${relayInfo ? `- Relayer (fee payer of the relay section): \`${relayInfo.relayer}\`\n` : ''}
-${sections.map((name) => `## ${name}\n\n${table(evidence.filter((e) => (e.section ?? 'Core wallet') === name))}\n`).join('\n')}
-${
-  gov
-    ? `## Program governance: PQ upgrade authority
-
-- Governed program: [\`${gov.program}\`](${explorerAddressUrl(gov.program)}) (governed-demo, logs its release)
-- Institution Ed25519 key (deployer, then fee payer + guardian): \`${gov.institutionKey}\`
-- PQ governance wallet: \`${gov.governanceWallet}\`
-- Current upgrade authority (successor PQ wallet PDA): \`${gov.authorityWallet}\`
-
-${table(gov.evidence)}
-`
-    : ''
-}
-${selfGovernanceSection(docs)}`;
-  writeFileSync(resolve(here, '../../../docs/DEVNET.md'), md);
+  writeFileSync(resolve(here, '../../../docs/DEVNET.md'), renderDevnetMd(resolve(here, '../../../docs')));
   console.log('wrote docs/devnet-evidence.json and docs/DEVNET.md');
 }
 

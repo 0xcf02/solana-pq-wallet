@@ -161,18 +161,37 @@ test('gap 9: exposed leaves are listed and revoked on chain with expiry 0', asyn
   assert.equal(ix.data.readBigUInt64LE(ix.data.length - 8), 1n << 5n, 'mask');
 });
 
-test('gap 10: guardian escape refuses to sign before the delay', async () => {
+test('gap 10 (v4): guardian escape refuses to sign without an opt-in or before the delay', async () => {
   const wallet = PqWallet.fromMasterSeed(seed);
   const chain = fakeChain(wallet);
   const guardian = Keypair.generate().publicKey;
   const data = Buffer.from((await chain.conn.getAccountInfo(wallet.state))!.data);
+  data[1] = 4;
   guardian.toBuffer().copy(data, 88);
-  data.writeBigUInt64LE(BigInt(chain.slot + 10), 120);
+  const now = 1_797_379_200n;
+  data.writeBigUInt64LE(now + 10n, 120);
   chain.accounts.set(wallet.state.toBase58(), { owner: wallet.programId, data, lamports: 1, executable: false });
+  const clock = Buffer.alloc(40);
+  clock.writeBigInt64LE(now, 32);
+  const sysvarClock = 'SysvarC1ock11111111111111111111111111111111';
+  chain.accounts.set(sysvarClock, { owner: wallet.programId, data: clock, lamports: 1, executable: false });
   const client = new PqWalletClient(chain.conn, wallet, payer, { tracker: new MemoryLeafTracker(), historyScan: false, ...fast });
-  await assert.rejects(client.guardianEscape(), /completes at slot/);
+  // No opt-in: nothing is signed (the program would refuse with EscapeDisabled).
+  await assert.rejects(client.guardianEscape(), /never opted in/);
+  // An opt-in made with another guardian does not count.
+  const policy = Buffer.alloc(48);
+  policy[0] = 0x45;
+  policy[1] = 1;
+  policy.writeBigUInt64LE(86_400n, 8);
+  Keypair.generate().publicKey.toBuffer().copy(policy, 16);
+  chain.accounts.set(wallet.escape.toBase58(), { owner: wallet.programId, data: policy, lamports: 1, executable: false });
+  await assert.rejects(client.guardianEscape(), /never opted in/);
+  guardian.toBuffer().copy(policy, 16);
+  // Opted in, timer running: the cluster clock decides (seconds, not slots).
+  chain.slot += 10_000_000;
+  await assert.rejects(client.guardianEscape(), /completes at unix time/);
   assert.equal(chain.sent.length, 0);
-  chain.slot += 10;
+  clock.writeBigInt64LE(now + 10n, 32);
   const res = await client.guardianEscape();
   assert.equal(res.completed, true);
   const ix = chain.sent[0]!.instructions[0]!;

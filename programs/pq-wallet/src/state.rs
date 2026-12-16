@@ -4,7 +4,7 @@
 //! | Offset (n=16) | Size | Field         | Notes                                    |
 //! |---------------|------|---------------|------------------------------------------|
 //! | 0             | 1    | discriminator | `0x50` ('P')                             |
-//! | 1             | 1    | version       | `3` (a `2` is read and upgraded lazily)  |
+//! | 1             | 1    | version       | `4` (`2` and `3` are read, relabeled lazily) |
 //! | 2             | 1    | state_bump    | canonical bump of the state PDA          |
 //! | 3             | 1    | wallet_bump   | canonical bump of the wallet PDA         |
 //! | 4             | 4    | epoch         | tree generation, +1 on every rotation    |
@@ -14,13 +14,30 @@
 //! | 24+2n         | n    | root          | current Merkle root                      |
 //! | 24+3n         | n    | pub_seed      | current public seed                      |
 //! | 24+4n         | 32   | guardian      | Ed25519 co-signer, all-zero = PQ only    |
-//! | 56+4n         | 8    | escape_after  | guardian-escape ready slot, 0 = none     |
+//! | 56+4n         | 8    | escape_after  | guardian-escape ready time, 0 = none     |
 //!
 //! `escape_after` occupies the 8 bytes that protocol v2 reserved (and kept
-//! zero), so a v2 state is a valid v3 state: this is the version dispatch
-//! that closes SR-26 for this upgrade. A later layout change must add a
-//! separate account, as the pending rotation below does, or ship a resizing
-//! `Migrate`.
+//! zero), so a v2 state is a valid v3 and v4 state: this is the version
+//! dispatch that closes SR-26. Its unit changed in v4: v3 stored a slot, v4
+//! stores a unix timestamp in seconds. A value written under v3 is therefore
+//! never read as a v4 timer ([`VaultState::escape_ready_at`] returns 0 while
+//! the version byte is below 4). It is cleared by the next guardian co-signed
+//! action, which every action but `GuardianEscape` is on a hybrid wallet, or
+//! overwritten when `GuardianEscape` starts a v4 timer, so a v3 timer never
+//! completes under v4 rules. Layout changes add
+//! separate accounts, as the pending rotation and the escape policy below do.
+//!
+//! Escape policy, PDA(["pq-escape", vault_id]), program-owned (protocol v4,
+//! exists only while the owner and guardian have opted into the escape):
+//!
+//! | Offset | Size | Field                                         |
+//! |--------|------|-----------------------------------------------|
+//! | 0      | 1    | `0x45`                                        |
+//! | 1      | 1    | version `1`                                   |
+//! | 2      | 1    | bump                                          |
+//! | 3      | 5    | zero                                          |
+//! | 8      | 8    | delay in seconds                              |
+//! | 16     | 32   | guardian the opt-in was made with             |
 //!
 //! Pending rotation, PDA(["pq-pending", vault_id]), program-owned:
 //!
@@ -38,7 +55,9 @@ use pq_xmss::{Hash, N, VAULT_ID_BYTES};
 
 pub const DISCRIMINATOR: u8 = 0x50;
 /// Version written by this program.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
+/// First version whose `escape_after` is a unix timestamp (v3 stored a slot).
+pub const ESCAPE_TIMESTAMP_VERSION: u8 = 4;
 /// Oldest layout this program reads. v2 and v3 share one layout at n = 16;
 /// the n = 24 build has no v2 predecessor.
 #[cfg(not(feature = "n24"))]
@@ -72,6 +91,13 @@ pub const PENDING_OFF_EPOCH: usize = 4;
 pub const PENDING_OFF_ROOT: usize = 8;
 pub const PENDING_OFF_PUB_SEED: usize = PENDING_OFF_ROOT + N;
 pub const PENDING_LEN: usize = PENDING_OFF_PUB_SEED + N;
+
+pub const ESCAPE_DISCRIMINATOR: u8 = 0x45;
+pub const ESCAPE_POLICY_VERSION: u8 = 1;
+pub const ESCAPE_OFF_BUMP: usize = 2;
+pub const ESCAPE_OFF_DELAY: usize = 8;
+pub const ESCAPE_OFF_GUARDIAN: usize = 16;
+pub const ESCAPE_POLICY_LEN: usize = ESCAPE_OFF_GUARDIAN + 32;
 
 /// Guardian value meaning "no classical co-signer".
 pub const NO_GUARDIAN: [u8; 32] = [0u8; 32];
@@ -146,13 +172,54 @@ impl VaultState<'_> {
     pub fn set_guardian(&mut self, g: &[u8; 32]) {
         self.0[OFF_GUARDIAN..OFF_GUARDIAN + 32].copy_from_slice(g);
     }
+    /// Raw `escape_after` field (unit depends on the version, see the module docs).
     #[inline(always)]
     pub fn escape_after(&self) -> u64 {
         read_u64(self.0, OFF_ESCAPE)
     }
+    /// The escape timer as a v4 unix timestamp: 0 (no timer) when the field
+    /// was written by a v3 program as a slot.
+    #[inline(always)]
+    pub fn escape_ready_at(&self) -> u64 {
+        if self.version() < ESCAPE_TIMESTAMP_VERSION {
+            0
+        } else {
+            self.escape_after()
+        }
+    }
     #[inline(always)]
     pub fn set_escape_after(&mut self, slot: u64) {
         self.0[OFF_ESCAPE..OFF_ESCAPE + 8].copy_from_slice(&slot.to_le_bytes());
+    }
+}
+
+/// Decoded escape policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EscapePolicy {
+    pub bump: u8,
+    pub delay_secs: u64,
+    pub guardian: [u8; 32],
+}
+
+impl EscapePolicy {
+    pub fn read(data: &[u8]) -> Option<Self> {
+        if data.len() != ESCAPE_POLICY_LEN || data[0] != ESCAPE_DISCRIMINATOR || data[1] != ESCAPE_POLICY_VERSION {
+            return None;
+        }
+        Some(Self {
+            bump: data[ESCAPE_OFF_BUMP],
+            delay_secs: read_u64(data, ESCAPE_OFF_DELAY),
+            guardian: data[ESCAPE_OFF_GUARDIAN..ESCAPE_OFF_GUARDIAN + 32].try_into().unwrap(),
+        })
+    }
+
+    pub fn write(&self, data: &mut [u8]) {
+        data[..ESCAPE_OFF_DELAY].fill(0);
+        data[0] = ESCAPE_DISCRIMINATOR;
+        data[1] = ESCAPE_POLICY_VERSION;
+        data[ESCAPE_OFF_BUMP] = self.bump;
+        data[ESCAPE_OFF_DELAY..ESCAPE_OFF_DELAY + 8].copy_from_slice(&self.delay_secs.to_le_bytes());
+        data[ESCAPE_OFF_GUARDIAN..ESCAPE_OFF_GUARDIAN + 32].copy_from_slice(&self.guardian);
     }
 }
 

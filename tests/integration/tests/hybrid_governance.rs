@@ -63,7 +63,7 @@ fn hybrid_mode_requires_both_signature_families() {
     assert!(l.tx_bytes <= 1232);
 
     // Every PQ instruction is covered, including rotation.
-    let (rot, next) = vault.rotate_root_ix(63, 0);
+    let (rot, next) = vault.rotate_root_ix(63, EXP);
     assert_custom(send(&mut svm, &payer, &[rot]), err::GUARDIAN_SIGNATURE_MISSING);
     let confirm = vault.confirm_rotation_ix(&next, 0, 0);
     assert_custom(send(&mut svm, &payer, &[confirm]), err::INVALID_PENDING_ROTATION);
@@ -119,7 +119,7 @@ fn trees_are_bound_to_the_program_deployment() {
     let master = [104u8; 32];
     let foreign = XmssKeypair::from_master_seed(&master, 0, &[0x11; 32]);
     let id = vault_id(&foreign.root(), &foreign.pub_seed);
-    let vault = Vault { master, keys: foreign, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id), pending: pending_pda(&id) };
+    let vault = Vault { master, keys: foreign, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id), pending: pending_pda(&id), escape: escape_pda(&id), program_id: PROGRAM_ID };
     send(&mut svm, &payer, &[vault.initialize_ix(&payer.pubkey())]).unwrap();
     svm.airdrop(&vault.wallet, SOL).unwrap();
     let dest = Keypair::new().pubkey();

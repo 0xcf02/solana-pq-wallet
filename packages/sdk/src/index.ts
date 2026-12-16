@@ -24,4 +24,5 @@ export * from './connection.js';
 export * from './tx-format.js';
 export * from './squads.js';
 export * from './loader-v3.js';
+export * from './monitor.js';
 export { default as bs58 } from './bs58.js';

@@ -1,0 +1,110 @@
+{
+  "generator": "scripts/ecosystem-onchain.mjs",
+  "readAt": "2026-12-16T02:56:41.191Z",
+  "programs": {
+    "Blueshift Vector": {
+      "programId": "vectorcLBXJ2TuoKuUygkEi6FWqvBnbHDEDWoYamfjV",
+      "devnet": {
+        "deployed": false,
+        "account": "none"
+      },
+      "mainnet": {
+        "deployed": false,
+        "account": "owner 11111111111111111111111111111111, not a program"
+      }
+    },
+    "Vector Falcon-512 verifier": {
+      "programId": "Fa1con512JSkR6QYzxz7Sm3GVs6ETLwoSyexMSrMcHMb",
+      "devnet": {
+        "deployed": true,
+        "programData": "AAZASQ9V9jQkNpH7gxpr4n9nr1NZ9PNBekkCx5rrZ9JV",
+        "lastDeploySlot": "532238835",
+        "upgradeAuthority": "b1ueHzJnyya1EKZmCD33cSw3L5KZLNp177hJEmUS4oc",
+        "authorityKind": "system-owned (an Ed25519 key)"
+      },
+      "mainnet": {
+        "deployed": true,
+        "programData": "AAZASQ9V9jQkNpH7gxpr4n9nr1NZ9PNBekkCx5rrZ9JV",
+        "lastDeploySlot": "480578203",
+        "upgradeAuthority": "b1ueHzJnyya1EKZmCD33cSw3L5KZLNp177hJEmUS4oc",
+        "authorityKind": "system-owned (an Ed25519 key)"
+      }
+    },
+    "Vector ML-DSA-44 verifier": {
+      "programId": "MLDSA44TaUaTDm3hyxNPM5JTq4ZnjVLeRKicWeXuWzA",
+      "devnet": {
+        "deployed": true,
+        "programData": "6PDuNt34R1E3aejvGnXSF6aVmZQdctn3dAJUziXVem1r",
+        "lastDeploySlot": "532239580",
+        "upgradeAuthority": "b1ueHzJnyya1EKZmCD33cSw3L5KZLNp177hJEmUS4oc",
+        "authorityKind": "system-owned (an Ed25519 key)"
+      },
+      "mainnet": {
+        "deployed": true,
+        "programData": "6PDuNt34R1E3aejvGnXSF6aVmZQdctn3dAJUziXVem1r",
+        "lastDeploySlot": "480579173",
+        "upgradeAuthority": "b1ueHzJnyya1EKZmCD33cSw3L5KZLNp177hJEmUS4oc",
+        "authorityKind": "system-owned (an Ed25519 key)"
+      }
+    },
+    "Vector XMSS verifier": {
+      "programId": "xmssJw63Hfa9EfEjaWf4ukGsBp2XNRYoMeyxQb1HmFt",
+      "devnet": {
+        "deployed": true,
+        "programData": "Fe4e9RrHBbUAS3BjyiHWgYhT7sLGCBVK7zbcpXJ1vrHT",
+        "lastDeploySlot": "532240432",
+        "upgradeAuthority": "b1ueHzJnyya1EKZmCD33cSw3L5KZLNp177hJEmUS4oc",
+        "authorityKind": "system-owned (an Ed25519 key)"
+      },
+      "mainnet": {
+        "deployed": true,
+        "programData": "Fe4e9RrHBbUAS3BjyiHWgYhT7sLGCBVK7zbcpXJ1vrHT",
+        "lastDeploySlot": "480579921",
+        "upgradeAuthority": "b1ueHzJnyya1EKZmCD33cSw3L5KZLNp177hJEmUS4oc",
+        "authorityKind": "system-owned (an Ed25519 key)"
+      }
+    },
+    "Vector Winternitz verifier": {
+      "programId": "9hvXnkBzR3WgFzx5BhVR4NDhKwHRtFR2EK1UjcdJorv",
+      "devnet": {
+        "deployed": false,
+        "account": "none"
+      },
+      "mainnet": {
+        "deployed": false,
+        "account": "owner 11111111111111111111111111111111, not a program"
+      }
+    },
+    "Squads v4": {
+      "programId": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
+      "devnet": {
+        "deployed": true,
+        "programData": "Fy3YMJCvwbAXUgUM5b91ucUVA3jYzwWLHL3MwBqKsh8n",
+        "lastDeploySlot": "446638068",
+        "upgradeAuthority": "HM5y4mz3Bt9JY9mr1hkyhnvqxSH4H2u2451j7Hc2dtvK",
+        "authorityKind": "system-owned (an Ed25519 key)"
+      },
+      "mainnet": {
+        "deployed": true,
+        "programData": "Fy3YMJCvwbAXUgUM5b91ucUVA3jYzwWLHL3MwBqKsh8n",
+        "lastDeploySlot": "302582236",
+        "upgradeAuthority": null,
+        "authorityKind": "none (immutable)"
+      }
+    },
+    "Solana PQ Wallet": {
+      "programId": "PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp",
+      "devnet": {
+        "deployed": true,
+        "programData": "2oHwFUbfnC4GWPMqLgw8vqqtWBkZ2LKms4R2HLmjmHux",
+        "lastDeploySlot": "533491615",
+        "upgradeAuthority": "E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj",
+        "authorityKind": "no account"
+      },
+      "mainnet": {
+        "deployed": false,
+        "account": "none"
+      }
+    }
+  }
+}

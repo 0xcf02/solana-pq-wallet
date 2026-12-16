@@ -1,0 +1,13 @@
+{
+  "generator": "tests/integration/tests/lms_wallet.rs",
+  "runtime": "LiteSVM 0.18.4 (Agave 4.3 SVM)",
+  "deterministic": true,
+  "programElf": "target/deploy/pq_wallet_lms.so",
+  "programSha256": "8209ad7a2688b62aa32d4efb04edc925787eb742775578041845acedd2769340",
+  "programBytes": 36864,
+  "results": [
+    {"action": "execute_system_transfer (HSS L=1, LMS_SHA256_M24_H10, LMOTS_SHA256_N24_W4)", "format": "v1", "samples": 20, "cuMin": 70243, "cuMean": 77172, "cuMax": 83037, "txBytes": 1847, "signatureBytes": 1504},
+    {"action": "replace_key (two H10/W4 signatures)", "format": "v1", "samples": 1, "cuMin": 151979, "cuMean": 151979, "cuMax": 151979, "txBytes": 3322, "signatureBytes": 3008},
+    {"action": "execute_system_transfer (HSS L=2, LMS_SHA256_M24_H5 x2, LMOTS_SHA256_N24_W4)", "format": "v1", "samples": 10, "cuMin": 144276, "cuMean": 151102, "cuMax": 159200, "txBytes": 3155, "signatureBytes": 2812}
+  ]
+}

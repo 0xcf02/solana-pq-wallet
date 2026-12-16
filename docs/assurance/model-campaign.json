@@ -1,0 +1,8 @@
+{
+  "generator": "scripts/model-campaign.sh",
+  "cases": 4096,
+  "tests": ["bitmask_model::program_matches_the_bitmask_model", "escape_model::program_matches_the_escape_model"],
+  "programSha256": "8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d",
+  "result": "both passed",
+  "seconds": 975
+}

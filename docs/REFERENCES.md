@@ -243,3 +243,29 @@ search results, not the paper itself.
 - <https://x.com/gansersol/status/2110056332023714037>: the fetch was blocked by this session's permission
   policy. Paste the post text to include it.
 - Line 19 of `references-links.md` repeats line 9 (the Quantumglow post).
+
+## Sources added in v0.5.0 (read 2026-12-16)
+
+- **Blueshift Vector**, README at commit `4a6177e` (2026-12-13): "Vector 2.0 is not deployed and no audit of it is
+  complete. The addresses of secp256k1, EIP-191 and Winternitz are placeholders." Each verifier lives in its own
+  repository (`vector-falcon512` at `15c2bf6`, `vector-mldsa44` at `295b711`, `vector-winternitz` at `eb6d837`,
+  `vector-xmss` at `c8b05c9`); the Vector repository carries their builds in `tests/verifiers/`. README cost table
+  (one signer's Verify and Advance, Mollusk): Ed25519 4.8K, ML-DSA-44 260K (2,420 B signature, 1,312 B key),
+  Falcon-512 about 174K (666 B, 897 B key), Winternitz 36.2K (849 B), XMSS 37.8K (1,037 B, 256 signatures per key),
+  MAYO-2 429K. **On chain** (`docs/ecosystem-onchain.json`): no program at the Vector id on Devnet or mainnet; the
+  Falcon-512, ML-DSA-44 and XMSS verifiers are deployed on both, upgradeable by one system-owned key `b1ueHz…`.
+- **Squads and Vector.** No source we read says Squads tested a Vector PDA as a multisig member: code search of the
+  Squads-Protocol organization (v4, smart-account-program) for Vector's program id and for "vector", Vector's
+  issues, and Altitude's framework page (updated 2026-12-07, which mentions neither Blueshift nor Vector). The
+  composition was tested here instead (`docs/vector-squads.json`).
+- **PQ Key Registry**, `docs/PROTOCOL.md` (last changed at `0bf08a2`, repository at `359cd0b`), lines 195-199: "Any
+  committed key can spend alone, so a tree is 1-of-n over its keys. Committing one key per party of a threshold
+  wallet lets each party spend alone. A wallet that needs a threshold after Q-day keeps it in a multisig program
+  whose members each register, or holds its imported key under a custody scheme that enforces the threshold itself."
+  Line 593: "A PDA signs only through CPI, so PDAs may not register."
+- **Agave**, commit `0562f087` (2026-12-16), `runtime/src/stake_weighted_timestamp.rs`: the clock's unix timestamp is
+  the stake-weighted median of vote timestamps, bounded since the epoch start to `MAX_ALLOWABLE_DRIFT_PERCENTAGE_FAST
+  = 25` percent faster and `MAX_ALLOWABLE_DRIFT_PERCENTAGE_SLOW_V2 = 150` percent slower than the PoH estimate
+  (`runtime/src/bank.rs` passes both). Basis for counting the escape delay in seconds (whitepaper Section 8.4).
+- **Loader-v3 `ExtendProgram` minimum**, measured in LiteSVM (`upgrade_rehearsal.rs`): "ExtendProgram requires a
+  minimum of 10240 additional bytes or to extend to maximum size".
