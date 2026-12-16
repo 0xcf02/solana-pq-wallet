@@ -1,0 +1,13 @@
+{
+  "name": "wp-pdf",
+  "private": true,
+  "dependencies": {
+    "@vscode/markdown-it-katex": "^1.1.2",
+    "katex": "^0.16.47",
+    "markdown-it": "^14.3.4",
+    "markdown-it-anchor": "^10.1.0",
+    "mermaid": "^11.17.2"
+  },
+  "description": "Renders docs/WHITEPAPER.md to docs/WHITEPAPER.pdf",
+  "license": "Apache-2.0"
+}
