@@ -112,14 +112,20 @@ export function facts() {
   put('reh.capacity', reh.fromProgramDataCapacity);
   put('reh.extendNeeded', reh.extendBytesNeeded);
   put('reh.extendRequested', reh.extendBytesRequested);
-  reh.steps.forEach((s, i) => {
-    put(`reh.${i}.cu`, s.cu);
-    put(`reh.${i}.txBytes`, s.txBytes);
-  });
+  const rehStep = (re) => reh.steps.find((x) => re.test(x.step)) ?? (() => { throw new Error(`no rehearsal step ${re}`); })();
+  put('reh.live.cu', rehStep(/signed under the live ELF/).cu);
+  put('reh.live.txBytes', rehStep(/signed under the live ELF/).txBytes);
+  put('reh.self.cu', rehStep(/signed under the candidate/).cu);
+  put('reh.transfer.cu', rehStep(/TransferSol under the candidate/).cu);
   if (reh.candidateElfSha256 !== b16.programSha256) throw new Error('upgrade rehearsal was not run on the benchmarked ELF');
 
   // ---------------------------------------------------------------- Devnet
   const dep = json('docs/deployment.json');
+  // The paper says Devnet runs the build it measures: hold it to that.
+  if (dep.elfSha256 !== b16.programSha256) throw new Error(`Devnet serves ${dep.elfSha256}, not the benchmarked ${b16.programSha256}`);
+  put('devnet.release', dep.release);
+  put('devnet.protocol', `v${dep.protocol}`);
+  put('devnet.deployedAt', dep.deployedAt.slice(0, 10));
   put('devnet.sha', dep.elfSha256);
   put('devnet.sha8', dep.elfSha256.slice(0, 8));
   put('devnet.bytes', dep.elfBytes);
@@ -138,6 +144,13 @@ export function facts() {
     if (attack(e)) sections[e.section].attacks++;
   }
   const s = (name) => sections[name] ?? (() => { throw new Error(`no Devnet section ${name}`); })();
+  const devSummary = json('docs/devnet-evidence.json');
+  if (devSummary.programId !== dep.programId || Date.parse(devSummary.ranAt) < Date.parse(dep.deployedAt)) {
+    throw new Error('docs/devnet-evidence.json was not recorded against the deployed build');
+  }
+  put('dev.e2eDate', devSummary.ranAt.slice(0, 10));
+  put('dev.v4.tx', s('Protocol v4: opt-in guardian escape').tx);
+  put('dev.v4.attacks', s('Protocol v4: opt-in guardian escape').attacks);
   put('dev.core.tx', s('Core wallet').tx);
   put('dev.core.attacks', s('Core wallet').attacks);
   put('dev.v3.tx', s('Protocol v3').tx);
@@ -152,13 +165,45 @@ export function facts() {
   put('dev.reh.attacks', pqg.rehearsal.evidence.filter(attack).length);
   put('dev.self.tx', pqg.evidence.length);
   put('dev.self.attacks', pqg.evidence.filter(attack).length);
-  const upgradeTx = [dep.extendTx, dep.deployTx].filter(Boolean).length;
-  put('dev.upgrade.tx', upgradeTx);
-  const totalTx = dev.length + gov.length + pqg.rehearsal.evidence.length + pqg.evidence.length + upgradeTx;
-  const totalAttacks = dev.filter(attack).length + gov.filter(attack).length + pqg.rehearsal.evidence.filter(attack).length + pqg.evidence.filter(attack).length;
-  put('dev.total.tx', totalTx);
-  put('dev.total.attacks', totalAttacks);
-  put('dev.recorded.tx', totalTx - upgradeTx);
+  // The upgrade to this build and its rehearsal (pq-governance-evidence.json).
+  const up = pqg.lastUpgrade;
+  if (!up || up.toElfSha256 !== dep.elfSha256 || up.fromElfSha256 !== dep.previousBuild.elfSha256) throw new Error('lastUpgrade is not the deployed transition');
+  const upReh = pqg.upgradeRehearsals?.[dep.elfSha256];
+  if (!upReh?.passed || upReh.fromElfSha256 !== up.fromElfSha256) throw new Error('no passing Devnet rehearsal of the deployed transition');
+  const upStep = up.evidence.find((e) => /self-upgrade/.test(e.step));
+  put('devup.from8', up.fromElfSha256.slice(0, 8));
+  put('devup.to8', up.toElfSha256.slice(0, 8));
+  put('devup.tx', up.evidence.length);
+  put('devup.cu', upStep.computeUnits);
+  put('devup.txBytes', upStep.txBytes);
+  put('devup.extendBytes', dep.extendBytes);
+  put('devup.extendNeeded', Number(/needs (\d+)/.exec(up.evidence.find((e) => /ExtendProgram/.test(e.step)).step)[1]));
+  put('devup.prevBytes', dep.previousBuild.elfBytes);
+  put('devup.reh.tx', upReh.evidence.length);
+  put('devup.reh.attacks', upReh.evidence.filter(attack).length);
+  put('devup.reh.liveCu', upReh.evidence.find((e) => /signed under the live ELF/.test(e.step)).computeUnits);
+  put('devup.reh.selfCu', upReh.evidence.find((e) => /signed under the candidate/.test(e.step)).computeUnits);
+  // This build: e2e + its upgrade and rehearsal. Before it (v0.4.0 build): the
+  // governance demo, the hand-off of PqV5 and its first rehearsal.
+  // Section 12.4 says an attack counts only if the program returned the error
+  // the step names: check every one, in every evidence file counted.
+  const norm = (x) => x.toLowerCase().replace(/[^a-z]/g, '');
+  for (const e of [...dev, ...gov, ...pqg.rehearsal.evidence, ...pqg.evidence, ...up.evidence, ...upReh.evidence]) {
+    if (!e.ok) throw new Error(`Devnet evidence row not ok: ${e.step}`);
+    if (!attack(e)) continue;
+    const want = /\(expected:? ([\w ]+?)\)/i.exec(e.step)?.[1];
+    if (!want || !e.error || !norm(e.error).startsWith(norm(want))) throw new Error(`attack row without its named error: ${e.step} -> ${e.error}`);
+  }
+  const curTx = dev.length + up.evidence.length + upReh.evidence.length;
+  const curAttacks = dev.filter(attack).length + upReh.evidence.filter(attack).length;
+  const prevTx = gov.length + pqg.rehearsal.evidence.length + pqg.evidence.length;
+  const prevAttacks = gov.filter(attack).length + pqg.rehearsal.evidence.filter(attack).length + pqg.evidence.filter(attack).length;
+  put('dev.cur.tx', curTx);
+  put('dev.cur.attacks', curAttacks);
+  put('dev.prev.tx', prevTx);
+  put('dev.prev.attacks', prevAttacks);
+  put('dev.total.tx', curTx + prevTx);
+  put('dev.total.attacks', curAttacks + prevAttacks);
 
   const self = pqg.evidence.find((e) => /self-upgrade/i.test(e.step));
   put('dev.selfUpgrade.cu', self.computeUnits);
@@ -182,6 +227,7 @@ export function facts() {
   put('sdk.squadsSlotMs', slotMs);
   put('sdk.squadsMaxDays', (constant('programs/pq-wallet/src/policy.rs', 'MAX_EXPIRY_HORIZON_SLOTS') * slotMs / 1000 / 86400).toFixed(1));
   put('state.len', 128);
+  put('loader.minExtend', constant('packages/sdk/scripts/pq-governance-devnet.ts', 'MIN_EXTEND_BYTES'));
   put('pending.len', 8 + 2 * 16);
   put('escape.len', constant('packages/sdk/src/constants.ts', 'ESCAPE_POLICY_LEN'));
 

@@ -10,12 +10,12 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 |---|---|
 | **Live hub + playground** | **https://solana-pq-wallet.vercel.app** (try it with no wallet: fees sponsored by `/api/relay`) |
 | **Whitepaper** | **[docs/WHITEPAPER.md](docs/WHITEPAPER.md)** (3.0): formal construction, security analysis, runtime mechanics, benchmarks and Devnet evidence, ecosystem comparison, threat model and limitations. Generated from [docs/whitepaper/WHITEPAPER.src.md](docs/whitepaper/WHITEPAPER.src.md): every figure comes from a committed artifact, and CI fails on any difference |
-| Release candidate | [docs/RELEASE_NOTES_v0.5.0-rc.1.md](docs/RELEASE_NOTES_v0.5.0-rc.1.md): protocol v4 and the HSS/LMS build (not deployed), with the Devnet commands that await approval |
+| Release candidate | [docs/RELEASE_NOTES_v0.5.0-rc.1.md](docs/RELEASE_NOTES_v0.5.0-rc.1.md): protocol v4 (on Devnet since 2026-12-16) and the HSS/LMS build (not deployed); the Devnet steps run and the stage-2 hand-off that awaits approval |
 | Outside review package | [docs/review/README.md](docs/review/README.md): the unreviewed delta since v0.3.1 (protocol v3 and v4), where to look first, invariants, reproduction |
 | Mainnet path | [docs/MAINNET_CANARY.md](docs/MAINNET_CANARY.md): canary prerequisites, limits and freeze conditions; nothing is deployed on mainnet |
-| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet) (protocol v3 build `c6f4c2d5…`, 46,800 bytes, SBPFv3, Pinocchio; upgraded in place on 2026-12-15, v2 wallets keep working). **Self-governed:** its upgrade authority is the PQ + Guardian wallet [`E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj`](https://explorer.solana.com/address/E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj?cluster=devnet) of the program itself (state `Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS`, guardian `EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB`, hand-off [`3tTUu9ft…`](https://explorer.solana.com/tx/3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y?cluster=devnet)) |
+| Devnet program | [`PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp`](https://explorer.solana.com/address/PqV5rUyp4YAwKAwkoezzbZJaM5N4kZ1AkKyB9pW9Hsp?cluster=devnet): the v0.5.0-rc.1 build (protocol v4, `8b1666ce…`, 51,296 bytes, SBPFv3, Pinocchio), the build the whitepaper measures; upgraded in place on 2026-12-16 by its own PQ + guardian authority after a rehearsal on a throwaway copy ([`docs/deployment.json`](docs/deployment.json)). **Self-governed:** its upgrade authority is the PQ + Guardian wallet [`E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj`](https://explorer.solana.com/address/E4tpG1EZotPCcgyz4wPtjRBwG5iexi9TZaLsDcMmHQoj?cluster=devnet) of the program itself (state `Dj5jrYTVxXXiMV9gj2hTKQGpFCYgruyHTk8M7rsuD5dS`, guardian `EHdhi7STMCx9yirKrfGYWnoh2938ki8gbbVWdGh4NYrB`, hand-off [`3tTUu9ft…`](https://explorer.solana.com/tx/3tTUu9ftLs4bCRqAioMrrgUeymhChoFBMFDqNozt4hTCeFXFZEkHjmLAgTRBNenrDJuyxcVVtPXbKacosR5W7W3y?cluster=devnet)) |
 | PQ-governed program | [`BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr`](https://explorer.solana.com/address/BTtmBaPS3KmEFvdgYwuA2ofqnApYfbnkPjpjcj1Q7Djr?cluster=devnet): its upgrade authority is a PQ wallet PDA, upgraded on Devnet by a PQ signature |
-| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md): 59 real transactions on the protocol v3 build (core wallet, two-phase rotation, revocation of a leaked signature, a v1 transfer, hybrid mode, gas relayer, governance, the program's own PQ + Guardian hand-off and self-upgrade) including 10 attacks rejected on chain |
+| Devnet evidence | [docs/DEVNET.md](docs/DEVNET.md), rendered from the committed JSON and checked in CI: the protocol v4 build (core wallet, two-phase rotation, revocation of a leaked signature, a v1 transfer, hybrid mode, the opt-in guardian escape, gas relayer), its rehearsed upgrade, and the earlier governance and hand-off under v0.4.0. Counts per build: whitepaper Section 12.4 |
 | Web hub + playground + relayer | [`apps/web`](apps/web) (Next.js 16, `/api/relay` Devnet paymaster, deploys on Vercel) |
 | SDK | [`packages/sdk`](packages/sdk) (`@0xcf02/solana-pq`; commercial subpaths `/governance`, `/paymaster`, `/swap-fee`) |
 | Pricing and enterprise | [`/pricing`](https://solana-pq-wallet.vercel.app/pricing) (4 offerings, cost estimator) and [`/enterprise`](https://solana-pq-wallet.vercel.app/enterprise) (live upgrade-authority exposure scanner) |
@@ -23,11 +23,16 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | Mobile | [`apps/mobile`](apps/mobile) (Expo, iOS + Android) |
 | License | Open core: Apache-2.0, with the paymaster, metering, governance and enterprise-onboarding modules under BSL 1.1 ([details](#18-licensing-open-core)) |
 | Business plan | [docs/BUSINESS_PLAN.md](docs/BUSINESS_PLAN.md): products, pricing, unit economics and go-to-market |
-| Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1; v0.4.0 addendum re-rates and closes SR-09, 10, 11, 14, 16, 21, 24, 26 and adds SR-56; v0.5.0 addendum (self-assessed) adds SR-57 to SR-63 |
+| Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1; v0.4.0 addendum re-rates and closes SR-09, 10, 11, 14, 16, 21, 24, 26 and adds SR-56; v0.5.0 addendum (self-assessed) adds SR-57 to SR-66 |
 | Assurance artifacts | [docs/assurance](docs/assurance): fuzzing, mutation and proof-of-concept checks, forgery-cost derivation; CI in [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | HSM study | [docs/LMS_HSS_FEASIBILITY.md](docs/LMS_HSS_FEASIBILITY.md): HSS/LMS (SHA-256/192) verifier prototype and measured on-chain cost |
 | Program governance | [docs/GOVERNANCE.md](docs/GOVERNANCE.md): this program's upgrade authority is a PQ + Guardian wallet since v0.4.0; every upgrade is rehearsed (v0.5.0); next, a 2-of-3 Squads multisig of PQ wallets with a time lock, then freezing |
 | Ecosystem references | [docs/REFERENCES.md](docs/REFERENCES.md): verified notes on SIMD-0385, SIMD-0461, SIMD-0579, Blueshift, Anza PoKoS and Quantumglow |
+
+> **Versions in this README.** The index above is current. Sections 1 to 18 below were written for v0.4.0
+> (protocol v3) and still describe that build where they give figures (sections 6, 10 and 11 in particular). For the
+> v0.5.0-rc.1 build that Devnet runs, the figures are in the whitepaper and in `docs/DEVNET.md`, both generated from
+> committed artifacts and checked in CI.
 
 Built for the Quantum Solana hackathon (`#quantum-`). **Experimental, Devnet only, not audited by a third-party
 firm** (assurance: structured Solana Audit Skill reviews, see [section 5](#5-threat-model-and-security-model)).
@@ -373,6 +378,8 @@ firm audit.
 
 ## 6. On-chain program
 
+*This section describes the v0.4.0 build (protocol v3); protocol v4 adds `SetEscapeDelay` (tag 9) and invariant I7 (whitepaper Sections 5 and 8).*
+
 Written with [Pinocchio](https://github.com/anza-xyz/pinocchio) 0.12: no allocator, zero-copy state, 46,800-byte
 SBPFv3 ELF (protocol v3).
 
@@ -533,6 +540,8 @@ signed, and only the original wrapper fails.
 
 ## 10. Benchmarks: bytes and compute units
 
+*Figures of the v0.4.0 build. The build Devnet runs now is measured in whitepaper Section 12 ([`docs/benchmarks.json`](docs/benchmarks.json)).*
+
 Measured by [`tests/integration/tests/benchmarks.rs`](tests/integration/tests/benchmarks.rs) on LiteSVM 0.18.4
 (Agave 4.3 SVM), protocol v3 build `c6f4c2d5…` ([`docs/benchmarks.json`](docs/benchmarks.json); n = 24 in
 [`docs/benchmarks-n24.json`](docs/benchmarks-n24.json)). Keys and the clock are seeded, so reruns are
@@ -561,6 +570,8 @@ byte-identical; CI regenerates and compares the files.
 - Squads composition (PQ wallets as members, vault as guardian): [`docs/squads-benchmarks.json`](docs/squads-benchmarks.json).
 
 ## 11. Devnet evidence
+
+*Evidence of the v0.4.0 build, recorded on December 15, 2026. The protocol v4 evidence is in [docs/DEVNET.md](docs/DEVNET.md).*
 
 All transactions below are real and linked in [docs/DEVNET.md](docs/DEVNET.md) (raw data:
 [devnet-evidence.json](docs/devnet-evidence.json), [governance-evidence.json](docs/governance-evidence.json)),
