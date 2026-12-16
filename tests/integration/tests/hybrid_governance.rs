@@ -119,7 +119,7 @@ fn trees_are_bound_to_the_program_deployment() {
     let master = [104u8; 32];
     let foreign = XmssKeypair::from_master_seed(&master, 0, &[0x11; 32]);
     let id = vault_id(&foreign.root(), &foreign.pub_seed);
-    let vault = Vault { master, keys: foreign, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id), pending: pending_pda(&id), escape: escape_pda(&id) };
+    let vault = Vault { master, keys: foreign, vault_id: id, state: state_pda(&id), wallet: wallet_pda(&id), pending: pending_pda(&id), escape: escape_pda(&id), program_id: PROGRAM_ID };
     send(&mut svm, &payer, &[vault.initialize_ix(&payer.pubkey())]).unwrap();
     svm.airdrop(&vault.wallet, SOL).unwrap();
     let dest = Keypair::new().pubkey();

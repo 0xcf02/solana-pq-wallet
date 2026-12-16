@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Mutation check: revert one protocol v3 or v4 protection at a time, rebuild the
+# Mutation check: revert one protocol v3 or v4 protection at a time (or break
+# the self-upgrade path, item 13), rebuild the
 # program and check that the integration suite fails (the mutant is
 # "killed"). Every mutant must be KILLED. Output: docs/assurance/mutants.txt.
 set -u
@@ -8,6 +9,9 @@ cd "$(dirname "$0")/.."
 BAK="$(mktemp)"
 LOG="$(mktemp)"
 P=programs/pq-wallet/src
+cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >/dev/null 2>&1
+BASE="$(sha256sum target/deploy/pq_wallet.so | cut -d" " -f1)"
+echo "baseline ELF $BASE"
 run() {
   local name="$1" file="$2" from="$3" to="$4"
   cp "$file" "$BAK"
@@ -19,11 +23,20 @@ assert s.count(a) == 1, f"pattern not unique in {p}: {a!r}"
 open(p, "w").write(s.replace(a, b))
 PY
   if [ $? -ne 0 ]; then echo "NOT-APPLIED $name"; cp "$BAK" "$file"; return; fi
-  cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >/dev/null 2>&1
-  if cargo +"$TOOLCHAIN" test -p pq-wallet-tests --release --test protocol_v3 --test transfer_hook --test vault --test hybrid_governance --test bitmask_model --test escape_model >"$LOG" 2>&1; then
+  # A mutant counts only if it builds to a new ELF: a failed or stale build would
+  # run the tests against another binary and report a kill it did not earn.
+  rm -f target/deploy/pq_wallet.so
+  if ! cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >"$LOG" 2>&1 \
+     || [ ! -f target/deploy/pq_wallet.so ] \
+     || [ "$(sha256sum target/deploy/pq_wallet.so | cut -d" " -f1)" = "$BASE" ]; then
+    echo "BUILD-FAILED $name (no new ELF; see $LOG)"; cp "$BAK" "$file"; return
+  fi
+  if cargo +"$TOOLCHAIN" test -p pq-wallet-tests --release --test protocol_v3 --test transfer_hook --test vault --test hybrid_governance --test bitmask_model --test escape_model --test upgrade_rehearsal >"$LOG" 2>&1; then
     echo "SURVIVED  $name"
   else
-    echo "KILLED    $name  ($(grep -E '^test .* FAILED$' "$LOG" | head -3 | sed 's/^test //; s/ \.\.\. FAILED//' | paste -sd, -))"
+    failed="$(grep -E '^test .* FAILED$' "$LOG" | head -3 | sed 's/^test //; s/ \.\.\. FAILED//' | paste -sd, -)"
+    # No named failing test means the suite did not build or run: not a kill.
+    if [ -z "$failed" ]; then echo "TEST-BUILD-FAILED $name (see $LOG)"; else echo "KILLED    $name  ($failed)"; fi
   fi
   cp "$BAK" "$file"
 }
@@ -36,9 +49,9 @@ run "SR-10 expiry 0 allowed for every action" $P/policy.rs \
 run "v4 a spare-leaf RotateRoot may omit the expiry" $P/policy.rs \
   'tag::ROTATE_ROOT => leaf == ROTATION_LEAF,' 'tag::ROTATE_ROOT => true,'
 run "v4 a leaf-63 stage may replace a pending rotation (v3 behavior)" $P/policy.rs \
-  'leaf != ROTATION_LEAF || spent_after == u64::MAX' 'true'
+  'leaf != ROTATION_LEAF || spent_after == u64::MAX' 'leaf != ROTATION_LEAF || spent_after != 0'
 run "v4 leaf 63 never replaces a pending rotation, even as the last leaf (breaks I3)" $P/policy.rs \
-  'leaf != ROTATION_LEAF || spent_after == u64::MAX' 'leaf != ROTATION_LEAF'
+  'leaf != ROTATION_LEAF || spent_after == u64::MAX' 'leaf != ROTATION_LEAF || spent_after == 0'
 run "revocation may set the rotation leaf" $P/policy.rs \
   'if mask == 0 || mask & ROTATION_BIT != 0 {' 'if mask == 0 {'
 run "SR-11 confirm authenticated by the current tree (no proof of possession)" $P/instructions/confirm_rotation.rs \
@@ -61,6 +74,8 @@ run "v4 a v3 slot timer is read as a timestamp" $P/state.rs \
   '        if self.version() < ESCAPE_TIMESTAMP_VERSION {' '        if false {'
 run "SR-26 v2 state rejected (no version dispatch)" $P/state.rs \
   'pub const MIN_VERSION: u8 = 2;' 'pub const MIN_VERSION: u8 = 3;'
+run "item 13: a build whose Execute cannot reach loader-v3 (would freeze self-governance)" $P/instructions/execute.rs \
+  '    if target.address() == program_id {' '    if target.address() == program_id || target.address().as_array()[0] == 2 {'
 run "transfer-hook accounts not signed" $P/instructions/transfer_token.rs \
   'body[5 + i] = h.address().as_array();' 'let _ = h;'
 cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >/dev/null 2>&1

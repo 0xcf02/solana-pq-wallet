@@ -83,6 +83,8 @@ jobs:
           key: squads-v4-SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf
       - if: steps.squads.outputs.cache-hit != 'true'
         run: node scripts/fetch-squads-fixture.mjs "${{ secrets.SQUADS_RPC_URL || 'https://api.mainnet-beta.solana.com' }}"
+      - name: Live Devnet ELF for the mandatory upgrade rehearsal (read-only RPC, checked against docs/deployment.json)
+        run: node scripts/fetch-live-elf.mjs "${{ secrets.DEVNET_RPC_URL || 'https://api.devnet.solana.com' }}"
       - name: Clippy (core crates deny warnings, tests deny correctness)
         run: |
           cargo +$RUST_TEST_TOOLCHAIN clippy -p pq-xmss -p lms-verify -p pq-wallet --features pq-xmss/signer,lms-verify/signer,pq-wallet/no-entrypoint --all-targets -- -D warnings
@@ -96,14 +98,15 @@ jobs:
           cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet --features no-entrypoint --release
       - name: LiteSVM integration tests and benchmarks
         env:
-          PROPTEST_CASES: 64
+          PROPTEST_CASES: 256
         run: |
           cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet-tests --release -- --test-threads=4
           cargo +$RUST_TEST_TOOLCHAIN test -p pq-wallet-tests --release --features n24 --test benchmarks
       - name: Every committed measurement regenerates byte for byte
         run: |
           git diff --stat --exit-code -- docs/benchmarks.json docs/benchmarks-n24.json docs/lms-benchmarks.json \
-            docs/squads-benchmarks.json packages/sdk/test/tx-v1-vectors.json packages/sdk/test/squads-vectors.json
+            docs/squads-benchmarks.json docs/assurance/upgrade-rehearsal.json \
+            packages/sdk/test/tx-v1-vectors.json packages/sdk/test/squads-vectors.json
 
   fuzz:
     runs-on: ubuntu-latest
@@ -132,11 +135,15 @@ jobs:
           rustup toolchain install "$RUST_TEST_TOOLCHAIN" --profile minimal
           sh -c "$(curl -sSfL https://release.anza.xyz/${AGAVE_VERSION}/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
       - run: bash scripts/build-program.sh
-      - name: Every protocol v3 mutant must be killed
+      - run: node scripts/fetch-live-elf.mjs "${{ secrets.DEVNET_RPC_URL || 'https://api.devnet.solana.com' }}"
+      - name: Every protocol v3/v4 mutant must build to a new ELF and be killed
         run: |
           bash scripts/mutation-check.sh | tee mutants.txt
-          ! grep -qE "SURVIVED|NOT-APPLIED" mutants.txt
+          ! grep -qE "SURVIVED|NOT-APPLIED|BUILD-FAILED" mutants.txt
 
   audit:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

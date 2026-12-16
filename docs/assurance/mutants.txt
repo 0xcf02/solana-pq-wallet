@@ -1,12 +1,15 @@
 Mutation check, scripts/mutation-check.sh, 2026-12-16, protocol v4 (release/v0.5.0).
 Toolchain: cargo-build-sbf 3.1.12 (platform-tools v1.58, --arch v3), rustc 1.97.1, LiteSVM 0.18.4.
-Each mutant reverts one protocol v3 or v4 protection; KILLED = at least one test failed (named).
-Suites: protocol_v3, transfer_hook, vault, hybrid_governance, bitmask_model, escape_model.
+Each mutant reverts one protocol v3 or v4 protection, or breaks the self-upgrade path (item 13).
+A mutant counts only if it builds to an ELF whose hash differs from the baseline (otherwise
+BUILD-FAILED); KILLED = at least one named test failed (otherwise TEST-BUILD-FAILED).
+Suites: protocol_v3, transfer_hook, vault, hybrid_governance, bitmask_model, escape_model, upgrade_rehearsal.
 
+baseline ELF 8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d
 KILLED    SR-10 expiry 0 allowed for every action  (expiry_is_mandatory_and_bounded_off_rotation)
 KILLED    v4 a spare-leaf RotateRoot may omit the expiry  (program_matches_the_bitmask_model)
 KILLED    v4 a leaf-63 stage may replace a pending rotation (v3 behavior)  (program_matches_the_bitmask_model)
-KILLED    v4 leaf 63 never replaces a pending rotation, even as the last leaf (breaks I3)  (program_matches_the_bitmask_model)
+KILLED    v4 leaf 63 never replaces a pending rotation, even as the last leaf (breaks I3)  (leaf_63_replaces_a_wrong_pending_rotation_when_it_is_the_last_leaf)
 KILLED    revocation may set the rotation leaf  (program_matches_the_bitmask_model)
 KILLED    SR-11 confirm authenticated by the current tree (no proof of possession)  (program_matches_the_bitmask_model)
 KILLED    guardian co-signature does not cancel an escape  (program_matches_the_escape_model)
@@ -18,7 +21,21 @@ KILLED    v4 escape policy settable without a guardian  (program_matches_the_esc
 KILLED    v4 escape timer counted in slots instead of seconds  (program_matches_the_escape_model)
 KILLED    v4 a v3 slot timer is read as a timestamp  (a_v3_escape_timer_does_not_survive_the_upgrade)
 KILLED    SR-26 v2 state rejected (no version dispatch)  (v2_state_is_read_and_relabeled_v4)
+KILLED    item 13: a build whose Execute cannot reach loader-v3 (would freeze self-governance)  (pq_wallet_governs_a_program_upgrade_authority,hybrid_upgrade_fits_when_guardian_pays_fees)
 KILLED    transfer-hook accounts not signed  (transfer_token_forwards_signed_hook_accounts)
 
+Item 13 mutant against upgrade_rehearsal alone: KILLED. The live ELF (c6f4c2d5) upgrades the copy to
+the faulty candidate without error; the candidate's own self-upgrade then fails (InstructionError
+Custom(10)): the frozen-governance case the rehearsal exists to catch before a live upgrade.
+
+Correction to the two earlier runs of this script on this branch (commits 0d8a13e and b74b8e3): the
+script did not check that a mutant built. The mutant "leaf 63 never replaces a pending rotation" was
+written as `leaf != ROTATION_LEAF`, which crashes rustc (ICE in check_liveness, unused parameter), so
+its tests ran against the previous mutant's ELF and its "KILLED" was not earned. It is now written
+as `leaf != ROTATION_LEAF || spent_after == 0` (same behavior, compiles), and the build guard above
+makes such a run report BUILD-FAILED instead.
+
+Not listed: dropping the clear of a v3 slot timer on relabel is an equivalent mutant (every path
+either needs the guardian, which clears the timer, or overwrites it), so that code was removed.
+
 Program restored afterwards: 8b1666ceaf424f9aac7d1c9eb34ac99668a15de3c77fa27ed72ccdc222ae088d  target/deploy/pq_wallet.so
-Not listed: dropping the clear of a v3 slot timer on relabel is an equivalent mutant (every path either needs the guardian, which clears the timer, or overwrites it), so that code was removed instead.

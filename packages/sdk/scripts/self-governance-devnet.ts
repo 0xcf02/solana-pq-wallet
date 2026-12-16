@@ -10,9 +10,12 @@
  *
  *   setup             create 3 PQ wallets (seeds -> SEEDS_FILE, mode 600) and the multisig
  *   handoff           SetAuthority(program -> Squads vault), signed by the current authority
- *                     (requires CONFIRM_HANDOFF=<program id>)
+ *                     while that is an Ed25519 key (requires CONFIRM_HANDOFF=<program id>).
+ *                     Since the stage-1 hand-off (PQ + Guardian), use
+ *                     `pq-governance:devnet handoff-to-squads` instead.
  *   propose-upgrade   write ELF_PATH to a buffer, give it to the vault, check its SHA-256,
- *                     wallet 1 proposes the upgrade and approves it
+ *                     wallet 1 proposes the upgrade and approves it; refused unless
+ *                     docs/assurance/upgrade-rehearsal.json passed for live -> ELF_PATH
  *   propose-freeze    wallet 1 proposes SetAuthority(program -> none) and approves it
  *   approve <index>   wallet 2 approves proposal <index>
  *   execute <index>   wallet 1 executes proposal <index> after the time lock
@@ -169,6 +172,16 @@ async function main() {
     for (let off = 0; off < elf.length; off += 950) await sendLegacy([writeBufferIx(buffer.publicKey, payer.publicKey, off, elf.subarray(off, off + 950))], []);
     await sendLegacy([setAuthorityIx(buffer.publicKey, payer.publicKey, vault)], []);
     const expected = toHex(sha256v(elf));
+    // Item 13: the members sign through the program they govern, so a build
+    // whose self-upgrade path is broken would freeze it. Require the LiteSVM
+    // rehearsal (live ELF -> candidate -> candidate) for exactly this pair.
+    const reh = JSON.parse(readFileSync(resolve(here, '../../../docs/assurance/upgrade-rehearsal.json'), 'utf8')) as Record<string, unknown>;
+    const pd = await conn.getAccountInfo(programDataAddress(program), 'confirmed');
+    const liveLen = Number(reh.fromElfBytes);
+    const liveSha = pd ? toHex(sha256v(pd.data.subarray(45, 45 + liveLen))) : '';
+    if (reh.passed !== true || reh.candidateElfSha256 !== expected || reh.fromElfSha256 !== liveSha) {
+      throw new Error(`no passing upgrade rehearsal of ${liveSha.slice(0, 8)} -> ${expected.slice(0, 8)} (docs/assurance/upgrade-rehearsal.json)`);
+    }
     const b = checkUpgradeBuffer(await inspectBuffer(conn, buffer.publicKey, 'confirmed'), vault, expected);
     console.log(`buffer ${buffer.publicKey.toBase58()} holds SHA-256 ${b.sha256}, authority = vault`);
     await propose(`Upgrade to ${expected.slice(0, 16)}`, [upgradeIx(program, buffer.publicKey, payer.publicKey, vault)]);

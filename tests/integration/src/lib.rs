@@ -132,10 +132,15 @@ pub fn det_keypair(tag: u8) -> Keypair {
 
 /// PDA of `prefix` and a vault id (two 24-byte seeds at n = 24).
 pub fn vault_pda(prefix: &[u8], id: &[u8; VAULT_ID_BYTES]) -> Address {
+    vault_pda_for(prefix, id, &PROGRAM_ID)
+}
+
+/// [`vault_pda`] under another deployment of the program (a copy).
+pub fn vault_pda_for(prefix: &[u8], id: &[u8; VAULT_ID_BYTES], program: &Address) -> Address {
     if VAULT_ID_BYTES <= 32 {
-        Address::find_program_address(&[prefix, id], &PROGRAM_ID).0
+        Address::find_program_address(&[prefix, id], program).0
     } else {
-        Address::find_program_address(&[prefix, &id[..N], &id[N..]], &PROGRAM_ID).0
+        Address::find_program_address(&[prefix, &id[..N], &id[N..]], program).0
     }
 }
 
@@ -181,19 +186,27 @@ pub struct Vault {
     pub wallet: Address,
     pub pending: Address,
     pub escape: Address,
+    /// The deployment this wallet belongs to (PDAs, digest and tweak bind it).
+    pub program_id: Address,
 }
 
 impl Vault {
     pub fn new(master: [u8; 32]) -> Self {
-        let keys = XmssKeypair::from_master_seed(&master, 0, PROGRAM_ID.as_array());
+        Self::new_for(master, PROGRAM_ID)
+    }
+
+    /// A wallet of another deployment of the program (a rehearsal copy).
+    pub fn new_for(master: [u8; 32], program_id: Address) -> Self {
+        let keys = XmssKeypair::from_master_seed(&master, 0, program_id.as_array());
         let id = vault_id(&keys.root(), &keys.pub_seed);
         Self {
             master,
             vault_id: id,
-            state: state_pda(&id),
-            wallet: wallet_pda(&id),
-            pending: pending_pda(&id),
-            escape: escape_pda(&id),
+            state: vault_pda_for(b"pq-state", &id, &program_id),
+            wallet: vault_pda_for(b"pq-wallet", &id, &program_id),
+            pending: vault_pda_for(b"pq-pending", &id, &program_id),
+            escape: vault_pda_for(b"pq-escape", &id, &program_id),
+            program_id,
             keys,
         }
     }
@@ -203,7 +216,7 @@ impl Vault {
         data.extend_from_slice(&self.keys.root());
         data.extend_from_slice(&self.keys.pub_seed);
         Instruction {
-            program_id: PROGRAM_ID,
+            program_id: self.program_id,
             accounts: vec![
                 AccountMeta::new(*payer, true),
                 AccountMeta::new(self.state, false),
@@ -224,11 +237,11 @@ impl Vault {
         let flat: Vec<u8> = body.concat();
         let randomizer = keys.randomizer(
             leaf,
-            &[PROGRAM_ID.as_array(), self.state.as_array(), self.wallet.as_array(), &expiry_slot.to_le_bytes(), &[tag], &flat],
+            &[self.program_id.as_array(), self.state.as_array(), self.wallet.as_array(), &expiry_slot.to_le_bytes(), &[tag], &flat],
         );
         let digest = message_digest(
             &randomizer,
-            PROGRAM_ID.as_array(),
+            self.program_id.as_array(),
             self.state.as_array(),
             self.wallet.as_array(),
             keys.epoch,
@@ -252,7 +265,7 @@ impl Vault {
         let mut data = self.auth_header(TAG_TRANSFER_SOL, leaf, expiry, &[to.as_array(), &args]);
         data.extend_from_slice(&args);
         Instruction {
-            program_id: PROGRAM_ID,
+            program_id: self.program_id,
             accounts: vec![
                 AccountMeta::new(self.state, false),
                 AccountMeta::new(self.wallet, false),
@@ -314,7 +327,7 @@ impl Vault {
             AccountMeta::new_readonly(*token_program, false),
         ];
         accounts.extend(hooks.iter().map(|m| AccountMeta { is_signer: false, ..m.clone() }));
-        Instruction { program_id: PROGRAM_ID, accounts, data }
+        Instruction { program_id: self.program_id, accounts, data }
     }
 
     /// Wrap an arbitrary instruction so it executes with the wallet PDA as signer.
@@ -351,13 +364,13 @@ impl Vault {
             let is_signer = m.is_signer && m.pubkey != self.wallet;
             accounts.push(AccountMeta { pubkey: m.pubkey, is_signer, is_writable: m.is_writable });
         }
-        Instruction { program_id: PROGRAM_ID, accounts, data }
+        Instruction { program_id: self.program_id, accounts, data }
     }
 
     /// Stage a rotation to the next tree generation (`RotateRoot`, step 1)
     /// and return it with the new keys.
     pub fn rotate_root_ix(&self, leaf: u32, expiry: u64) -> (Instruction, XmssKeypair) {
-        let next = XmssKeypair::from_master_seed(&self.master, self.keys.epoch + 1, PROGRAM_ID.as_array());
+        let next = XmssKeypair::from_master_seed(&self.master, self.keys.epoch + 1, self.program_id.as_array());
         (self.stage_tree_ix(leaf, expiry, &next.root(), &next.pub_seed), next)
     }
 
@@ -368,7 +381,7 @@ impl Vault {
         let mut data = self.auth_header(TAG_ROTATE_ROOT, leaf, expiry, &[&args]);
         data.extend_from_slice(&args);
         Instruction {
-            program_id: PROGRAM_ID,
+            program_id: self.program_id,
             accounts: vec![
                 AccountMeta::new(self.state, false),
                 AccountMeta::new(self.pending, false),
@@ -385,7 +398,7 @@ impl Vault {
         let root = self.keys.root();
         let data = self.auth_header_with(next, TAG_CONFIRM_ROTATION, leaf, expiry, &[&root, &self.keys.pub_seed]);
         Instruction {
-            program_id: PROGRAM_ID,
+            program_id: self.program_id,
             accounts: vec![
                 AccountMeta::new(self.state, false),
                 AccountMeta::new(self.pending, false),
@@ -423,14 +436,14 @@ impl Vault {
         let args = mask.to_le_bytes();
         let mut data = self.auth_header(TAG_REVOKE_LEAVES, leaf, expiry, &[&args]);
         data.extend_from_slice(&args);
-        Instruction { program_id: PROGRAM_ID, accounts: vec![AccountMeta::new(self.state, false)], data }
+        Instruction { program_id: self.program_id, accounts: vec![AccountMeta::new(self.state, false)], data }
     }
 
     /// `GuardianEscape`: PQ-only, signed over the current guardian.
     pub fn guardian_escape_ix(&self, leaf: u32, expiry: u64, guardian: &Address) -> Instruction {
         let data = self.auth_header(TAG_GUARDIAN_ESCAPE, leaf, expiry, &[guardian.as_array()]);
         Instruction {
-            program_id: PROGRAM_ID,
+            program_id: self.program_id,
             accounts: vec![AccountMeta::new(self.state, false), AccountMeta::new_readonly(self.escape, false)],
             data,
         }
@@ -444,7 +457,7 @@ impl Vault {
         let mut data = self.auth_header(TAG_SET_ESCAPE_DELAY, leaf, expiry, &[&args]);
         data.extend_from_slice(&args);
         Instruction {
-            program_id: PROGRAM_ID,
+            program_id: self.program_id,
             accounts: vec![
                 AccountMeta::new(self.state, false),
                 AccountMeta::new(self.escape, false),
@@ -460,7 +473,7 @@ impl Vault {
     pub fn set_guardian_ix(&self, leaf: u32, expiry: u64, new_guardian: &[u8; 32]) -> Instruction {
         let mut data = self.auth_header(TAG_SET_GUARDIAN, leaf, expiry, &[new_guardian]);
         data.extend_from_slice(new_guardian);
-        Instruction { program_id: PROGRAM_ID, accounts: vec![AccountMeta::new(self.state, false)], data }
+        Instruction { program_id: self.program_id, accounts: vec![AccountMeta::new(self.state, false)], data }
     }
 }
 
@@ -486,8 +499,13 @@ pub struct StateView {
 }
 
 pub fn read_state(svm: &LiteSVM, state: &Address) -> StateView {
+    read_state_of(svm, state, &PROGRAM_ID)
+}
+
+/// [`read_state`] of a wallet of another deployment (`program` owns the state).
+pub fn read_state_of(svm: &LiteSVM, state: &Address, program: &Address) -> StateView {
     let acc = svm.get_account(state).expect("state account");
-    assert_eq!(acc.owner, PROGRAM_ID);
+    assert_eq!(acc.owner, *program);
     let d = &acc.data;
     assert_eq!(d.len(), STATE_LEN);
     assert_eq!(d[0], 0x50);

@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 9b5adc6d198bc759a3dc0eefc97c1be1bced8a6a8d10ac4b9f2256eb177d84f3 # shrinks to ops = [StageNoExpiry(63)]
 cc a50041cd369e972e0c0c204903596cae4640c1f9be3eafc1f0be179f9c805b62 # shrinks to ops = [Stage(63), Confirm(0)]
+cc ea2144cb4a58c5c142c771abf462c8b780e8c006e9fdc0e1ed909e16edc3371d # shrinks to ops = [Stage(58), Stage(63)]
