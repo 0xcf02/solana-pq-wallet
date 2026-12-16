@@ -13,6 +13,7 @@ Writes docs/assurance/fuzz.txt, fuzz-long.json, mutants-sbf.json and
 mutants-crates.json. Survivors are listed by name; their analysis is in
 docs/assurance/mutation-survivors.md.
 """
+import datetime
 import glob
 import json
 import os
@@ -30,6 +31,8 @@ def fuzz(d):
     commit = summary.split("\n")[1].strip()
     targets = {}
     secs = None
+    stopped_early = False
+    last_write = 0.0
     workers = None
     for t in ("parse_instruction", "verify"):
         logs = sorted(glob.glob(os.path.join(d, t, "logs", "fuzz-*.log")))
@@ -41,8 +44,15 @@ def fuzz(d):
                 execs += int(done[-1][0])
                 secs = int(done[-1][1])
             stat = re.findall(r"stat::number_of_executed_units:\s+(\d+)", text)
+            pulses = re.findall(r"^#(\d+)\s", text, re.M)
             if not done and stat:
                 execs += int(stat[-1])
+            elif not done and pulses:
+                # A worker stopped before its final report: its last progress
+                # line is a lower bound on what it ran.
+                execs += int(pulses[-1])
+                stopped_early = True
+            last_write = max(last_write, os.path.getmtime(log))
             covs = re.findall(r"cov: (\d+)", text)
             if covs:
                 cov = max(cov, int(covs[-1]))
@@ -51,11 +61,16 @@ def fuzz(d):
         artifacts = glob.glob(os.path.join(d, t, "logs", "crash-*")) + glob.glob(os.path.join(ROOT, "fuzz", "artifacts", t, "crash-*"))
         targets[t] = {"workers": len(logs), "executions": execs, "maxCoverage": cov, "crashes": crashes, "crashArtifacts": len(artifacts)}
         workers = len(logs)
+    if secs is None and last_write:
+        t0 = datetime.datetime.strptime(start, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+        secs = int(last_write - t0)
     doc = {
         "generator": "scripts/collect-assurance.py (raw: a long cargo-fuzz run, 4 libFuzzer workers per target)",
+        "stoppedEarly": stopped_early,
+        "note": "planned 7,200 s per target; stopped by host memory pressure, durations from the last log write and executions from each worker's last progress line (lower bounds)" if stopped_early else "completed",
         "commit": commit,
         "start": start,
-        "end": end.group(1) if end else None,
+        "end": end.group(1) if end else datetime.datetime.fromtimestamp(last_write, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "secondsPerTarget": secs,
         "workersPerTarget": workers,
         "targets": targets,
@@ -66,7 +81,7 @@ def fuzz(d):
         f.write(f"Long fuzz campaign, {start} to {doc['end']}, commit {commit}.\n")
         f.write("cargo-fuzz 0.13, rustc nightly, libFuzzer, overflow checks on; WSL2 Ubuntu, 12 cores shared with other jobs.\n\n")
         for t, v in targets.items():
-            f.write(f"== {t}: {v['workers']} workers x {secs} s, {v['executions']:,} executions, max coverage {v['maxCoverage']}, crashes {v['crashes']}\n")
+            f.write(f"== {t}: {v['workers']} workers x {secs} s, at least {v['executions']:,} executions, max coverage {v['maxCoverage']}, crashes {v['crashes']}\n")
         f.write(f"\nFinding: {doc['finding']}. CI runs both targets for 60 s each on every push.\n")
     return doc
 

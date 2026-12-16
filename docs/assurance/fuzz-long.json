@@ -1,0 +1,27 @@
+{
+  "generator": "scripts/collect-assurance.py (raw: a long cargo-fuzz run, 4 libFuzzer workers per target)",
+  "stoppedEarly": true,
+  "note": "planned 7,200 s per target; stopped by host memory pressure, durations from the last log write and executions from each worker's last progress line (lower bounds)",
+  "commit": "42da57c3da63a0d9d55686392d5d161c86be53e6",
+  "start": "2026-12-16T02:58:14Z",
+  "end": "2026-12-16T04:10:11Z",
+  "secondsPerTarget": 4317,
+  "workersPerTarget": 4,
+  "targets": {
+    "parse_instruction": {
+      "workers": 4,
+      "executions": 1073741824,
+      "maxCoverage": 71,
+      "crashes": 0,
+      "crashArtifacts": 0
+    },
+    "verify": {
+      "workers": 4,
+      "executions": 36071056,
+      "maxCoverage": 196,
+      "crashes": 0,
+      "crashArtifacts": 0
+    }
+  },
+  "finding": "none"
+}

@@ -223,7 +223,7 @@ export function facts() {
   put('fuzz.parse.execs', fz.targets.parse_instruction.executions);
   put('fuzz.verify.execs', fz.targets.verify.executions);
   put('fuzz.workers', fz.workersPerTarget);
-  put('fuzz.hours', fz.secondsPerTarget / 3600);
+  put('fuzz.hours', (fz.secondsPerTarget / 3600).toFixed(1));
   put('model.cases', json('docs/assurance/model-campaign.json').cases);
   const sm = json('docs/assurance/mutants-sbf.json');
   for (const [k, pkg] of [['pqw', 'pq-wallet'], ['lms', 'pq-wallet-lms']]) {

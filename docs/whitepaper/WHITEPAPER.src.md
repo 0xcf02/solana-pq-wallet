@@ -841,7 +841,7 @@ the project. `docs/review/` is a self-contained package for an outside reviewer 
 | Rust: crypto, LMS, policy and property tests, LiteSVM integration, model and rehearsal tests | {{tests.rust}} tests, all passing | `cargo test` (CI) |
 | TypeScript: SDK and web | {{tests.sdk}} + {{tests.web}} tests, all passing | `npm test` (CI) |
 | Stateful model tests (bitmask and rotation; escape) | {{model.cases}} random sequences each in the long run; 256 in CI | `bitmask_model.rs`, `escape_model.rs` |
-| Long fuzz campaign (parsers + policy; verify differential) | {{fuzz.parse.execs}} and {{fuzz.verify.execs}} executions, {{fuzz.workers}} workers each, {{fuzz.hours}} h, no finding | [R15] `docs/assurance/fuzz.txt` |
+| Long fuzz campaign (parsers + policy; verify differential) | at least {{fuzz.parse.execs}} and {{fuzz.verify.execs}} executions, {{fuzz.workers}} workers each, {{fuzz.hours}} h (planned 2 h; stopped early by host memory pressure), no crash | [R15] `docs/assurance/fuzz.txt` |
 | Hand-written protection mutants (program, LMS build), build-guarded | {{mut.program.killed}} of {{mut.program.total}} killed | `scripts/mutation-check.sh` |
 | `cargo-mutants`, on-chain programs through SBF + LiteSVM | `pq-wallet`: {{smut.pqw.killed}} killed, {{smut.pqw.survived}} survived of {{smut.pqw.tested}} that change the ELF; `pq-wallet-lms`: {{smut.lms.killed}} / {{smut.lms.tested}} | `scripts/mutants-sbf.py`, `docs/assurance/mutants-sbf.json` |
 | `cargo-mutants`, crypto crates with their own tests | `pq-xmss`: {{cmut.pqxmss.caught}} caught, {{cmut.pqxmss.missed}} missed of {{cmut.pqxmss.tested}}; `lms-verify`: {{cmut.lms.caught}} / {{cmut.lms.tested}} | `docs/assurance/mutants-crates.json` |

@@ -1,11 +1,7 @@
-Fuzz campaign, scripts/fuzz.sh 120, 2026-12-15 (WSL2 Ubuntu, one core per target).
-cargo-fuzz 0.13.2, rustc nightly, libFuzzer, overflow checks on.
+Long fuzz campaign, 2026-12-16T02:58:14Z to 2026-12-16T04:10:11Z, commit 42da57c3da63a0d9d55686392d5d161c86be53e6.
+cargo-fuzz 0.13, rustc nightly, libFuzzer, overflow checks on; WSL2 Ubuntu, 12 cores shared with other jobs.
 
-== parse_instruction (120 s): split_auth, Execute and TransferToken parsers, policy rules
-#43467297	DONE   cov: 71 ft: 91 corp: 30/293b lim: 4096 exec/s: 359233 rss: 534Mb
-Done 43467297 runs in 121 second(s)
-== verify (120 s): arbitrary verify inputs + genuine-signature / single-bit-mutation differential
-#464541	DONE   cov: 204 ft: 360 corp: 46/864b lim: 4096 exec/s: 3839 rss: 94Mb
-Done 464541 runs in 121 second(s)
+== parse_instruction: 4 workers x 4317 s, at least 1,073,741,824 executions, max coverage 71, crashes 0
+== verify: 4 workers x 4317 s, at least 36,071,056 executions, max coverage 196, crashes 0
 
-No crash, panic or failed assertion. CI runs both targets for 60 s each.
+Finding: none. CI runs both targets for 60 s each on every push.
