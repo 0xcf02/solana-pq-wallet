@@ -49,6 +49,26 @@ LiteSVM).
 | `lib.rs:304:17: replace \| with ^ in push_index` | Equivalent | `index << h` has its low `h` bits zero and `q < 2^h` is enforced by `lms_verify`, so `\|` and `^` agree |
 | `signer.rs:91:17: replace > with >= in LmsKey::sign` | Equivalent | the extra iteration appends `nodes[0]`, the unused slot of the heap-ordered tree, which is an empty vector (`signer.rs:33`) |
 
-## Programs (`pq-wallet`, `pq-wallet-lms`)
+## `pq-wallet` (the governed program): 433 mutants, 336 killed, 96 unviable, 1 not in the ELF, **no survivor**
 
-See `mutants-sbf.json`; its survivors, if any, are analysed in the section below once the run is complete.
+Each mutant was rebuilt to an SBF ELF and run through the host policy tests and the LiteSVM suites (`protocol_v3`,
+`transfer_hook`, `vault`, `hybrid_governance`, `bitmask_model`, `escape_model`, `upgrade_rehearsal`, `squads`).
+Every mutant that builds and changes the ELF was killed. The one `NOT-IN-ELF` mutant
+(`execute.rs: replace | with ^ in parse_args`, on the constant `FLAG_WRITABLE | FLAG_SIGNER` of disjoint bits) compiles
+to the same ELF.
+
+## `pq-wallet-lms`: 207 mutants, 145 killed, 54 unviable, 1 not in the ELF, 7 survivors
+
+The first run left 44 survivors. They were real gaps: the test client signed with the program's own `message` function
+(so a mutated digest agreed with itself), no test presented a forged state account, and `Execute`'s malformed layouts,
+a pre-funded `Initialize`, an M32 key and exact boundaries were untested. Tests now cover all of them (commit
+`c512982`), and a third action tells a constant counter apart. The 7 that remain:
+
+| Mutant | Category | Reason |
+|---|---|---|
+| `lib.rs:136:19: < with <= in take_u16` | Equivalent | with exactly two bytes left the length prefix is read, and what follows is empty, so the next parse step returns the same `InvalidInstruction` |
+| `lib.rs:199:19: < with <= in split_auth` | Equivalent | with exactly eight bytes the expiry is read and `take_u16` of nothing returns the same `InvalidInstruction` |
+| `lib.rs:180:19: > with >= in initialize` | Equivalent | when the pre-funded balance already covers rent, the mutant transfers 0 lamports, which changes nothing |
+| `lib.rs:262:31: + with * in message` | Equivalent | the size of the scratch array of digest parts grows; only the first `7 + body` entries are hashed |
+| `policy.rs:42:17: < with <= in check_public_key` | Equivalent | a 12-byte key fails the exact-length check below with the same `InvalidPublicKey` |
+| `state.rs:23:37` and `23:41: + with *` (`MAX_PUBLIC_KEY` becomes 68) | Equivalent | a larger maximum admits nothing new: `check_public_key` requires the exact length of the key's type, at most 60; the state layout still fits (`57 + 68 <= 128`) |

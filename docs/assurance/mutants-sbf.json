@@ -1,0 +1,29 @@
+{
+  "generator": "scripts/mutants-sbf.py (mutants from cargo-mutants 27.1.0, run through SBF + LiteSVM)",
+  "pq-wallet": {
+    "total": 433,
+    "UNVIABLE": 96,
+    "KILLED": 336,
+    "NOT-IN-ELF": 1,
+    "survivors": [],
+    "notApplied": []
+  },
+  "pq-wallet-lms": {
+    "total": 207,
+    "UNVIABLE": 54,
+    "KILLED": 145,
+    "NOT-IN-ELF": 1,
+    "SURVIVED": 7,
+    "survivors": [
+      "programs/pq-wallet-lms/src/lib.rs:136:19: replace < with <= in take_u16",
+      "programs/pq-wallet-lms/src/lib.rs:180:19: replace > with >= in initialize",
+      "programs/pq-wallet-lms/src/lib.rs:199:19: replace < with <= in split_auth",
+      "programs/pq-wallet-lms/src/lib.rs:262:31: replace + with * in message",
+      "programs/pq-wallet-lms/src/policy.rs:42:17: replace < with <= in check_public_key",
+      "programs/pq-wallet-lms/src/state.rs:23:37: replace + with *",
+      "programs/pq-wallet-lms/src/state.rs:23:41: replace + with *"
+    ],
+    "notApplied": []
+  },
+  "commit": "c512982b14ca860c0ef8938330c46a3030794406"
+}

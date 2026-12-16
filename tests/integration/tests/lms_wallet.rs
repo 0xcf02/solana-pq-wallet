@@ -392,8 +392,10 @@ fn forged_state_accounts_are_refused() {
     let dest = det_keypair(94).pubkey();
     v1(&mut svm, &payer, victim.transfer_ix(0, EXP, &dest, 1_000_000)).unwrap();
     v1(&mut svm, &payer, victim.transfer_ix(1, EXP, &dest, 1_000_000)).unwrap();
+    v1(&mut svm, &payer, victim.transfer_ix(2, EXP, &dest, 1_000_000)).unwrap();
     let real = svm.get_account(&victim.state).unwrap();
-    assert_eq!(u64::from_le_bytes(real.data[16..24].try_into().unwrap()), 2, "two actions counted");
+    // Three, not two: a counter that read a constant 1 would also store 2.
+    assert_eq!(u64::from_le_bytes(real.data[16..24].try_into().unwrap()), 3, "three actions counted");
 
     // The attacker writes the victim's id with its own key into a fake state.
     let attacker = h10(51);
@@ -423,7 +425,7 @@ fn forged_state_accounts_are_refused() {
     let mut ver = forged.clone();
     ver[1] = 2;
     assert_eq!(attempt(&mut svm, LMS_WALLET_ID, ver, true), bad, "wrong version");
-    assert_eq!(svm.get_balance(&dest).unwrap(), 2_000_000, "nothing left the victim's wallet");
+    assert_eq!(svm.get_balance(&dest).unwrap(), 3_000_000, "nothing left the victim's wallet");
     let _ = attacker;
 }
 
