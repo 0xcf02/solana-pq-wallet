@@ -176,3 +176,36 @@ test('a Squads v4 vault whose members are PQ wallets is verified as such, not as
   const mixed = await scanProgram(fakeRpc(accounts, history, seeds), program, 'devnet');
   assert.equal(mixed.authorityClass, 'squads-v4');
 });
+
+// The history PqV5's vault really has: a successful PQ Execute into loader-v3
+// (the hand-off, no multisig listed) and a failed PQ Execute into Squads (the
+// execution refused by the time lock), whose outer accounts list the multisig.
+test('the vault is re-derived from a failed transaction, but failed ones never count as hints', async () => {
+  const members = [1, 2, 3].map((i) => PqWallet.fromMasterSeed(new Uint8Array(32).fill(60 + i)));
+  const seeds = members.map((w) => ({ bump: PublicKey.findProgramAddressSync([Buffer.from('pq-wallet'), w.vaultId], PQ_PROGRAM)[1], vaultId: w.vaultId }));
+  const multisig = Keypair.generate().publicKey;
+  const [vault] = PublicKey.findProgramAddressSync([Buffer.from('multisig'), multisig.toBytes(), Buffer.from('vault'), Uint8Array.of(0)], SQUADS_V4);
+  const { program, accounts } = programAccounts(vault);
+  accounts.set(vault.toBase58(), acct(SYSTEM));
+  const ms = Buffer.alloc(94 + 1 + 1 + 4 + 33 * 3);
+  ms.writeUInt16LE(2, 72);
+  ms.writeUInt32LE(86_400, 74);
+  ms.writeUInt32LE(3, 96);
+  members.forEach((w, i) => w.address.toBuffer().copy(ms, 100 + 33 * i));
+  accounts.set(multisig.toBase58(), { owner: SQUADS_V4, data: ms, lamports: 1, executable: false });
+  const stage1 = PqWallet.fromMasterSeed(new Uint8Array(32).fill(70));
+  const LOADER_V3 = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
+  const history = [
+    { programId: PQ_PROGRAM, accounts: [stage1.state, stage1.address, LOADER_V3, Keypair.generate().publicKey, stage1.address, vault] },
+    { programId: PQ_PROGRAM, accounts: [members[0]!.state, members[0]!.address, SQUADS_V4, multisig, Keypair.generate().publicKey, members[0]!.address, vault], failed: true },
+  ];
+  const s = await scanProgram(fakeRpc(accounts, history, seeds), program, 'devnet');
+  assert.equal(s.authorityClass, 'squads-v4-pq');
+  assert.equal(s.confidence, 'verified');
+  // A failed transaction alone is no hint: an unknown PDA stays Other PDA.
+  const [other] = PublicKey.findProgramAddressSync([Buffer.from('unknown')], Keypair.generate().publicKey);
+  const p2 = programAccounts(other);
+  p2.accounts.set(other.toBase58(), acct(SYSTEM));
+  const s2 = await scanProgram(fakeRpc(p2.accounts, [{ programId: SQUADS_V4, accounts: [Keypair.generate().publicKey, other], failed: true }]), p2.program, 'devnet');
+  assert.equal(s2.authorityClass, 'other-pda');
+});
