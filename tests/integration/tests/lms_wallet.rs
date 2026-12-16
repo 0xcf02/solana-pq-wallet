@@ -5,7 +5,35 @@
 #![cfg(not(feature = "n24"))]
 
 use lms_verify::signer::{HssKey, LmsKey};
-use pq_wallet_lms::{message, tag, wallet_id, STATE_SEED, WALLET_SEED};
+use pq_wallet_lms::tag;
+
+// The client side of the protocol is written here from its specification
+// (programs/pq-wallet-lms/src/lib.rs, module docs), not imported from the
+// program: a test that signed with the program's own `message` would agree
+// with any mutation of it (cargo-mutants showed exactly that).
+const STATE_SEED: &[u8] = b"pq-lms-state";
+const WALLET_SEED: &[u8] = b"pq-lms-wallet";
+
+/// `SHA-256("SOLANA-PQ-WALLET-LMS/v1/id" || first key)`.
+fn wallet_id(first_key: &[u8]) -> [u8; 32] {
+    pq_wallet_tests::pq_xmss::sha256v(&[b"SOLANA-PQ-WALLET-LMS/v1/id", first_key])
+}
+
+/// `SHA-256("SOLANA-PQ-WALLET-LMS/v1/msg" || program || state || wallet ||
+/// le32(key_epoch) || le64(expiry) || tag || body)`.
+fn message(program: &Address, state: &Address, wallet: &Address, epoch: u32, expiry: u64, action: u8, body: &[&[u8]]) -> [u8; 32] {
+    let mut bytes = b"SOLANA-PQ-WALLET-LMS/v1/msg".to_vec();
+    bytes.extend_from_slice(program.as_ref());
+    bytes.extend_from_slice(state.as_ref());
+    bytes.extend_from_slice(wallet.as_ref());
+    bytes.extend_from_slice(&epoch.to_le_bytes());
+    bytes.extend_from_slice(&expiry.to_le_bytes());
+    bytes.push(action);
+    for part in body {
+        bytes.extend_from_slice(part);
+    }
+    pq_wallet_tests::pq_xmss::sha256v(&[&bytes])
+}
 use pq_wallet_tests::*;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -74,9 +102,12 @@ impl LmsWallet {
 
     /// HSS signature of `key` at bottom leaf `q` (`links` for upper levels).
     fn sign(key: &HssKey, links: &[(u32, Vec<u8>)], q: u32, msg: &[u8; 32]) -> Vec<u8> {
-        let mut c = [0u8; 24];
+        // C has the one-time key's n bytes: 32 for the M32 types (5-9), else 24.
+        let bottom = key.levels.last().unwrap().public_key();
+        let n = if (5..=9).contains(&u32::from_be_bytes(bottom[0..4].try_into().unwrap())) { 32 } else { 24 };
+        let mut c = vec![0u8; n];
         c[..4].copy_from_slice(&q.to_le_bytes());
-        c[4..].copy_from_slice(&msg[..20]);
+        c[4..24].copy_from_slice(&msg[..20]);
         key.sign(links, q, &c, msg)
     }
 
@@ -325,4 +356,156 @@ fn system_transfer(from: &Address, to: &Address, lamports: u64) -> Instruction {
     let mut d = 2u32.to_le_bytes().to_vec();
     d.extend_from_slice(&lamports.to_le_bytes());
     Instruction { program_id: SYSTEM_PROGRAM, accounts: vec![AccountMeta::new(*from, true), AccountMeta::new(*to, false)], data: d }
+}
+
+// ------------------------------------------------------------------------
+// Tests added after cargo-mutants (second review, item 14): each closes a
+// group of surviving mutants of programs/pq-wallet-lms.
+
+mod more_codes {
+    pub const INVALID_INSTRUCTION: u32 = 0;
+    pub const INVALID_STATE_ACCOUNT: u32 = 1;
+    pub const TOO_MANY_ACCOUNTS: u32 = 12;
+    pub const INVALID_ACCOUNT_FLAGS: u32 = 13;
+}
+
+/// Raw `Execute` data with a given header and argument bytes (no signing).
+fn raw_execute(w: &LmsWallet, data_after_tag: Vec<u8>, extra: &[AccountMeta]) -> Instruction {
+    let mut data = vec![tag::EXECUTE];
+    data.extend(data_after_tag);
+    let mut accounts = vec![
+        AccountMeta::new(w.state, false),
+        AccountMeta::new_readonly(w.wallet, false),
+        AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+    ];
+    accounts.extend_from_slice(extra);
+    Instruction { program_id: LMS_WALLET_ID, accounts, data }
+}
+
+/// The state account is checked for owner, writability, size, discriminator
+/// and version: a forged one naming the victim's wallet id with the
+/// attacker's key must not authorize anything.
+#[test]
+fn forged_state_accounts_are_refused() {
+    let (mut svm, payer) = setup_lms();
+    let victim = funded(&mut svm, &payer, h10(50));
+    let dest = det_keypair(94).pubkey();
+    v1(&mut svm, &payer, victim.transfer_ix(0, EXP, &dest, 1_000_000)).unwrap();
+    v1(&mut svm, &payer, victim.transfer_ix(1, EXP, &dest, 1_000_000)).unwrap();
+    let real = svm.get_account(&victim.state).unwrap();
+    assert_eq!(u64::from_le_bytes(real.data[16..24].try_into().unwrap()), 2, "two actions counted");
+
+    // The attacker writes the victim's id with its own key into a fake state.
+    let attacker = h10(51);
+    let apk = attacker.public_key();
+    let mut forged = real.data.clone();
+    forged[57..57 + 60].fill(0);
+    forged[56] = apk.len() as u8;
+    forged[57..57 + apk.len()].copy_from_slice(&apk);
+    forged[8..16].copy_from_slice(&0u64.to_le_bytes());
+    let fake = det_keypair(95).pubkey();
+    let attempt = |svm: &mut litesvm::LiteSVM, owner: Address, data: Vec<u8>, writable: bool| {
+        svm.set_account(fake, solana_account::Account { lamports: 10_000_000, data, owner, executable: false, rent_epoch: 0 }).unwrap();
+        let w = LmsWallet { key: h10(51), pk: apk.clone(), epoch: 0, state: fake, wallet: victim.wallet };
+        let mut ix = w.transfer_ix(0, EXP, &dest, 5 * SOL);
+        ix.accounts[0].is_writable = writable;
+        code_of(v1(svm, &payer, ix))
+    };
+    let bad = more_codes::INVALID_STATE_ACCOUNT;
+    assert_eq!(attempt(&mut svm, SYSTEM_PROGRAM, forged.clone(), true), bad, "owned by another program");
+    assert_eq!(attempt(&mut svm, LMS_WALLET_ID, forged.clone(), false), bad, "read-only");
+    let mut short = forged.clone();
+    short.pop();
+    assert_eq!(attempt(&mut svm, LMS_WALLET_ID, short, true), bad, "127 bytes");
+    let mut disc = forged.clone();
+    disc[0] = 0x50;
+    assert_eq!(attempt(&mut svm, LMS_WALLET_ID, disc, true), bad, "wrong discriminator");
+    let mut ver = forged.clone();
+    ver[1] = 2;
+    assert_eq!(attempt(&mut svm, LMS_WALLET_ID, ver, true), bad, "wrong version");
+    assert_eq!(svm.get_balance(&dest).unwrap(), 2_000_000, "nothing left the victim's wallet");
+    let _ = attacker;
+}
+
+/// `Execute` honors each inner account's flags, takes up to 16 accounts, and
+/// refuses malformed argument layouts with an error, never a panic.
+#[test]
+fn execute_flags_limits_and_malformed_data() {
+    let (mut svm, payer) = setup_lms();
+    let w = funded(&mut svm, &payer, h10(52));
+    let dest = det_keypair(96).pubkey();
+    let extra = |i: u8| det_keypair(110 + i).pubkey();
+    // A read-only inner account stays read-only in the CPI.
+    let mut inner = system_transfer(&w.wallet, &dest, 1_000_000);
+    inner.accounts.push(AccountMeta::new_readonly(extra(0), false));
+    v1(&mut svm, &payer, w.execute_ix(&[], 0, EXP, &inner)).unwrap();
+    // Sixteen inner accounts (the maximum) are signed and forwarded.
+    let mut inner16 = system_transfer(&w.wallet, &dest, 1_000_000);
+    inner16.accounts.extend((0..14).map(|i| AccountMeta::new_readonly(extra(i), false)));
+    v1(&mut svm, &payer, w.execute_ix(&[], 1, EXP, &inner16)).unwrap();
+    assert_eq!(svm.get_balance(&dest).unwrap(), 2_000_000);
+    // Inner instruction with no data: parsed, then refused by the System program, not by the parser.
+    let empty = Instruction { program_id: SYSTEM_PROGRAM, accounts: vec![], data: vec![] };
+    let err = v1(&mut svm, &payer, w.execute_ix(&[], 2, EXP, &empty)).unwrap_err();
+    assert!(!format!("{:?}", err.err).contains("Custom(0)"), "an empty inner instruction parses: {:?}", err.err);
+
+    let exp = EXP.to_le_bytes();
+    let with_sig = |sig_len: u16, sig: &[u8], args: &[u8]| {
+        let mut d = exp.to_vec();
+        d.extend_from_slice(&sig_len.to_le_bytes());
+        d.extend_from_slice(sig);
+        d.extend_from_slice(args);
+        d
+    };
+    let code = |svm: &mut litesvm::LiteSVM, d: Vec<u8>, extra_metas: &[AccountMeta]| code_of(v1(svm, &payer, raw_execute(&w, d, extra_metas)));
+    let one = [AccountMeta::new(dest, false)];
+    // Truncated headers.
+    assert_eq!(code(&mut svm, vec![1, 2, 3], &one), more_codes::INVALID_INSTRUCTION, "3 bytes");
+    assert_eq!(code(&mut svm, exp.to_vec(), &one), more_codes::INVALID_INSTRUCTION, "expiry only");
+    assert_eq!(code(&mut svm, with_sig(5, &[0; 4], &[]), &one), more_codes::INVALID_INSTRUCTION, "signature shorter than its length");
+    // Argument layouts.
+    assert_eq!(code(&mut svm, with_sig(0, &[], &[17]), &one), more_codes::TOO_MANY_ACCOUNTS, "17 accounts");
+    let mut flags17 = vec![17u8];
+    flags17.extend([1u8; 17]);
+    flags17.extend([0, 0]);
+    assert_eq!(code(&mut svm, with_sig(0, &[], &flags17), &one), more_codes::TOO_MANY_ACCOUNTS, "17 accounts, complete layout");
+    assert_eq!(code(&mut svm, with_sig(0, &[], &[1, 4, 0, 0]), &one), more_codes::INVALID_ACCOUNT_FLAGS, "unknown flag bit");
+    assert_eq!(code(&mut svm, with_sig(0, &[], &[1, 1, 0]), &one), more_codes::INVALID_INSTRUCTION, "data length missing a byte");
+    assert_eq!(code(&mut svm, with_sig(0, &[], &[1, 1, 2, 0, 9]), &one), more_codes::INVALID_INSTRUCTION, "data shorter than its length");
+    assert_eq!(code(&mut svm, with_sig(0, &[], &[2, 1, 1, 0, 0]), &one), more_codes::INVALID_INSTRUCTION, "two inner accounts, one supplied");
+}
+
+/// `Initialize` on a state address someone pre-funded (anyone can send
+/// lamports to any address) tops it up instead of failing.
+#[test]
+fn initialize_survives_a_prefunded_state_address() {
+    let (mut svm, payer) = setup_lms();
+    let rent = svm.minimum_balance_for_rent_exemption(128);
+    for (seed, prefund) in [(53u8, rent / 2), (54, rent + 1)] {
+        let w = LmsWallet::new(h10(seed));
+        svm.airdrop(&w.state, prefund).unwrap();
+        send(&mut svm, &payer, &[w.initialize_ix(&payer.pubkey())]).unwrap();
+        let acc = svm.get_account(&w.state).unwrap();
+        assert_eq!((acc.owner, acc.data.len()), (LMS_WALLET_ID, 128));
+        assert!(acc.lamports >= rent);
+        svm.airdrop(&w.wallet, SOL).unwrap();
+        v1(&mut svm, &payer, w.transfer_ix(0, EXP, &det_keypair(97).pubkey(), 1_000_000)).unwrap();
+    }
+}
+
+/// The largest supported key (LMS_SHA256_M32 / LMOTS_SHA256_N32, 60 bytes)
+/// initializes and authorizes.
+#[test]
+fn an_m32_key_of_maximum_length_works() {
+    let (mut svm, payer) = setup_lms();
+    let key = HssKey { levels: vec![LmsKey::generate(5, 3, [55; 16], &[55; 32])] };
+    assert_eq!(key.public_key().len(), 60);
+    let w = funded(&mut svm, &payer, key);
+    let acc = svm.get_account(&w.state).unwrap();
+    assert_eq!(&acc.data[57..117], &w.pk[..]);
+    let dest = det_keypair(98).pubkey();
+    let inner = system_transfer(&w.wallet, &dest, 1_000_000);
+    let ix = w.execute_ix(&[], 0, EXP, &inner);
+    v1(&mut svm, &payer, ix).unwrap();
+    assert_eq!(svm.get_balance(&dest).unwrap(), 1_000_000);
 }

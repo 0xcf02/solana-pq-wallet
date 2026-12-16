@@ -67,4 +67,47 @@ mod tests {
         assert_eq!(advance(5, 9), Ok(10));
         assert_eq!(advance(0, u64::MAX), Err(LmsWalletError::IndexExhausted));
     }
+
+    /// Exact boundaries, which random property tests almost never hit
+    /// (cargo-mutants found > / >= swaps surviving).
+    #[test]
+    fn expiry_boundaries() {
+        assert_eq!(check_expiry(100, 100), Ok(()), "the expiry slot itself is valid");
+        assert_eq!(check_expiry(100, 101), Err(LmsWalletError::SignatureExpired));
+        assert_eq!(check_expiry(100 + MAX_EXPIRY_HORIZON_SLOTS, 100), Ok(()), "exactly at the horizon");
+        assert_eq!(check_expiry(101 + MAX_EXPIRY_HORIZON_SLOTS, 100), Err(LmsWalletError::ExpiryTooFar));
+        assert_eq!(check_expiry(0, 0), Err(LmsWalletError::ExpiryRequired));
+    }
+
+    fn key(levels: u32, lms: u32, ots: u32, len: usize) -> Vec<u8> {
+        let mut k = vec![0u8; len.max(12)];
+        k[0..4].copy_from_slice(&levels.to_be_bytes());
+        k[4..8].copy_from_slice(&lms.to_be_bytes());
+        k[8..12].copy_from_slice(&ots.to_be_bytes());
+        k.truncate(len);
+        k
+    }
+
+    #[test]
+    fn public_key_boundaries() {
+        // M24 (LMS 0x0B, OTS 7): 4 + 48 bytes. M32 (LMS 5, OTS 3): 4 + 56 = 60, the maximum.
+        assert_eq!(check_public_key(&key(1, 0x0b, 7, 52)), Ok(()));
+        assert_eq!(check_public_key(&key(1, 5, 3, 60)), Ok(()));
+        assert_eq!(check_public_key(&key(8, 0x0b, 7, 52)), Ok(()), "eight levels");
+        for (k, why) in [
+            (key(1, 0x0b, 7, 51), "one byte short"),
+            (key(1, 0x0b, 7, 53), "one byte long"),
+            (key(1, 5, 3, 61), "above the maximum"),
+            (key(1, 0x0b, 7, 11), "shorter than the type codes"),
+            (key(0, 0x0b, 7, 52), "zero levels"),
+            (key(9, 0x0b, 7, 52), "nine levels"),
+            (key(1, 0x0b, 3, 52), "M24 tree with an N32 one-time key"),
+            (key(1, 5, 7, 60), "M32 tree with an N24 one-time key"),
+            (key(1, 1, 7, 52), "unknown LMS type"),
+            (key(1, 0x0b, 1, 52), "unknown OTS type"),
+        ] {
+            assert_eq!(check_public_key(&k), Err(LmsWalletError::InvalidPublicKey), "{why}");
+        }
+        assert_eq!(check_public_key(&key(1, 0x0b, 7, 12)), Err(LmsWalletError::InvalidPublicKey), "12 bytes");
+    }
 }
