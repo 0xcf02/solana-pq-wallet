@@ -528,6 +528,12 @@ async function rehearseUpgrade() {
   await selfUpgrade('Upgrade rehearsal (signed under the candidate)', program, gov, b2, sha, candidate.length);
   await sleep(3_000);
   // The candidate still authorizes ordinary PQ actions of the governance wallet.
+  // The wallet PDA starts empty: fund it above the rent-exempt minimum first,
+  // or the 1-lamport transfer fails for lack of funds, not for the program.
+  record(
+    'Upgrade rehearsal: fund the governance wallet PDA (plain transfer)',
+    await sendPlain([SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: wallet.address, lamports: 1_000_000 })]),
+  );
   record(
     'Upgrade rehearsal: PQ + guardian transfer under the candidate',
     await client.transferSol(payer.publicKey, 1n),
