@@ -142,3 +142,37 @@ test('migration scope and copy-ready commands', async () => {
   assert.match(cmd, /# solana program set-upgrade-authority/);
   assert.doesNotMatch(migrationCommand(frozen, 'x'), /governance:devnet/);
 });
+
+// Found in production (v0.5.0): PqV5's authority is the vault of a Squads v4
+// multisig whose members are PQ wallets. Every transaction of that vault runs
+// through a PQ Execute, and the PQ-history heuristic used to win over the
+// verified Squads derivation ("PQ Wallet PDA", the wrong hand-off advice).
+test('a Squads v4 vault whose members are PQ wallets is verified as such, not as a PQ wallet', async () => {
+  const members = [1, 2, 3].map((i) => PqWallet.fromMasterSeed(new Uint8Array(32).fill(40 + i)));
+  const seeds = members.map((w) => ({ bump: PublicKey.findProgramAddressSync([Buffer.from('pq-wallet'), w.vaultId], PQ_PROGRAM)[1], vaultId: w.vaultId }));
+  const multisig = Keypair.generate().publicKey;
+  const [vault] = PublicKey.findProgramAddressSync([Buffer.from('multisig'), multisig.toBytes(), Buffer.from('vault'), Uint8Array.of(0)], SQUADS_V4);
+  const { program, accounts } = programAccounts(vault);
+  accounts.set(vault.toBase58(), acct(SYSTEM));
+  const ms = Buffer.alloc(94 + 1 + 1 + 4 + 33 * 3);
+  ms.writeUInt16LE(2, 72);
+  ms.writeUInt32LE(86_400, 74);
+  ms[94] = 0; // no rent collector
+  ms.writeUInt32LE(3, 96);
+  members.forEach((w, i) => w.address.toBuffer().copy(ms, 100 + 33 * i));
+  accounts.set(multisig.toBase58(), { owner: SQUADS_V4, data: ms, lamports: 1, executable: false });
+  const history = [
+    { programId: PQ_PROGRAM, accounts: [members[0]!.state, members[0]!.address, SQUADS_V4, multisig, vault] },
+    { programId: SQUADS_V4, accounts: [multisig, members[0]!.address, vault] },
+  ];
+  const s = await scanProgram(fakeRpc(accounts, history, seeds), program, 'devnet');
+  assert.equal(s.authorityClass, 'squads-v4-pq');
+  assert.equal(s.confidence, 'verified');
+  assert.equal(s.exposure, 'low');
+  assert.equal(s.authoritiesToMigrate, 0);
+  assert.ok(s.evidence.some((e) => /2-of-3, time lock 86400 s; 3 of 3 members/.test(e)));
+  // One Ed25519 member: an ordinary Squads v4 vault.
+  Keypair.generate().publicKey.toBuffer().copy(ms, 100 + 33 * 2);
+  const mixed = await scanProgram(fakeRpc(accounts, history, seeds), program, 'devnet');
+  assert.equal(mixed.authorityClass, 'squads-v4');
+});

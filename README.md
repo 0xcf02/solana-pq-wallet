@@ -23,7 +23,7 @@ classical Ed25519 co-signature (hybrid mode) during the transition period.
 | Mobile | [`apps/mobile`](apps/mobile) (Expo, iOS + Android) |
 | License | Open core: Apache-2.0, with the paymaster, metering, governance and enterprise-onboarding modules under BSL 1.1 ([details](#18-licensing-open-core)) |
 | Business plan | [docs/BUSINESS_PLAN.md](docs/BUSINESS_PLAN.md): products, pricing, unit economics and go-to-market |
-| Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1; v0.4.0 addendum re-rates and closes SR-09, 10, 11, 14, 16, 21, 24, 26 and adds SR-56; v0.5.0 addendum (self-assessed) adds SR-57 to SR-68 and mitigates SR-06 on Devnet |
+| Security review | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md): Solana Audit Skill structured review (not a third-party firm audit); SR-01 to SR-05 mitigated in v0.3.1; v0.4.0 addendum re-rates and closes SR-09, 10, 11, 14, 16, 21, 24, 26 and adds SR-56; v0.5.0 addendum (self-assessed) adds SR-57 to SR-69 and mitigates SR-06 on Devnet |
 | Assurance artifacts | [docs/assurance](docs/assurance): fuzzing, mutation and proof-of-concept checks, forgery-cost derivation; CI in [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | HSM study | [docs/LMS_HSS_FEASIBILITY.md](docs/LMS_HSS_FEASIBILITY.md): HSS/LMS (SHA-256/192) verifier prototype and measured on-chain cost |
 | Program governance | [docs/GOVERNANCE.md](docs/GOVERNANCE.md): the upgrade authority went from one Ed25519 key to a PQ + Guardian wallet (v0.4.0) and to a 2-of-3 Squads multisig of PQ wallets with a 24-hour time lock (v0.5.0); every upgrade is rehearsed; next, member seeds held by different people, then freezing |

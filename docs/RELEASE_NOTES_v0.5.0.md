@@ -40,6 +40,8 @@ the committed artifacts and checked in CI; its Appendix B lists what changed and
 - Versions: SDK, web and extension `0.5.0`. The browser extension was rebuilt against the protocol v4 SDK
   (`apps/web/public/downloads/solana-pq-wallet-extension.zip`, SHA-256 in `SHA256SUMS.txt` next to it); it has no
   `SetEscapeDelay` screen, so its guardian escape stays off unless owner and guardian opt in with another v4 client.
+- The production smoke test of the merged release found the enterprise scanner labelling PqV5's new authority (a
+  Squads vault of PQ wallets) as a PQ wallet; fixed with a regression test (SR-69).
 - README sections 6, 10 and 11 are generated from the committed artifacts (`scripts/render-readme.mjs`, checked in CI).
 - The SDK and clients use `@solana/web3.js` 1.x; moving to `@solana/kit` is on the roadmap (it also closes SR-20).
 
