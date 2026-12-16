@@ -16,7 +16,8 @@ cargo-mutants' mutants and, for each one, in one of several parallel lanes
    the failing tests and is KILLED, otherwise SURVIVED (TIMEOUT after the
    limit).
 
-Usage (Linux/WSL, after scripts/build-program.sh and the fixture scripts):
+Usage (Linux/WSL, after scripts/build-program.sh and the fixture scripts;
+RESUME=1 continues an interrupted run from OUT_DIR/<package>.jsonl):
   python3 scripts/mutants-sbf.py pq-wallet 3 OUT_DIR
   python3 scripts/mutants-sbf.py pq-wallet-lms 3 OUT_DIR
 Writes OUT_DIR/<package>.jsonl and OUT_DIR/<package>-summary.txt.
@@ -190,12 +191,19 @@ def main():
     base_elf = build(lane_dirs[0], cfg, base_env)
     base = sha(base_elf)
     out = os.path.join(out_dir, f"{pkg}.jsonl")
-    open(out, "w").close()
+    # RESUME=1 keeps the results of an interrupted run and tests only the rest.
+    done = set()
+    if os.environ.get("RESUME") == "1" and os.path.exists(out):
+        done = {json.loads(l)["name"] for l in open(out) if l.strip()}
+        print(f"resuming: {len(done)} of {len(mutants)} already tested")
+    else:
+        open(out, "w").close()
+    todo = [m for m in mutants if m["name"] not in done]
     lock = threading.Lock()
     threads = []
     for k, lane in enumerate(lane_dirs):
         env = dict(env0, CARGO_TARGET_DIR=os.path.join(root, f"target-{k}"))
-        part = mutants[k::lanes]
+        part = todo[k::lanes]
         t = threading.Thread(target=worker, args=(k, lane, cfg, part, base, out, lock, env))
         t.start()
         threads.append(t)

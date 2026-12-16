@@ -75,3 +75,46 @@ fn committed_vectors_verify_and_every_intermediate_value_matches() {
         assert!(!verify(&root, &ctx, leaf, &bad_digest, &sig, &path), "{name}: other digest");
     }
 }
+
+/// `message_digest` accepts at most `MAX_BODY_PARTS` body parts.
+#[test]
+fn message_digest_refuses_more_than_max_body_parts() {
+    let part: &[u8] = &[7];
+    let ok: Vec<&[u8]> = vec![part; MAX_BODY_PARTS];
+    let too_many: Vec<&[u8]> = vec![part; MAX_BODY_PARTS + 1];
+    let z = [0u8; 32];
+    assert!(message_digest(&[0; N], &z, &z, &z, 0, 0, 1, 1, &ok).is_some());
+    assert!(message_digest(&[0; N], &z, &z, &z, 0, 0, 1, 1, &too_many).is_none());
+}
+
+/// The signer, from the committed master seed, reproduces the committed root,
+/// leaf node, randomizer, signature and authentication path of every case
+/// (cargo-mutants found signer internals untested by round trips alone).
+#[cfg(feature = "signer")]
+#[test]
+fn signer_reproduces_the_committed_vectors() {
+    use pq_xmss::signer::XmssKeypair;
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../packages/sdk/test/vectors.json")).unwrap();
+    let master: [u8; 32] = arr(doc["masterSeed"].as_str().unwrap());
+    let program: [u8; 32] = arr(doc["programId"].as_str().unwrap());
+    let state: [u8; 32] = arr(doc["state"].as_str().unwrap());
+    let wallet: [u8; 32] = arr(doc["wallet"].as_str().unwrap());
+    for c in doc["cases"].as_array().unwrap() {
+        let epoch = c["epoch"].as_u64().unwrap() as u32;
+        let leaf = c["leaf"].as_u64().unwrap() as u32;
+        let expiry: u64 = c["expirySlot"].as_str().unwrap().parse().unwrap();
+        let tag = c["tag"].as_u64().unwrap() as u8;
+        let s = |k: &str| c[k].as_str().unwrap();
+        let kp = XmssKeypair::from_master_seed(&master, epoch, &program);
+        assert_eq!(kp.root().to_vec(), hex(s("root")), "epoch {epoch}: root");
+        assert_eq!(kp.pub_seed.to_vec(), hex(s("pubSeed")), "epoch {epoch}: public seed");
+        assert_eq!(kp.leaf(leaf).to_vec(), hex(s("leafNode")), "epoch {epoch} leaf {leaf}: leaf node");
+        let body = hex(s("bodyHex"));
+        let r = kp.randomizer(leaf, &[&program, &state, &wallet, &expiry.to_le_bytes(), &[tag], &body]);
+        assert_eq!(r.to_vec(), hex(s("randomizer")), "epoch {epoch} leaf {leaf}: randomizer");
+        let digest: Hash = arr(s("digest"));
+        assert_eq!(kp.sign(leaf, &digest).to_vec(), hex(s("signature")), "epoch {epoch} leaf {leaf}: signature");
+        assert_eq!(kp.auth_path(leaf).to_vec(), hex(s("authPath")), "epoch {epoch} leaf {leaf}: path");
+    }
+}

@@ -139,3 +139,54 @@ mod indexed {
         assert_eq!(hss_verify_indexed(&pk, b"m", &bad), Err(LmsError::Invalid));
     }
 }
+
+/// Malformed inputs (cargo-mutants found the length and level checks
+/// untested): every truncation of a valid key or signature, a trailing byte,
+/// zero or too many levels and a level count that disagrees with the
+/// signature's are refused with an error, never accepted and never a panic.
+#[test]
+fn malformed_keys_and_signatures_are_refused_without_panic() {
+    use lms_verify::hss_verify_indexed;
+    for v in vectors() {
+        let (pk, msg, sig) = (&v.public_key, &v.message, &v.signature);
+        for len in 0..pk.len() {
+            assert!(hss_verify_indexed(&pk[..len], msg, sig).is_err(), "{}: key truncated to {len}", v.name);
+        }
+        let mut step = 1;
+        let mut len = 0;
+        while len < sig.len() {
+            assert!(hss_verify_indexed(pk, msg, &sig[..len]).is_err(), "{}: signature truncated to {len}", v.name);
+            len += step;
+            if len > 64 {
+                step = 7;
+            }
+        }
+        let mut long = sig.clone();
+        long.push(0);
+        assert_eq!(hss_verify_indexed(pk, msg, &long), Err(LmsError::Malformed), "{}: trailing byte", v.name);
+        let mut longer_key = pk.clone();
+        longer_key.push(0);
+        assert!(hss_verify_indexed(&longer_key, msg, sig).is_err(), "{}: trailing key byte", v.name);
+        // Level count: zero, above the maximum, and one that disagrees with Nspk.
+        for levels in [0u32, 9, u32::MAX] {
+            let mut k = pk.clone();
+            k[..4].copy_from_slice(&levels.to_be_bytes());
+            assert_eq!(hss_verify_indexed(&k, msg, sig), Err(LmsError::Malformed), "{}: L = {levels}", v.name);
+        }
+        let levels = u32::from_be_bytes(pk[..4].try_into().unwrap());
+        let mut s = sig.clone();
+        s[..4].copy_from_slice(&levels.to_be_bytes()); // Nspk must be L - 1
+        assert_eq!(hss_verify_indexed(pk, msg, &s), Err(LmsError::Malformed), "{}: Nspk = L", v.name);
+        // An inner public key with an unknown LMS type.
+        if levels > 1 {
+            let lms_sig_len = {
+                let ots = lms_verify::OtsParams::from_id(u32::from_be_bytes(sig[8..12].try_into().unwrap())).unwrap();
+                let at = 4 + 4 + ots.sig_len();
+                lms_verify::LmsParams::from_id(u32::from_be_bytes(sig[at..at + 4].try_into().unwrap())).unwrap().sig_len(&ots)
+            };
+            let mut s = sig.clone();
+            s[4 + lms_sig_len..4 + lms_sig_len + 4].copy_from_slice(&1u32.to_be_bytes());
+            assert!(hss_verify_indexed(pk, msg, &s).is_err(), "{}: inner key type 1", v.name);
+        }
+    }
+}

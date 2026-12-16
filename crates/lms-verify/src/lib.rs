@@ -271,6 +271,11 @@ pub fn hss_verify_indexed(pubkey: &[u8], message: &[u8], sig: &[u8]) -> Result<u
     let mut bits: u32 = 0;
     for _ in 0..levels - 1 {
         let sl = lms_sig_len_at(rest)?;
+        // The type codes promise `sl` bytes; a truncated signature must be an
+        // error, not a panic in `split_at` (found by the malformed-input test).
+        if rest.len() < sl {
+            return Err(LmsError::Malformed);
+        }
         let (lms_sig, after) = rest.split_at(sl);
         let pl = lms_pub_len_at(after)?;
         if after.len() < pl {
@@ -302,6 +307,23 @@ fn push_index(index: u64, bits: u32, key: &[u8], lms_sig: &[u8]) -> Result<(u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The composite index: levels concatenate their q, and more than 64 bits
+    /// of total height is refused. No real key reaches 64 bits (three H25
+    /// levels would be needed), so this is checked on push_index directly.
+    #[test]
+    fn push_index_concatenates_and_refuses_more_than_64_bits() {
+        let h10 = 0x0bu32.to_be_bytes(); // LMS_SHA256_M24_H10
+        let h25 = 9u32.to_be_bytes(); // LMS_SHA256_M32_H25
+        let q = |v: u32| v.to_be_bytes();
+        assert_eq!(push_index(0, 0, &h10, &q(7)), Ok((7, 10)));
+        assert_eq!(push_index(7, 10, &h10, &q(3)), Ok(((7 << 10) | 3, 20)));
+        assert_eq!(push_index(1, 50, &h10, &q(1)), Ok(((1 << 10) | 1, 60)), "50 + 10 bits fit");
+        assert_eq!(push_index(1, 60, &h10, &q(1)), Err(LmsError::Unsupported), "60 + 10 bits do not");
+        assert_eq!(push_index(0, 40, &h25, &q(0)), Err(LmsError::Unsupported));
+        assert_eq!(push_index(1, 39, &h25, &q(2)), Ok(((1 << 25) | 2, 64)), "exactly 64 bits fit");
+        assert_eq!(push_index(0, 0, &1u32.to_be_bytes(), &q(0)), Err(LmsError::Unsupported));
+    }
 
     #[test]
     fn parameter_tables() {
