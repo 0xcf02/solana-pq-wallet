@@ -5,17 +5,20 @@
 //!
 //! cargo test -p pq-wallet --features no-entrypoint --release
 //!
-//! Invariants I1-I5 are stated in `programs/pq-wallet/src/policy.rs`.
+//! Invariants I1-I6 are stated in `programs/pq-wallet/src/policy.rs`.
 
 use pq_wallet::{
     error::VaultError,
     instructions::{execute, split_auth, transfer_token, AUTH_HEADER_LEN},
-    policy::{self, EscapeStep, ESCAPE_DELAY_SLOTS, MAX_EXPIRY_HORIZON_SLOTS, ROTATION_BIT, ROTATION_LEAF},
+    policy::{
+        self, EscapeStep, MAX_ESCAPE_DELAY_SECS, MAX_EXPIRY_HORIZON_SLOTS, MIN_ESCAPE_DELAY_SECS, ROTATION_BIT,
+        ROTATION_LEAF,
+    },
     tag,
 };
 use proptest::prelude::*;
 
-const TAGS: [u8; 8] = [
+const TAGS: [u8; 9] = [
     tag::TRANSFER_SOL,
     tag::TRANSFER_TOKEN,
     tag::EXECUTE,
@@ -24,6 +27,7 @@ const TAGS: [u8; 8] = [
     tag::REVOKE_LEAVES,
     tag::CONFIRM_ROTATION,
     tag::GUARDIAN_ESCAPE,
+    tag::SET_ESCAPE_DELAY,
 ];
 
 /// One step of the bitmask model: what the program does to `spent` when an
@@ -49,7 +53,7 @@ proptest! {
     /// and a set leaf never authorizes again.
     #[test]
     fn bits_are_monotone_and_never_reused(
-        actions in proptest::collection::vec((0usize..8, 0u32..70, any::<u64>()), 1..200),
+        actions in proptest::collection::vec((0usize..TAGS.len(), 0u32..70, any::<u64>()), 1..200),
     ) {
         let mut spent = 0u64;
         for (t, leaf, mask) in actions {
@@ -79,7 +83,7 @@ proptest! {
     /// some path to a successor tree always remains until RotateRoot runs.
     #[test]
     fn rotation_leaf_is_always_reachable(
-        actions in proptest::collection::vec((0usize..8, 0u32..64, any::<u64>()), 1..300),
+        actions in proptest::collection::vec((0usize..TAGS.len(), 0u32..64, any::<u64>()), 1..300),
     ) {
         let mut spent = 0u64;
         for (t, leaf, mask) in actions {
@@ -121,13 +125,19 @@ proptest! {
         }
     }
 
-    /// I5: expiry is mandatory off rotation and bounded by the horizon.
+    /// I5: expiry is mandatory except for ConfirmRotation and RevokeLeaves
+    /// (RotateRoot needs one since v4), and bounded by the horizon.
     #[test]
-    fn expiry_rules(t in 0usize..8, expiry in any::<u64>(), now in 0u64..u64::MAX / 2) {
+    fn expiry_rules(t in 0usize..TAGS.len(), expiry in any::<u64>(), now in 0u64..u64::MAX / 2) {
         let action_tag = TAGS[t];
         let res = policy::check_expiry(action_tag, expiry, || now);
         if expiry == 0 {
             prop_assert_eq!(res.is_ok(), policy::allows_no_expiry(action_tag));
+            prop_assert_eq!(
+                res.is_ok(),
+                action_tag == tag::CONFIRM_ROTATION || action_tag == tag::REVOKE_LEAVES,
+                "only confirmation and revocation may omit the expiry"
+            );
         } else if now > expiry {
             prop_assert_eq!(res, Err(VaultError::SignatureExpired));
         } else if expiry - now > MAX_EXPIRY_HORIZON_SLOTS {
@@ -137,21 +147,41 @@ proptest! {
         }
     }
 
-    /// The escape completes only after the full delay from its start.
+    /// I6: the escape completes only after the wallet's full opted-in delay
+    /// from its start, and never without an opt-in.
     #[test]
-    fn escape_needs_the_full_delay(start in 0u64..u64::MAX / 4, wait in 0u64..3 * ESCAPE_DELAY_SLOTS) {
-        let ready = match policy::escape_step(true, 0, start).unwrap() {
+    fn escape_needs_the_opt_in_and_the_full_delay(
+        start in 0i64..i64::MAX / 4,
+        delay in MIN_ESCAPE_DELAY_SECS..=MAX_ESCAPE_DELAY_SECS,
+        wait in 0u64..3 * MAX_ESCAPE_DELAY_SECS,
+        armed in any::<u64>(),
+    ) {
+        let ready = match policy::escape_step(true, Some(delay), 0, start).unwrap() {
             EscapeStep::Start { ready_at } => ready_at,
             EscapeStep::Complete => unreachable!(),
         };
-        prop_assert_eq!(ready, start + ESCAPE_DELAY_SLOTS);
-        let res = policy::escape_step(true, ready, start + wait);
-        if wait >= ESCAPE_DELAY_SLOTS {
+        prop_assert_eq!(ready, start as u64 + delay);
+        let now = start + wait as i64;
+        let res = policy::escape_step(true, Some(delay), ready, now);
+        if wait >= delay {
             prop_assert_eq!(res, Ok(EscapeStep::Complete));
         } else {
             prop_assert_eq!(res, Err(VaultError::EscapeNotReady));
         }
-        prop_assert_eq!(policy::escape_step(false, ready, start + wait), Err(VaultError::NoGuardian));
+        prop_assert_eq!(policy::escape_step(false, Some(delay), ready, now), Err(VaultError::NoGuardian));
+        // No opt-in (or an out-of-range delay): never, whatever the timer says.
+        prop_assert_eq!(policy::escape_step(true, None, armed, now), Err(VaultError::EscapeDisabled));
+        prop_assert_eq!(
+            policy::escape_step(true, Some(delay % MIN_ESCAPE_DELAY_SECS), armed, now),
+            Err(VaultError::EscapeDisabled)
+        );
+    }
+
+    /// I6: `SetEscapeDelay` accepts exactly 0 or `[1 day, 365 days]`.
+    #[test]
+    fn escape_delay_bounds(delay in any::<u64>()) {
+        let ok = delay == 0 || (MIN_ESCAPE_DELAY_SECS..=MAX_ESCAPE_DELAY_SECS).contains(&delay);
+        prop_assert_eq!(policy::check_escape_delay(delay).is_ok(), ok);
     }
 
     /// Untrusted parsers never panic, and accept only exact fits.

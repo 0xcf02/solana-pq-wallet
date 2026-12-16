@@ -1,18 +1,18 @@
 {
   "generator": "tests/integration/tests/squads.rs",
   "runtime": "LiteSVM 0.18.4 (Agave 4.3 SVM)",
-  "pqWalletSha256": "c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5",
+  "pqWalletSha256": "2aa5c713264a466679a684e96450e2aa713448ac8d03291185e3ad2347c35d12",
   "squadsProgram": "SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf",
   "squadsUpgradeAuthority": null,
   "squadsElfSha256WithPadding": "dec8d3e0fae58c7c8f2416e5f67c25e673f047afd6dd2bba4a47e0b29a01d34c",
   "squadsProgramDataSlot": 302582236,
   "results": [
     {"step": "squads multisig_create_v2 (3 PQ wallet members, 2-of-3, 1 h time lock)", "format": "v1", "cu": 21078, "txBytes": 532},
-    {"step": "PQ Execute -> squads vault_transaction_create (loader-v3 Upgrade)", "format": "v1", "cu": 76894, "txBytes": 1367},
-    {"step": "PQ Execute -> squads proposal_create", "format": "v1", "cu": 50450, "txBytes": 1092},
-    {"step": "PQ Execute -> squads proposal_approve", "format": "v1", "cu": 49462, "txBytes": 1048},
-    {"step": "PQ Execute -> squads vault_transaction_execute -> loader-v3 Upgrade", "format": "v1", "cu": 71308, "txBytes": 1321},
-    {"step": "squads vault_transaction_execute -> PQ SetGuardian(vault)", "format": "v1", "cu": 57991, "txBytes": 485},
-    {"step": "squads vault_transaction_execute -> PQ TransferSol (vault as guardian)", "format": "v1", "cu": 70540, "txBytes": 584}
+    {"step": "PQ Execute -> squads vault_transaction_create (loader-v3 Upgrade)", "format": "v1", "cu": 76891, "txBytes": 1367},
+    {"step": "PQ Execute -> squads proposal_create", "format": "v1", "cu": 50447, "txBytes": 1092},
+    {"step": "PQ Execute -> squads proposal_approve", "format": "v1", "cu": 49459, "txBytes": 1048},
+    {"step": "PQ Execute -> squads vault_transaction_execute -> loader-v3 Upgrade", "format": "v1", "cu": 71303, "txBytes": 1321},
+    {"step": "squads vault_transaction_execute -> PQ SetGuardian(vault)", "format": "v1", "cu": 57985, "txBytes": 485},
+    {"step": "squads vault_transaction_execute -> PQ TransferSol (vault as guardian)", "format": "v1", "cu": 70535, "txBytes": 584}
   ]
 }

@@ -38,8 +38,8 @@ pub enum VaultError {
     GuardianSignatureMissing = 14,
     /// The guardian may not be the wallet PDA, the state PDA or the program.
     InvalidGuardian = 15,
-    /// Only `RotateRoot`, `ConfirmRotation` and `RevokeLeaves` may be signed
-    /// without an expiry slot (protocol v3, SR-10).
+    /// Only `ConfirmRotation` and `RevokeLeaves` may be signed without an
+    /// expiry slot (protocol v3, SR-10; `RotateRoot` needs one since v4).
     ExpiryRequired = 16,
     /// The expiry slot is more than `MAX_EXPIRY_HORIZON_SLOTS` ahead.
     ExpiryTooFar = 17,
@@ -57,6 +57,13 @@ pub enum VaultError {
     UnsupportedStateVersion = 23,
     /// `TransferToken` lists more transfer-hook accounts than supported.
     TooManyHookAccounts = 24,
+    /// `GuardianEscape` on a wallet that did not opt in with `SetEscapeDelay`
+    /// for its current guardian (protocol v4).
+    EscapeDisabled = 25,
+    /// `SetEscapeDelay` outside `[1 day, 365 days]` (0 turns it off).
+    InvalidEscapeDelay = 26,
+    /// The escape-policy account is missing, malformed or not this wallet's.
+    InvalidEscapePolicy = 27,
 }
 
 impl From<VaultError> for ProgramError {

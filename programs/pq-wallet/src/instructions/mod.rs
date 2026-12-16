@@ -1,12 +1,12 @@
 //! Instruction handlers plus the shared post-quantum authorization step.
 //!
-//! Every PQ-authorized instruction starts with the same header (684 bytes
-//! at n = 16, 1,020 bytes at n = 24):
+//! Every PQ-authorized instruction starts with the same header
+//! (`AUTH_HEADER_LEN`: 684 bytes at n = 16, 1,404 bytes at n = 24):
 //!
 //! | Offset | Size   | Field                                     |
 //! |--------|--------|-------------------------------------------|
 //! | 0      | 4      | leaf (u32)                                |
-//! | 4      | 8      | expiry_slot (u64; 0 only for rotation and revocation) |
+//! | 4      | 8      | expiry_slot (u64; 0 only for ConfirmRotation and RevokeLeaves) |
 //! | 12     | n      | message randomizer R                      |
 //! | 12+n   | 35n/51n| WOTS+ signature                           |
 //! | ...    | 6n     | Merkle authentication path                |
@@ -19,6 +19,7 @@ pub mod guardian_escape;
 pub mod initialize;
 pub mod revoke_leaves;
 pub mod rotate_root;
+pub mod set_escape_delay;
 pub mod set_guardian;
 pub mod transfer_sol;
 pub mod transfer_token;
@@ -26,14 +27,18 @@ pub mod transfer_token;
 use crate::{
     error::VaultError,
     pda_seeds, policy,
-    state::{VaultState, DISCRIMINATOR, MIN_VERSION, NO_GUARDIAN, OFF_DISC, OFF_VERSION, STATE_LEN, VERSION},
-    tag, WALLET_SEED,
+    state::{
+        VaultState, DISCRIMINATOR, MIN_VERSION, NO_GUARDIAN, OFF_DISC, OFF_VERSION, STATE_LEN, VERSION,
+    },
+    signer_seeds, tag, WALLET_SEED,
 };
 use pinocchio::{
+    cpi::Signer,
     error::ProgramError,
-    sysvars::{clock::Clock, Sysvar},
-    AccountView, Address,
+    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    AccountView, Address, ProgramResult,
 };
+use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use pq_xmss::{
     genesis_pub_seed, message_digest, verify, Hash, TreeCtx, AUTH_PATH_BYTES, RANDOMIZER_BYTES, SIG_BYTES,
     VAULT_ID_BYTES,
@@ -126,7 +131,7 @@ pub fn wallet_address(program_id: &Address, vault_id: &[u8; VAULT_ID_BYTES], bum
 /// itself. For the current tree the leaf is marked spent before any CPI runs
 /// (checks-effects-interactions). A v2 state is relabeled v3 on its first
 /// authorized action (lazy migration, same layout). A guardian co-signature
-/// cancels a pending guardian escape.
+/// cancels a pending guardian escape (in any version).
 #[allow(clippy::too_many_arguments)]
 pub fn authorize(
     program_id: &Address,
@@ -197,6 +202,39 @@ pub fn authorize(
         st.set_version(VERSION);
     }
     Ok(Authorized { vault_id, wallet_bump, wallet })
+}
+
+/// Create the program-owned PDA `[prefix, vault id]` with `space` bytes,
+/// funded by the wallet PDA (used for the pending rotation and the escape
+/// policy). A pre-funded address (anyone can send lamports to it) is topped
+/// up, allocated and assigned instead of failing, so a griefer cannot block
+/// the instruction.
+pub fn create_owned_pda(
+    program_id: &Address,
+    account: &AccountView,
+    wallet: &AccountView,
+    ok: &Authorized,
+    prefix: &[u8],
+    bump: u8,
+    space: usize,
+) -> ProgramResult {
+    let rent = Rent::get()?.try_minimum_balance(space)?;
+    let wallet_bump = [ok.wallet_bump];
+    let wallet_seeds = signer_seeds(WALLET_SEED, &ok.vault_id, &wallet_bump);
+    let pda_bump = [bump];
+    let pda_seeds = signer_seeds(prefix, &ok.vault_id, &pda_bump);
+    let pda_signer = Signer::from(&pda_seeds);
+    if account.lamports() == 0 {
+        CreateAccount { from: wallet, to: account, lamports: rent, space: space as u64, owner: program_id }
+            .invoke_signed(&[Signer::from(&wallet_seeds), pda_signer])
+    } else {
+        let top_up = rent.saturating_sub(account.lamports());
+        if top_up > 0 {
+            Transfer { from: wallet, to: account, lamports: top_up }.invoke_signed(&[Signer::from(&wallet_seeds)])?;
+        }
+        Allocate { account, space: space as u64 }.invoke_signed(&[pda_signer.clone()])?;
+        Assign { account, owner: program_id }.invoke_signed(&[pda_signer])
+    }
 }
 
 /// Check that `wallet` is the wallet PDA derived during authorization (the

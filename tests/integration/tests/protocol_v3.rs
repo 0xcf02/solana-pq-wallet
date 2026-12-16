@@ -2,7 +2,10 @@
 //! bounded expiry (SR-10), on-chain leaf revocation (gap 9), two-phase
 //! rotation with proof of possession (SR-11), the timelocked guardian escape
 //! (gap 10), version dispatch for v2 state (SR-26) and key-management events
-//! (SR-47). Each test fails if its fix is reverted.
+//! (SR-47); and for the protocol v4 changes (v0.5.0): `RotateRoot` needs an
+//! expiry, the guardian escape is opt-in with a per-wallet delay counted in
+//! cluster seconds, and a v3 escape timer does not survive the upgrade.
+//! Each test fails if its fix is reverted.
 
 use pq_wallet_tests::*;
 use solana_keypair::Keypair;
@@ -33,9 +36,14 @@ fn expiry_is_mandatory_and_bounded_off_rotation() {
     // At the horizon exactly: accepted.
     let edge = slot(&svm) + MAX_EXPIRY_HORIZON_SLOTS;
     send(&mut svm, &payer, &[vault.transfer_sol_ix(0, edge, &dest, SMALL)]).unwrap();
-    // Rotation and revocation may still use expiry 0 (deterministic retries).
+    // Revocation (and confirmation) may still use expiry 0.
     send(&mut svm, &payer, &[vault.revoke_leaves_ix(1, 0, 1 << 2)]).unwrap();
     assert_eq!(read_state(&svm, &vault.state).spent, 0b111);
+    // Protocol v4: a rotation stage needs an expiry too.
+    let (stage, _) = vault.rotate_root_ix(63, 0);
+    assert_custom(send(&mut svm, &payer, &[stage]), err::EXPIRY_REQUIRED);
+    let (stage, _) = vault.rotate_root_ix(63, EXP);
+    send(&mut svm, &payer, &[stage]).unwrap();
 }
 
 #[test]
@@ -90,7 +98,7 @@ fn rotation_needs_proof_of_possession_of_the_new_tree() {
 
     // A client bug stages a tree nobody can sign under (SR-11).
     let bogus = [0x42u8; pq_wallet_tests::pq_xmss::N];
-    let stage = vault.stage_tree_ix(63, 0, &bogus, &next.pub_seed);
+    let stage = vault.stage_tree_ix(63, EXP, &bogus, &next.pub_seed);
     let l = send(&mut svm, &payer, &[stage]).unwrap();
     println!("rotate_root (stage): {} CU, {} bytes", l.compute_units, l.tx_bytes);
     assert_eq!(read_state(&svm, &vault.state).epoch, 0, "staging installs nothing");
@@ -99,7 +107,7 @@ fn rotation_needs_proof_of_possession_of_the_new_tree() {
     // In v2 the wallet would now be frozen. In v3 the current tree still works...
     send(&mut svm, &payer, &[vault.transfer_sol_ix(1, EXP, &dest, SOL)]).unwrap();
     // ...and a spare leaf restages the right tree, overwriting the bogus one.
-    let (restage, next) = vault.rotate_root_ix(62, 0);
+    let (restage, next) = vault.rotate_root_ix(62, EXP);
     send(&mut svm, &payer, &[restage]).unwrap();
     // The old tree cannot confirm (wrong epoch and root).
     let by_old_tree = vault.auth_header_with(&vault.keys, TAG_CONFIRM_ROTATION, 2, 0, &[&vault.keys.root(), &vault.keys.pub_seed]);
@@ -126,9 +134,9 @@ fn rotation_needs_proof_of_possession_of_the_new_tree() {
 fn staging_the_current_tree_or_a_zero_root_is_rejected() {
     let (mut svm, payer) = setup();
     let vault = init_vault(&mut svm, &payer, 5);
-    let same = vault.stage_tree_ix(63, 0, &vault.keys.root(), &vault.keys.pub_seed);
+    let same = vault.stage_tree_ix(63, EXP, &vault.keys.root(), &vault.keys.pub_seed);
     assert_custom(send(&mut svm, &payer, &[same]), err::INVALID_ROTATION);
-    let zero = vault.stage_tree_ix(63, 0, &[0u8; pq_wallet_tests::pq_xmss::N], &vault.keys.pub_seed);
+    let zero = vault.stage_tree_ix(63, EXP, &[0u8; pq_wallet_tests::pq_xmss::N], &vault.keys.pub_seed);
     assert_custom(send(&mut svm, &payer, &[zero]), err::INVALID_ROTATION);
 }
 
@@ -138,7 +146,7 @@ fn rotation_staging_needs_wallet_rent_and_survives_prefunded_pending() {
     let vault = Vault::new([6; 32]);
     send(&mut svm, &payer, &[vault.initialize_ix(&payer.pubkey())]).unwrap();
     // An empty wallet cannot fund the pending account.
-    let (stage, _) = vault.rotate_root_ix(63, 0);
+    let (stage, _) = vault.rotate_root_ix(63, EXP);
     assert!(send(&mut svm, &payer, &[stage.clone()]).is_err());
     assert_eq!(read_state(&svm, &vault.state).spent, 0);
     // A griefer pre-funds the pending address; staging still works.
@@ -150,41 +158,141 @@ fn rotation_staging_needs_wallet_rent_and_survives_prefunded_pending() {
     assert_eq!((pending.owner, pending.data.len()), (PROGRAM_ID, PENDING_LEN));
 }
 
+/// Hybrid wallet with `guardian` set (leaf 0) and, if `delay` is nonzero,
+/// opted into the escape with that delay (leaf 1, co-signed by the guardian).
+fn hybrid(svm: &mut litesvm::LiteSVM, payer: &Keypair, seed: u8, guardian: &Keypair, delay: u64) -> Vault {
+    let vault = init_vault(svm, payer, seed);
+    let g = guardian.pubkey();
+    send_with_signers(svm, payer, &[with_signer(vault.set_guardian_ix(0, EXP, g.as_array()), &g)], &[guardian]).unwrap();
+    if delay != 0 {
+        let ix = with_signer(vault.set_escape_delay_ix(1, EXP, delay), &g);
+        send_with_signers(svm, payer, &[ix], &[guardian]).unwrap();
+    }
+    vault
+}
+
 #[test]
 fn lost_guardian_escape_is_timelocked_and_cancellable() {
     let (mut svm, payer) = setup();
-    let vault = init_vault(&mut svm, &payer, 7);
-    let dest = det_keypair(7).pubkey();
     let guardian = det_keypair(8);
     let g = guardian.pubkey();
-    send_with_signers(&mut svm, &payer, &[with_signer(vault.set_guardian_ix(0, EXP, g.as_array()), &g)], &[&guardian])
-        .unwrap();
-    assert_custom(send(&mut svm, &payer, &[vault.transfer_sol_ix(1, EXP, &dest, 1)]), err::GUARDIAN_SIGNATURE_MISSING);
+    let delay = 3 * MIN_ESCAPE_DELAY_SECS;
+    let vault = hybrid(&mut svm, &payer, 7, &guardian, delay);
+    let dest = det_keypair(7).pubkey();
+    assert_custom(send(&mut svm, &payer, &[vault.transfer_sol_ix(2, EXP, &dest, 1)]), err::GUARDIAN_SIGNATURE_MISSING);
 
-    // The guardian is lost. PQ alone starts the escape.
-    let start = slot(&svm);
-    let l = send(&mut svm, &payer, &[vault.guardian_escape_ix(1, EXP, &g)]).unwrap();
+    // The guardian is lost. PQ alone starts the escape: ready `delay` seconds
+    // later on the cluster clock.
+    let start = unix_time(&svm);
+    let l = send(&mut svm, &payer, &[vault.guardian_escape_ix(2, EXP, &g)]).unwrap();
     println!("guardian_escape: {} CU, {} bytes", l.compute_units, l.tx_bytes);
-    assert_eq!(read_state(&svm, &vault.state).escape_after, start + ESCAPE_DELAY_SLOTS);
-    // Too early: rejected before the signature is checked, no leaf burned.
-    let early_exp = slot(&svm) + 1_000;
-    assert_custom(send(&mut svm, &payer, &[vault.guardian_escape_ix(20, early_exp, &g)]), err::ESCAPE_NOT_READY);
-    assert_eq!(read_state(&svm, &vault.state).spent, 0b11);
+    assert_eq!(read_state(&svm, &vault.state).escape_after, start as u64 + delay);
+    // Slots alone do not complete it (v3 counted slots; v4 counts seconds).
+    svm.warp_to_slot(slot(&svm) + 1_512_000);
+    let e = exp_in(&svm, 1_000);
+    assert_custom(send(&mut svm, &payer, &[vault.guardian_escape_ix(20, e, &g)]), err::ESCAPE_NOT_READY);
+    // One second early: rejected before the signature is checked, no leaf burned.
+    set_unix_time(&mut svm, start + delay as i64 - 1);
+    let e = exp_in(&svm, 1_000);
+    assert_custom(send(&mut svm, &payer, &[vault.guardian_escape_ix(20, e, &g)]), err::ESCAPE_NOT_READY);
+    assert_eq!(read_state(&svm, &vault.state).spent, 0b111);
 
     // A guardian co-signed action cancels the timer (guardian still alive).
-    send_with_signers(&mut svm, &payer, &[with_signer(vault.transfer_sol_ix(2, EXP, &dest, SMALL), &g)], &[&guardian])
+    let exp = exp_in(&svm, 1_000);
+    send_with_signers(&mut svm, &payer, &[with_signer(vault.transfer_sol_ix(3, exp, &dest, SMALL), &g)], &[&guardian])
         .unwrap();
     assert_eq!(read_state(&svm, &vault.state).escape_after, 0);
 
     // Start again, wait out the delay, complete.
-    send(&mut svm, &payer, &[vault.guardian_escape_ix(3, EXP, &g)]).unwrap();
-    svm.warp_to_slot(slot(&svm) + ESCAPE_DELAY_SLOTS);
-    let exp = slot(&svm) + 1_000;
     send(&mut svm, &payer, &[vault.guardian_escape_ix(4, exp, &g)]).unwrap();
+    let t = unix_time(&svm) + delay as i64;
+    set_unix_time(&mut svm, t);
+    send(&mut svm, &payer, &[vault.guardian_escape_ix(5, exp, &g)]).unwrap();
     let st = read_state(&svm, &vault.state);
     assert_eq!((st.guardian, st.escape_after), ([0u8; 32], 0));
     // PQ alone controls the wallet again.
-    send(&mut svm, &payer, &[vault.transfer_sol_ix(5, exp, &dest, SMALL)]).unwrap();
+    send(&mut svm, &payer, &[vault.transfer_sol_ix(6, exp, &dest, SMALL)]).unwrap();
+}
+
+#[test]
+fn escape_is_off_unless_owner_and_guardian_opt_in() {
+    let (mut svm, payer) = setup();
+    let guardian = det_keypair(30);
+    let g = guardian.pubkey();
+    let vault = hybrid(&mut svm, &payer, 30, &guardian, 0);
+    // v3 let the PQ key alone start an escape on every hybrid wallet. v4: off.
+    assert_custom(send(&mut svm, &payer, &[vault.guardian_escape_ix(1, EXP, &g)]), err::ESCAPE_DISABLED);
+    assert_eq!(read_state(&svm, &vault.state).spent, 0b1, "a refused escape burns no leaf");
+    // The PQ key alone cannot opt in: the guardian must co-sign.
+    assert_custom(
+        send(&mut svm, &payer, &[vault.set_escape_delay_ix(1, EXP, MIN_ESCAPE_DELAY_SECS)]),
+        err::GUARDIAN_SIGNATURE_MISSING,
+    );
+    // Delays outside [1 day, 365 days] are refused.
+    for bad in [1, MIN_ESCAPE_DELAY_SECS - 1, MAX_ESCAPE_DELAY_SECS + 1] {
+        let ix = with_signer(vault.set_escape_delay_ix(1, EXP, bad), &g);
+        assert_custom(send_with_signers(&mut svm, &payer, &[ix], &[&guardian]), err::INVALID_ESCAPE_DELAY);
+    }
+    // Opt in; the policy account is paid by the wallet and records the guardian.
+    let wallet_before = svm.get_balance(&vault.wallet).unwrap();
+    let ix = with_signer(vault.set_escape_delay_ix(1, EXP, MIN_ESCAPE_DELAY_SECS), &g);
+    let l = send_with_signers(&mut svm, &payer, &[ix], &[&guardian]).unwrap();
+    println!("set_escape_delay: {} CU, {} bytes", l.compute_units, l.tx_bytes);
+    let policy = svm.get_account(&vault.escape).unwrap();
+    assert_eq!((policy.owner, policy.data.len()), (PROGRAM_ID, ESCAPE_POLICY_LEN));
+    assert_eq!(u64::from_le_bytes(policy.data[8..16].try_into().unwrap()), MIN_ESCAPE_DELAY_SECS);
+    assert_eq!(&policy.data[16..48], g.as_array());
+    assert_eq!(svm.get_balance(&vault.wallet).unwrap(), wallet_before - policy.lamports);
+    send(&mut svm, &payer, &[vault.guardian_escape_ix(2, EXP, &g)]).unwrap();
+    // Turning it off (owner + guardian) cancels the timer and refunds the rent.
+    let ix = with_signer(vault.set_escape_delay_ix(3, EXP, 0), &g);
+    send_with_signers(&mut svm, &payer, &[ix], &[&guardian]).unwrap();
+    assert!(svm.get_account(&vault.escape).map_or(true, |a| a.lamports == 0));
+    assert_eq!(svm.get_balance(&vault.wallet).unwrap(), wallet_before);
+    assert_eq!(read_state(&svm, &vault.state).escape_after, 0);
+    set_unix_time(&mut svm, BASE_UNIX + 2 * MIN_ESCAPE_DELAY_SECS as i64);
+    assert_custom(send(&mut svm, &payer, &[vault.guardian_escape_ix(4, EXP, &g)]), err::ESCAPE_DISABLED);
+}
+
+#[test]
+fn escape_opt_in_is_bound_to_the_guardian_it_was_made_with() {
+    let (mut svm, payer) = setup();
+    let old = det_keypair(31);
+    let new = det_keypair(32);
+    let vault = hybrid(&mut svm, &payer, 31, &old, MIN_ESCAPE_DELAY_SECS);
+    // Owner and old guardian move to a new guardian.
+    let ix = with_signer(with_signer(vault.set_guardian_ix(2, EXP, new.pubkey().as_array()), &old.pubkey()), &new.pubkey());
+    send_with_signers(&mut svm, &payer, &[ix], &[&old, &new]).unwrap();
+    // The new guardian never opted in: the old policy does not apply to it.
+    assert_custom(send(&mut svm, &payer, &[vault.guardian_escape_ix(3, EXP, &new.pubkey())]), err::ESCAPE_DISABLED);
+    // Another wallet's policy account is refused, not ignored.
+    let other = hybrid(&mut svm, &payer, 33, &new, MIN_ESCAPE_DELAY_SECS);
+    let mut ix = vault.guardian_escape_ix(3, EXP, &new.pubkey());
+    ix.accounts[1].pubkey = other.escape;
+    assert_custom(send(&mut svm, &payer, &[ix]), err::INVALID_ESCAPE_POLICY);
+    // Once the new guardian opts in, the escape works for it.
+    let ix = with_signer(vault.set_escape_delay_ix(3, EXP, MIN_ESCAPE_DELAY_SECS), &new.pubkey());
+    send_with_signers(&mut svm, &payer, &[ix], &[&new]).unwrap();
+    send(&mut svm, &payer, &[vault.guardian_escape_ix(4, EXP, &new.pubkey())]).unwrap();
+}
+
+#[test]
+fn a_v3_escape_timer_does_not_survive_the_upgrade() {
+    let (mut svm, payer) = setup();
+    let guardian = det_keypair(34);
+    let g = guardian.pubkey();
+    let vault = hybrid(&mut svm, &payer, 34, &guardian, MIN_ESCAPE_DELAY_SECS);
+    // A v3 program left a running timer measured in slots (here: long past,
+    // which as a unix timestamp would mean "ready").
+    let mut acc = svm.get_account(&vault.state).unwrap();
+    acc.data[1] = 3;
+    acc.data[120..128].copy_from_slice(&BASE_SLOT.to_le_bytes());
+    svm.set_account(vault.state, acc).unwrap();
+    // v4 ignores it: the call starts a fresh timer instead of completing.
+    send(&mut svm, &payer, &[vault.guardian_escape_ix(2, EXP, &g)]).unwrap();
+    let st = read_state(&svm, &vault.state);
+    assert_eq!(st.guardian, *g.as_array(), "the guardian was not removed");
+    assert_eq!((st.version, st.escape_after), (STATE_VERSION, BASE_UNIX as u64 + MIN_ESCAPE_DELAY_SECS));
 }
 
 #[test]
@@ -193,9 +301,12 @@ fn escape_requires_a_guardian_and_the_pq_signature() {
     let vault = init_vault(&mut svm, &payer, 9);
     let g = det_keypair(10).pubkey();
     assert_custom(send(&mut svm, &payer, &[vault.guardian_escape_ix(0, EXP, &g)]), err::NO_GUARDIAN);
+    assert_custom(send(&mut svm, &payer, &[vault.set_escape_delay_ix(0, EXP, MIN_ESCAPE_DELAY_SECS)]), err::NO_GUARDIAN);
     let guardian = det_keypair(10);
     send_with_signers(&mut svm, &payer, &[with_signer(vault.set_guardian_ix(0, EXP, g.as_array()), &g)], &[&guardian])
         .unwrap();
+    let ix = with_signer(vault.set_escape_delay_ix(2, EXP, MIN_ESCAPE_DELAY_SECS), &g);
+    send_with_signers(&mut svm, &payer, &[ix], &[&guardian]).unwrap();
     // A forged PQ signature cannot start an escape.
     let mut forged = vault.guardian_escape_ix(1, EXP, &g);
     forged.data[40] ^= 1;
@@ -206,7 +317,7 @@ fn escape_requires_a_guardian_and_the_pq_signature() {
 }
 
 #[test]
-fn v2_state_is_read_and_relabeled_v3() {
+fn v2_state_is_read_and_relabeled_v4() {
     let (mut svm, payer) = setup();
     let vault = init_vault(&mut svm, &payer, 12);
     let dest = det_keypair(12).pubkey();
@@ -216,11 +327,11 @@ fn v2_state_is_read_and_relabeled_v3() {
     svm.set_account(vault.state, acc.clone()).unwrap();
     assert_eq!(read_state(&svm, &vault.state).version, 2);
     send(&mut svm, &payer, &[vault.transfer_sol_ix(0, EXP, &dest, SOL)]).unwrap();
-    assert_eq!(read_state(&svm, &vault.state).version, 3, "lazy migration on first action");
+    assert_eq!(read_state(&svm, &vault.state).version, STATE_VERSION, "lazy migration on first action");
 
     // Protocol v1 state (incompatible tree hashing) and unknown future
     // versions are refused with a specific error, not misread.
-    for v in [1u8, 4, 0xff] {
+    for v in [1u8, 5, 0xff] {
         let mut a = acc.clone();
         a.data[1] = v;
         svm.set_account(vault.state, a).unwrap();
@@ -235,7 +346,7 @@ fn v2_state_is_read_and_relabeled_v3() {
 fn key_management_transitions_emit_events() {
     let (mut svm, payer) = setup();
     let vault = init_vault(&mut svm, &payer, 13);
-    let (stage, _) = vault.rotate_root_ix(63, 0);
+    let (stage, _) = vault.rotate_root_ix(63, EXP);
     let (_, meta) = send_meta(&mut svm, &payer, &[stage], &[]).unwrap();
     assert!(meta.logs.iter().any(|l| l.starts_with("Program data: ")), "sol_log_data event: {:#?}", meta.logs);
     let (_, meta) = send_meta(&mut svm, &payer, &[vault.revoke_leaves_ix(0, EXP, 1 << 9)], &[]).unwrap();
@@ -261,4 +372,64 @@ fn execute_accepts_sixteen_accounts_and_rejects_seventeen() {
     accounts.push(AccountMeta::new_readonly(det_keypair(200).pubkey(), false));
     let inner = Instruction { program_id: SYSTEM_PROGRAM, accounts, data };
     assert_custom_v1(send_v1(&mut svm, &payer, &[vault.execute_ix(1, EXP, &inner)], &[]), err::TOO_MANY_ACCOUNTS);
+}
+
+/// Item 8 of the second review: what a third party can do with a rotation
+/// signature that was published but never landed. A stage is landable until
+/// its expiry (protocol v4; before v4, a stage on leaf 63 had no expiry and
+/// that leaf cannot be revoked, so it stayed landable for the whole epoch),
+/// and while it is landable it overwrites the pending rotation: the last stage
+/// to land wins. It cannot install anything: only a confirmation signed by the
+/// staged tree does. A published confirmation can only complete the exact
+/// rotation it was signed for.
+#[test]
+fn a_stale_stage_can_overwrite_a_pending_rotation_only_until_it_expires() {
+    let (mut svm, payer) = setup();
+    let mut vault = init_vault(&mut svm, &payer, 40);
+    let next = pq_wallet_tests::pq_xmss::signer::XmssKeypair::from_master_seed(&vault.master, 1, PROGRAM_ID.as_array());
+    // A buggy client signs a stage of a wrong tree on leaf 63 with a short
+    // expiry; the transaction is dropped, but the bytes are public.
+    let bogus = [0x42u8; pq_wallet_tests::pq_xmss::N];
+    let short = exp_in(&svm, 150);
+    let leaked = vault.stage_tree_ix(63, short, &bogus, &next.pub_seed);
+    // The owner stages the right tree from a spare leaf.
+    let (good, next) = vault.rotate_root_ix(62, EXP);
+    send(&mut svm, &payer, &[good.clone()]).unwrap();
+    // Inside its expiry, anyone can land the leaked stage: it overwrites the
+    // pending tree (this is the exposure, documented in the whitepaper), so
+    // the owner's confirmation now fails and nothing was installed.
+    send(&mut svm, &payer, &[leaked.clone()]).unwrap();
+    assert_custom(send(&mut svm, &payer, &[vault.confirm_rotation_ix(&next, 0, 0)]), err::INVALID_SIGNATURE);
+    assert_eq!(read_state(&svm, &vault.state).epoch, 0);
+    // The leaked stage burned leaf 63 when it landed: it cannot land twice.
+    assert_custom(send(&mut svm, &payer, &[leaked]), err::LEAF_ALREADY_SPENT);
+    // The owner restages from the other spare leaf and confirms.
+    let (again, next) = vault.rotate_root_ix(61, EXP);
+    send(&mut svm, &payer, &[again]).unwrap();
+    // A second leaked stage (leaf 60) is landable only until its expiry.
+    let leaked2 = vault.stage_tree_ix(60, exp_in(&svm, 150), &bogus, &next.pub_seed);
+    svm.warp_to_slot(slot(&svm) + 151);
+    assert_custom(send(&mut svm, &payer, &[leaked2.clone()]), err::SIGNATURE_EXPIRED);
+    // A confirmation of the right tree, published but not landed, can only
+    // complete this very rotation.
+    let confirm = vault.confirm_rotation_ix(&next, 0, 0);
+    send(&mut svm, &payer, &[confirm.clone()]).unwrap();
+    vault.keys = next;
+    assert_eq!(read_state(&svm, &vault.state).epoch, 1);
+    // After the rotation every stage and confirmation of epoch 0 is dead.
+    assert_custom(send(&mut svm, &payer, &[confirm]), err::INVALID_PENDING_ROTATION);
+    assert_custom(send(&mut svm, &payer, &[good]), err::INVALID_SIGNATURE);
+}
+
+/// Item 8: a stage with expiry 0 (accepted by protocol v3) is refused, so a
+/// leaked stage can never stay landable for a whole epoch.
+#[test]
+fn a_rotation_stage_without_expiry_is_refused() {
+    let (mut svm, payer) = setup();
+    let vault = init_vault(&mut svm, &payer, 41);
+    for leaf in [63u32, 62, 0] {
+        let (stage, _) = vault.rotate_root_ix(leaf, 0);
+        assert_custom(send(&mut svm, &payer, &[stage]), err::EXPIRY_REQUIRED);
+    }
+    assert_eq!(read_state(&svm, &vault.state).spent, 0);
 }

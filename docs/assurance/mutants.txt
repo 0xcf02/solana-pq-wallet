@@ -1,12 +1,22 @@
-Mutation check, scripts/mutation-check.sh, 2026-12-15, commit e11e7e2 + Phase 2 tests.
+Mutation check, scripts/mutation-check.sh, 2026-12-16, protocol v4 (release/v0.5.0).
 Toolchain: cargo-build-sbf 3.1.12 (platform-tools v1.58, --arch v3), rustc 1.97.1, LiteSVM 0.18.4.
-Each mutant reverts one protocol v3 protection; KILLED = at least one test failed (named).
+Each mutant reverts one protocol v3 or v4 protection; KILLED = at least one test failed (named).
+Suites: protocol_v3, transfer_hook, vault, hybrid_governance, bitmask_model, escape_model.
 
-KILLED    SR-10 expiry 0 allowed for every action  (expiry_is_mandatory_and_bounded_off_rotation)
-KILLED    revocation may set the rotation leaf  (revocation_cannot_reach_the_rotation_leaf)
-KILLED    SR-11 confirm authenticated by the current tree (no proof of possession)  (revocation_cannot_reach_the_rotation_leaf,rotation_needs_proof_of_possession_of_the_new_tree)
-KILLED    guardian co-signature does not cancel an escape  (lost_guardian_escape_is_timelocked_and_cancellable)
-KILLED    SR-26 v2 state rejected (no version dispatch)  (v2_state_is_read_and_relabeled_v3)
+KILLED    SR-10 expiry 0 allowed for every action  (program_matches_the_bitmask_model)
+KILLED    v4 RotateRoot may omit the expiry again (stale stage landable all epoch)  (program_matches_the_bitmask_model)
+KILLED    revocation may set the rotation leaf  (program_matches_the_bitmask_model)
+KILLED    SR-11 confirm authenticated by the current tree (no proof of possession)  (program_matches_the_bitmask_model)
+KILLED    guardian co-signature does not cancel an escape  (program_matches_the_escape_model)
+KILLED    v4 escape without an opt-in (v3 behavior)  (program_matches_the_escape_model)
+KILLED    v4 opt-in not bound to the guardian it was made with  (program_matches_the_escape_model)
+KILLED    v4 escape-policy address not checked  (escape_opt_in_is_bound_to_the_guardian_it_was_made_with)
+KILLED    v4 escape delay bounds not checked  (program_matches_the_escape_model)
+KILLED    v4 escape policy settable without a guardian  (escape_requires_a_guardian_and_the_pq_signature)
+KILLED    v4 escape timer counted in slots instead of seconds  (program_matches_the_escape_model)
+KILLED    v4 a v3 slot timer is read as a timestamp  (a_v3_escape_timer_does_not_survive_the_upgrade)
+KILLED    SR-26 v2 state rejected (no version dispatch)  (v2_state_is_read_and_relabeled_v4)
 KILLED    transfer-hook accounts not signed  (transfer_token_forwards_signed_hook_accounts)
 
-Program restored afterwards: c6f4c2d5758b89e3cc2c6417985ad4ca27be08d34f055d4270047ea4a2688af5  target/deploy/pq_wallet.so
+Program restored afterwards: 2aa5c713264a466679a684e96450e2aa713448ac8d03291185e3ad2347c35d12  target/deploy/pq_wallet.so
+Not listed: dropping the clear of a v3 slot timer on relabel is an equivalent mutant (every path either needs the guardian, which clears the timer, or overwrites it), so that code was removed instead.

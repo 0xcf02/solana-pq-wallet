@@ -12,8 +12,14 @@
 //!   it, so every tree keeps a path to a successor tree.
 //! * I4. Rotation (`ConfirmRotation`) is the only reset of the bitmask, and
 //!   the new bitmask has exactly the confirming leaf set.
-//! * I5. Every non-rotation action carries a nonzero expiry no further than
-//!   `MAX_EXPIRY_HORIZON_SLOTS` ahead of the slot it lands in.
+//! * I5. Every action except `ConfirmRotation` and `RevokeLeaves` carries a
+//!   nonzero expiry no further than `MAX_EXPIRY_HORIZON_SLOTS` ahead of the
+//!   slot it lands in (protocol v4 adds `RotateRoot` to the actions that
+//!   need one).
+//! * I6. A guardian escape is possible only on a wallet whose owner and
+//!   guardian opted in with `SetEscapeDelay` for the current guardian, and it
+//!   completes no earlier than that delay, in seconds of the cluster clock,
+//!   after it started.
 
 use crate::{error::VaultError, tag};
 use pq_xmss::LEAVES;
@@ -28,16 +34,25 @@ pub const ROTATION_BIT: u64 = 1u64 << ROTATION_LEAF;
 /// longer stay valid forever.
 pub const MAX_EXPIRY_HORIZON_SLOTS: u64 = 1_512_000;
 
-/// Delay between starting and completing a guardian escape, in slots
-/// (7 days at 400 ms per slot).
-pub const ESCAPE_DELAY_SLOTS: u64 = 1_512_000;
+/// Shortest guardian-escape delay a wallet may opt into, in seconds (1 day).
+/// Shorter delays leave a guardian no realistic time to notice and cancel.
+pub const MIN_ESCAPE_DELAY_SECS: u64 = 86_400;
+/// Longest guardian-escape delay, in seconds (365 days).
+pub const MAX_ESCAPE_DELAY_SECS: u64 = 31_536_000;
 
-/// Actions that may be signed without an expiry. All three are
-/// deterministic and safe to land late: a rotation stage or confirmation,
-/// and a revocation, only ever reduce what the key material can do.
+/// Actions that may be signed without an expiry (protocol v4).
+///
+/// * `RevokeLeaves` only removes capability: landing it late burns leaves.
+/// * `ConfirmRotation` can only install the tree that is staged right now,
+///   over the current root it names, under the next epoch. Once it or any
+///   other confirmation lands, it can never verify again.
+///
+/// `RotateRoot` needs an expiry since v4. Its signature, usually on leaf 63
+/// (which cannot be revoked), overwrites a pending rotation whenever it lands
+/// in the same epoch, so a stage that never landed must stop being landable.
 #[inline(always)]
 pub const fn allows_no_expiry(action_tag: u8) -> bool {
-    matches!(action_tag, tag::ROTATE_ROOT | tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)
+    matches!(action_tag, tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)
 }
 
 /// Leaf range and the rotation reserve (I3).
@@ -105,25 +120,49 @@ pub const fn confirmed_bitmask(leaf: u32) -> u64 {
     1u64 << leaf
 }
 
+/// Validate an escape delay for `SetEscapeDelay` (I6): 0 turns the escape
+/// off; anything else must lie in `[MIN_ESCAPE_DELAY_SECS, MAX_ESCAPE_DELAY_SECS]`.
+#[inline(always)]
+pub fn check_escape_delay(delay_secs: u64) -> Result<(), VaultError> {
+    if delay_secs == 0 || (MIN_ESCAPE_DELAY_SECS..=MAX_ESCAPE_DELAY_SECS).contains(&delay_secs) {
+        Ok(())
+    } else {
+        Err(VaultError::InvalidEscapeDelay)
+    }
+}
+
 /// What a `GuardianEscape` instruction does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeStep {
-    /// Start the timer: the escape completes at this slot or later.
+    /// Start the timer: the escape completes at this unix time or later.
     Start { ready_at: u64 },
     /// The delay has passed: remove the guardian.
     Complete,
 }
 
-/// Guardian escape hatch: a PQ-only signature starts a timer, a second one
-/// after `ESCAPE_DELAY_SLOTS` removes the guardian. Any action co-signed by
-/// the guardian in the meantime cancels the timer.
+/// Guardian escape hatch (I6). `delay_secs` is the wallet's opted-in delay
+/// (`None`: no valid opt-in for the current guardian). A PQ-only signature
+/// starts a timer, a second one after the delay removes the guardian. Any
+/// action co-signed by the guardian in the meantime cancels the timer.
+/// `now` is the cluster's unix timestamp in seconds; a negative clock is
+/// refused rather than wrapped.
 #[inline(always)]
-pub fn escape_step(guardian_set: bool, escape_after: u64, now: u64) -> Result<EscapeStep, VaultError> {
+pub fn escape_step(
+    guardian_set: bool,
+    delay_secs: Option<u64>,
+    escape_after: u64,
+    now: i64,
+) -> Result<EscapeStep, VaultError> {
     if !guardian_set {
         return Err(VaultError::NoGuardian);
     }
+    let delay = match delay_secs {
+        Some(d) if (MIN_ESCAPE_DELAY_SECS..=MAX_ESCAPE_DELAY_SECS).contains(&d) => d,
+        _ => return Err(VaultError::EscapeDisabled),
+    };
+    let now = u64::try_from(now).map_err(|_| VaultError::EscapeNotReady)?;
     if escape_after == 0 {
-        let ready_at = now.checked_add(ESCAPE_DELAY_SLOTS).ok_or(VaultError::InvalidInstruction)?;
+        let ready_at = now.checked_add(delay).ok_or(VaultError::InvalidInstruction)?;
         return Ok(EscapeStep::Start { ready_at });
     }
     if now >= escape_after {
@@ -140,7 +179,8 @@ mod tests {
     #[test]
     fn expiry_rules() {
         assert_eq!(check_expiry(tag::TRANSFER_SOL, 0, || 5), Err(VaultError::ExpiryRequired));
-        assert_eq!(check_expiry(tag::ROTATE_ROOT, 0, || unreachable!()), Ok(()));
+        assert_eq!(check_expiry(tag::ROTATE_ROOT, 0, || 5), Err(VaultError::ExpiryRequired));
+        assert_eq!(check_expiry(tag::SET_ESCAPE_DELAY, 0, || 5), Err(VaultError::ExpiryRequired));
         assert_eq!(check_expiry(tag::CONFIRM_ROTATION, 0, || unreachable!()), Ok(()));
         assert_eq!(check_expiry(tag::REVOKE_LEAVES, 0, || unreachable!()), Ok(()));
         assert_eq!(check_expiry(tag::TRANSFER_SOL, 10, || 11), Err(VaultError::SignatureExpired));
@@ -163,9 +203,22 @@ mod tests {
 
     #[test]
     fn escape_timer() {
-        assert_eq!(escape_step(false, 0, 1), Err(VaultError::NoGuardian));
-        assert_eq!(escape_step(true, 0, 100), Ok(EscapeStep::Start { ready_at: 100 + ESCAPE_DELAY_SLOTS }));
-        assert_eq!(escape_step(true, 500, 499), Err(VaultError::EscapeNotReady));
-        assert_eq!(escape_step(true, 500, 500), Ok(EscapeStep::Complete));
+        const D: Option<u64> = Some(MIN_ESCAPE_DELAY_SECS);
+        assert_eq!(escape_step(false, D, 0, 1), Err(VaultError::NoGuardian));
+        assert_eq!(escape_step(true, None, 0, 1), Err(VaultError::EscapeDisabled));
+        assert_eq!(escape_step(true, Some(60), 0, 1), Err(VaultError::EscapeDisabled));
+        assert_eq!(escape_step(true, D, 0, 100), Ok(EscapeStep::Start { ready_at: 100 + MIN_ESCAPE_DELAY_SECS }));
+        assert_eq!(escape_step(true, D, 500, 499), Err(VaultError::EscapeNotReady));
+        assert_eq!(escape_step(true, D, 500, 500), Ok(EscapeStep::Complete));
+        assert_eq!(escape_step(true, D, 0, -1), Err(VaultError::EscapeNotReady));
+    }
+
+    #[test]
+    fn escape_delay_bounds() {
+        assert_eq!(check_escape_delay(0), Ok(()));
+        assert_eq!(check_escape_delay(MIN_ESCAPE_DELAY_SECS - 1), Err(VaultError::InvalidEscapeDelay));
+        assert_eq!(check_escape_delay(MIN_ESCAPE_DELAY_SECS), Ok(()));
+        assert_eq!(check_escape_delay(MAX_ESCAPE_DELAY_SECS), Ok(()));
+        assert_eq!(check_escape_delay(MAX_ESCAPE_DELAY_SECS + 1), Err(VaultError::InvalidEscapeDelay));
     }
 }

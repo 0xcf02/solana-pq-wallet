@@ -1,4 +1,4 @@
-//! # Solana PQ Wallet (protocol v3)
+//! # Solana PQ Wallet (protocol v4)
 //!
 //! A persistent post-quantum smart wallet. Funds live in a system-owned
 //! "wallet" PDA whose address never changes. Every outgoing action (SOL
@@ -13,6 +13,8 @@
 //!   token accounts and signs every CPI.
 //! * `pending` = PDA(["pq-pending", vault_id]), program-owned, exists only
 //!   between `RotateRoot` and `ConfirmRotation`.
+//! * `escape`  = PDA(["pq-escape",  vault_id]), program-owned, exists only
+//!   while the owner and the guardian have opted into `GuardianEscape`.
 //!
 //! `vault_id = root_0 || pub_seed_0` (the first tree). After a rotation the
 //! tree changes but `vault_id`, and therefore every address, stays the same.
@@ -28,7 +30,11 @@
 //! * `5` SetGuardian      (PQ-authorized enable / change / disable hybrid mode)
 //! * `6` RevokeLeaves     (PQ-authorized: burn leaves whose signatures leaked)
 //! * `7` ConfirmRotation  (signed by a leaf of the staged tree: proof of possession)
-//! * `8` GuardianEscape   (PQ-only, timelocked removal of a lost guardian)
+//! * `8` GuardianEscape   (PQ-only, timelocked removal of a lost guardian;
+//!                         opt-in since v4)
+//! * `9` SetEscapeDelay   (PQ-authorized and guardian co-signed: opt into the
+//!                         escape with a per-wallet delay, change it, or turn
+//!                         it off; protocol v4)
 
 // `no_std` on chain. Host builds (property tests, fuzzing) use std so the
 // crate links without a panic handler; use them with `--features no-entrypoint`.
@@ -60,6 +66,8 @@ pub const STATE_SEED: &[u8] = b"pq-state";
 pub const WALLET_SEED: &[u8] = b"pq-wallet";
 /// Seed prefix of the program-owned pending-rotation PDA.
 pub const PENDING_SEED: &[u8] = b"pq-pending";
+/// Seed prefix of the program-owned escape-policy PDA (protocol v4).
+pub const ESCAPE_SEED: &[u8] = b"pq-escape";
 
 pub mod tag {
     pub const INITIALIZE: u8 = 0;
@@ -71,6 +79,7 @@ pub mod tag {
     pub const REVOKE_LEAVES: u8 = 6;
     pub const CONFIRM_ROTATION: u8 = 7;
     pub const GUARDIAN_ESCAPE: u8 = 8;
+    pub const SET_ESCAPE_DELAY: u8 = 9;
 }
 
 /// Number of PDA seeds a vault id occupies.
@@ -152,6 +161,7 @@ pub fn process_instruction(
         tag::REVOKE_LEAVES => instructions::revoke_leaves::process(program_id, accounts, rest),
         tag::CONFIRM_ROTATION => instructions::confirm_rotation::process(program_id, accounts, rest),
         tag::GUARDIAN_ESCAPE => instructions::guardian_escape::process(program_id, accounts, rest),
+        tag::SET_ESCAPE_DELAY => instructions::set_escape_delay::process(program_id, accounts, rest),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }

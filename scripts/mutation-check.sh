@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mutation check: revert one protocol v3 protection at a time, rebuild the
+# Mutation check: revert one protocol v3 or v4 protection at a time, rebuild the
 # program and check that the integration suite fails (the mutant is
 # "killed"). Every mutant must be KILLED. Output: docs/assurance/mutants.txt.
 set -u
@@ -20,7 +20,7 @@ open(p, "w").write(s.replace(a, b))
 PY
   if [ $? -ne 0 ]; then echo "NOT-APPLIED $name"; cp "$BAK" "$file"; return; fi
   cargo build-sbf --manifest-path programs/pq-wallet/Cargo.toml --tools-version v1.58 --arch v3 --sbf-out-dir target/deploy >/dev/null 2>&1
-  if cargo +"$TOOLCHAIN" test -p pq-wallet-tests --release --test protocol_v3 --test transfer_hook --test vault --test hybrid_governance >"$LOG" 2>&1; then
+  if cargo +"$TOOLCHAIN" test -p pq-wallet-tests --release --test protocol_v3 --test transfer_hook --test vault --test hybrid_governance --test bitmask_model --test escape_model >"$LOG" 2>&1; then
     echo "SURVIVED  $name"
   else
     echo "KILLED    $name  ($(grep -E '^test .* FAILED$' "$LOG" | head -3 | sed 's/^test //; s/ \.\.\. FAILED//' | paste -sd, -))"
@@ -28,13 +28,29 @@ PY
   cp "$BAK" "$file"
 }
 run "SR-10 expiry 0 allowed for every action" $P/policy.rs \
-  'matches!(action_tag, tag::ROTATE_ROOT | tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)' 'true'
+  'matches!(action_tag, tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)' 'true'
+run "v4 RotateRoot may omit the expiry again (stale stage landable all epoch)" $P/policy.rs \
+  'matches!(action_tag, tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)' 'matches!(action_tag, tag::ROTATE_ROOT | tag::CONFIRM_ROTATION | tag::REVOKE_LEAVES)'
 run "revocation may set the rotation leaf" $P/policy.rs \
   'if mask == 0 || mask & ROTATION_BIT != 0 {' 'if mask == 0 {'
 run "SR-11 confirm authenticated by the current tree (no proof of possession)" $P/instructions/confirm_rotation.rs \
   'tag::CONFIRM_ROTATION, &auth, &body, tree)?;' 'tag::CONFIRM_ROTATION, &auth, &body, Tree::Current)?; let _ = tree;'
 run "guardian co-signature does not cancel an escape" $P/instructions/mod.rs \
-  '            st.set_escape_after(0);' '            let _ = 0;'
+  '        if st.escape_after() != 0 {' '        if false {'
+run "v4 escape without an opt-in (v3 behavior)" $P/instructions/guardian_escape.rs \
+  '        return Ok(None);' '        return Ok(Some(86_400));'
+run "v4 opt-in not bound to the guardian it was made with" $P/instructions/guardian_escape.rs \
+  'Ok((&policy.guardian == guardian).then_some(policy.delay_secs))' 'Ok(Some(policy.delay_secs))'
+run "v4 escape-policy address not checked" $P/instructions/guardian_escape.rs \
+  '    if escape.address() != &expected {' '    if escape.address() != &expected && false {'
+run "v4 escape delay bounds not checked" $P/instructions/set_escape_delay.rs \
+  '    policy::check_escape_delay(delay_secs)?;' '    let _ = policy::check_escape_delay;'
+run "v4 escape policy settable without a guardian" $P/instructions/set_escape_delay.rs \
+  '    if guardian == NO_GUARDIAN {' '    if false {'
+run "v4 escape timer counted in slots instead of seconds" $P/instructions/guardian_escape.rs \
+  'let now = Clock::get()?.unix_timestamp;' 'let now = Clock::get()?.slot as i64;'
+run "v4 a v3 slot timer is read as a timestamp" $P/state.rs \
+  '        if self.version() < ESCAPE_TIMESTAMP_VERSION {' '        if false {'
 run "SR-26 v2 state rejected (no version dispatch)" $P/state.rs \
   'pub const MIN_VERSION: u8 = 2;' 'pub const MIN_VERSION: u8 = 3;'
 run "transfer-hook accounts not signed" $P/instructions/transfer_token.rs \

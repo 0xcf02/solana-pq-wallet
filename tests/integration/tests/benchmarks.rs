@@ -1,4 +1,4 @@
-//! Compute-unit and byte-size benchmarks (protocol v3). Writes
+//! Compute-unit and byte-size benchmarks (protocol v4). Writes
 //! `docs/benchmarks.json` (n = 16) or, with `--features n24`,
 //! `docs/benchmarks-n24.json` (n = 24, v1 transactions only).
 //!
@@ -132,7 +132,7 @@ fn benchmarks() {
     let mut stage = Series::new("rotate_root_stage", fmt);
     let mut confirm = Series::new("confirm_rotation", fmt);
     let rotate = |vault: &mut Vault, svm: &mut litesvm::LiteSVM, stage: &mut Series, confirm: &mut Series| {
-        let (s, next) = vault.rotate_root_ix(63, 0);
+        let (s, next) = vault.rotate_root_ix(63, EXP);
         stage.push(send_fmt(svm, &payer, &[s.clone()], &[], fmt), &[&s]);
         let c = vault.confirm_rotation_ix(&next, 0, 0);
         confirm.push(send_fmt(svm, &payer, &[c.clone()], &[], fmt), &[&c]);
@@ -195,28 +195,33 @@ fn benchmarks() {
     }
     out.extend([hyb, hyb2, sg]);
 
-    // Guardian escape: start on 10 wallets, wait out the delay, complete.
+    // Guardian escape (opt-in since v4): on 10 wallets, owner and guardian opt
+    // in with a 1-day delay, PQ alone starts the escape, the clock moves one
+    // day, PQ alone completes it.
+    let mut esc_opt = Series::new("set_escape_delay", fmt);
     let mut esc_start = Series::new("guardian_escape_start", fmt);
     let mut esc_done = Series::new("guardian_escape_complete", fmt);
     let esc: Vec<Vault> = (150..160u8)
         .map(|seed| {
             let v = Vault::new([seed; 32]);
             send(&mut svm, &payer, &[v.initialize_ix(&payer.pubkey())]).unwrap();
+            svm.airdrop(&v.wallet, 1_000_000_000).unwrap();
             let ix = with_signer(v.set_guardian_ix(0, EXP, gk.as_array()), &gk);
             send_fmt(&mut svm, &payer, &[ix], &[&guardian], fmt);
+            let ix = with_signer(v.set_escape_delay_ix(3, EXP, MIN_ESCAPE_DELAY_SECS), &gk);
+            esc_opt.push(send_fmt(&mut svm, &payer, &[ix.clone()], &[&guardian], fmt), &[&ix]);
             let ix = v.guardian_escape_ix(1, EXP, &gk);
             esc_start.push(send_fmt(&mut svm, &payer, &[ix.clone()], &[], fmt), &[&ix]);
             v
         })
         .collect();
-    svm.warp_to_slot(slot(&svm) + ESCAPE_DELAY_SLOTS);
-    let later = slot(&svm) + 1_000;
+    set_unix_time(&mut svm, BASE_UNIX + MIN_ESCAPE_DELAY_SECS as i64);
     for v in &esc {
-        let ix = v.guardian_escape_ix(2, later, &gk);
+        let ix = v.guardian_escape_ix(2, EXP, &gk);
         esc_done.push(send_fmt(&mut svm, &payer, &[ix.clone()], &[], fmt), &[&ix]);
     }
-    svm.warp_to_slot(BASE_SLOT + 10);
-    out.extend([esc_start, esc_done]);
+    set_unix_time(&mut svm, BASE_UNIX);
+    out.extend([esc_opt, esc_start, esc_done]);
 
     // Governance: PQ wallet as loader-v3 upgrade authority.
     let gov = Vault::new([44; 32]);
@@ -259,7 +264,7 @@ fn benchmarks() {
     }
     let mut atomic = Series::new("rotation_stage_and_confirm_one_tx", Fmt::V1);
     for _ in 0..10 {
-        let (s, next) = v1v.rotate_root_ix(63, 0);
+        let (s, next) = v1v.rotate_root_ix(63, EXP);
         let c = v1v.confirm_rotation_ix(&next, 0, 0);
         atomic.push(send_fmt(&mut svm, &payer, &[s.clone(), c.clone()], &[], Fmt::V1), &[&s, &c]);
         v1v.keys = next;
@@ -283,17 +288,20 @@ fn benchmarks() {
     let mut json = String::from("{\n");
     let _ = writeln!(json, "  \"generator\": \"tests/integration/tests/benchmarks.rs\",");
     let _ = writeln!(json, "  \"runtime\": \"LiteSVM 0.18.4 (Agave 4.3 SVM)\",");
-    let _ = writeln!(json, "  \"protocol\": \"v3\",");
+    let _ = writeln!(json, "  \"protocol\": \"v4\",");
     let _ = writeln!(json, "  \"paramSet\": \"{}\",", pq_wallet_tests::pq_xmss::PARAM_SET);
     let _ = writeln!(json, "  \"programElf\": \"target/deploy/{PROGRAM_SO}\",");
     let _ = writeln!(json, "  \"programSha256\": \"{}\",", program_sha256());
     let _ = writeln!(json, "  \"programBytes\": {},", std::fs::read(program_so_path()).unwrap().len());
     let _ = writeln!(json, "  \"deterministic\": true,");
     let _ = writeln!(json, "  \"baseSlot\": {BASE_SLOT},");
+    let _ = writeln!(json, "  \"baseUnixTimestamp\": {BASE_UNIX},");
     let _ = writeln!(json, "  \"packetLimitBytes\": {{\"legacy\": 1232, \"v1\": {V1_PACKET_LIMIT}}},");
     let _ = writeln!(json, "  \"v1Config\": {{\"computeUnitLimit\": {V1_COMPUTE_UNIT_LIMIT}, \"loadedAccountsDataSizeLimit\": {V1_LOADED_ACCOUNTS_LIMIT}}},");
     let _ = writeln!(json, "  \"signatureBytes\": {},", pq_wallet_tests::pq_xmss::SIG_BYTES);
     let _ = writeln!(json, "  \"authPathBytes\": {},", pq_wallet_tests::pq_xmss::AUTH_PATH_BYTES);
+    let _ = writeln!(json, "  \"authHeaderBytes\": {},", auth_header_bytes());
+    let _ = writeln!(json, "  \"hookCapacity\": {},", hook_capacity(&payer));
     let _ = writeln!(json, "  \"totalSamples\": {samples},");
     json.push_str("  \"results\": [\n");
     json.push_str(&out.iter().map(Series::json).collect::<Vec<_>>().join(",\n"));
@@ -302,4 +310,43 @@ fn benchmarks() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs").join(file);
     std::fs::write(&path, &json).unwrap();
     println!("{json}");
+}
+
+/// Bytes of the PQ authorization header: leaf + expiry + R + signature + path
+/// (`AUTH_HEADER_LEN` in the program).
+fn auth_header_bytes() -> usize {
+    use pq_wallet_tests::pq_xmss::{AUTH_PATH_BYTES, N, SIG_BYTES};
+    4 + 8 + N + SIG_BYTES + AUTH_PATH_BYTES
+}
+
+/// Measured transfer-hook capacity of `TransferToken` per transaction format:
+/// the largest number of hook accounts (up to the program's cap of 8) whose
+/// signed transaction fits the format's size limit, with the per-account cost.
+/// Sizes come from serializing the real instruction; a hook list of 3 also
+/// lands on chain in `transfer_hook.rs`.
+fn hook_capacity(payer: &Keypair) -> String {
+    const PROGRAM_CAP: usize = 8;
+    let vault = Vault::new([47; 32]);
+    let (src, mint, dst) = (det_keypair(70).pubkey(), det_keypair(71).pubkey(), det_keypair(72).pubkey());
+    let size = |k: usize, v1: bool| {
+        let hooks: Vec<AccountMeta> =
+            (0..k).map(|i| AccountMeta::new_readonly(det_keypair(80 + i as u8).pubkey(), false)).collect();
+        let ix = vault.transfer_token_hooked_ix(0, EXP, &src, &mint, &dst, 1, 6, &token2022::TOKEN_2022, &hooks);
+        if v1 {
+            v1_size(&payer.pubkey(), &[ix])
+        } else {
+            let msg = solana_message::Message::new(&[ix], Some(&payer.pubkey()));
+            let tx = solana_transaction::Transaction::new_unsigned(msg);
+            tx_size(&tx)
+        }
+    };
+    let max_fit = |v1: bool, limit: usize| (0..=PROGRAM_CAP).filter(|&k| size(k, v1) <= limit).max().unwrap_or(0);
+    let legacy_max = max_fit(false, 1232);
+    let v1_max = max_fit(true, V1_PACKET_LIMIT);
+    let per_hook = size(2, false) - size(1, false);
+    format!(
+        "{{\"programMax\": {PROGRAM_CAP}, \"legacyMax\": {legacy_max}, \"legacyBytes\": [{}], \"v1Max\": {v1_max}, \"v1Bytes\": [{}], \"bytesPerHookAccount\": {per_hook}}}",
+        (0..=PROGRAM_CAP).map(|k| size(k, false).to_string()).collect::<Vec<_>>().join(", "),
+        (0..=PROGRAM_CAP).map(|k| size(k, true).to_string()).collect::<Vec<_>>().join(", "),
+    )
 }
