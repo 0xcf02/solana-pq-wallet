@@ -848,8 +848,10 @@ the project. `docs/review/` is a self-contained package for an outside reviewer 
 | Mandatory upgrade rehearsal (live ELF → candidate → candidate) | passed | `docs/assurance/upgrade-rehearsal.json` |
 | Whitepaper figures | regenerated from the artifacts, CI fails on any difference or untracked number | `scripts/render-whitepaper.mjs --check` |
 
-Survivors are listed, with an explanation of each, in `docs/assurance/mutants-sbf.json` and
-`docs/assurance/mutants-crates.json`.
+Every surviving mutant is listed in `docs/assurance/mutants-sbf.json` and `docs/assurance/mutants-crates.json`, and
+analysed one by one in `docs/assurance/mutation-survivors.md` (equivalent, untestable at this layer, or a test gap).
+Mutants the build refuses (unviable) and mutants of code the deployed build does not contain (`NOT-IN-ELF`:
+host-only and feature-gated code) are counted separately and not as kills.
 
 ---
 
