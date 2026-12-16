@@ -30,10 +30,19 @@ export const ROTATION_LEAF = LEAVES - 1;
 export const ROTATION_FALLBACK_LEAVES = 2;
 /**
  * @deprecated Validity of a `RotateRoot` intent signed by SDK v0.3.0 (about
- * 24 hours of 400 ms slots). Since v0.3.1 rotations are signed with expiry 0
- * so every retry re-signs identical bytes; kept to recognise older intents.
+ * 24 hours of 400 ms slots). Since v0.3.1 a leaf-63 rotation is signed with
+ * expiry 0 so every retry re-signs identical bytes; kept to recognise older
+ * intents.
  */
 export const ROTATION_EXPIRY_SLOTS = 216_000;
+/**
+ * Default validity of a signed intent, in slots (300 slots, about two
+ * minutes at 400 ms). Applies to every action that needs an expiry,
+ * including a rotation stage from a spare leaf. A leaf whose signature was
+ * published stays burned after its intent expires: expiry bounds when the
+ * signature can land, not whether its one-time key may sign again (never).
+ */
+export const DEFAULT_EXPIRY_SLOTS = 300;
 /** WOTS+ signature size in bytes. */
 export const SIG_BYTES = LEN * N;
 /** Merkle authentication path size in bytes. */
@@ -48,20 +57,26 @@ export const TX_PACKET_LIMIT = 1232;
 export const TX_V1_LIMIT = 4096;
 /** Maximum accounts of an inner instruction wrapped by `Execute`. */
 export const MAX_EXEC_ACCOUNTS = 16;
-/** Size of the on-chain state account (same 128-byte layout in v2 and v3). */
+/** Size of the on-chain state account (same 128-byte layout in v2, v3 and v4). */
 export const STATE_LEN = 128;
-/** State version written by the protocol v3 program. */
-export const STATE_VERSION = 3;
-/** State versions the v3 program reads (a v2 state is relabeled on its first action). */
-export const SUPPORTED_STATE_VERSIONS: readonly number[] = [2, 3];
+/** State version written by the protocol v4 program. */
+export const STATE_VERSION = 4;
+/** State versions the v4 program reads (v2 and v3 are relabeled on their first action). */
+export const SUPPORTED_STATE_VERSIONS: readonly number[] = [2, 3, 4];
+/** First state version whose `escapeAfter` is a unix timestamp (v3 stored a slot). */
+export const ESCAPE_TIMESTAMP_VERSION = 4;
+/** Size of the escape-policy account (protocol v4). */
+export const ESCAPE_POLICY_LEN = 48;
+/** Shortest guardian-escape delay a wallet may opt into, in seconds (1 day). */
+export const MIN_ESCAPE_DELAY_SECS = 86_400;
+/** Longest guardian-escape delay, in seconds (365 days). */
+export const MAX_ESCAPE_DELAY_SECS = 31_536_000;
 /** Size of the pending-rotation account (`RotateRoot` stage). */
 export const PENDING_LEN = 8 + 2 * 16;
 /** Leaf of the new tree the SDK uses for `ConfirmRotation` (burned in the new tree). */
 export const CONFIRM_LEAF = 0;
 /** Longest validity window the program accepts, in slots (7 days at 400 ms). */
 export const MAX_EXPIRY_HORIZON_SLOTS = 1_512_000;
-/** Guardian-escape delay, in slots (7 days at 400 ms). */
-export const ESCAPE_DELAY_SLOTS = 1_512_000;
 /** Most Token-2022 transfer-hook accounts `TransferToken` forwards. */
 export const MAX_HOOK_ACCOUNTS = 8;
 /** Size of the hash address (tweak). */
@@ -76,6 +91,7 @@ export const RANDOMIZER_DOMAIN = enc.encode('SOLANA-PQ-WALLET/v2/msg-rand');
 export const STATE_SEED = enc.encode('pq-state');
 export const WALLET_SEED = enc.encode('pq-wallet');
 export const PENDING_SEED = enc.encode('pq-pending');
+export const ESCAPE_SEED = enc.encode('pq-escape');
 
 export const Tag = {
   Initialize: 0,
@@ -87,11 +103,19 @@ export const Tag = {
   RevokeLeaves: 6,
   ConfirmRotation: 7,
   GuardianEscape: 8,
+  SetEscapeDelay: 9,
 } as const;
 export type Tag = (typeof Tag)[keyof typeof Tag];
 
-/** Actions the program accepts without an expiry slot (protocol v3, SR-10). */
-export const NO_EXPIRY_TAGS: readonly number[] = [Tag.RotateRoot, Tag.ConfirmRotation, Tag.RevokeLeaves];
+/**
+ * Whether the program accepts `tag` signed by `leaf` without an expiry slot
+ * (protocol v4, mirror of `policy::allows_no_expiry`): `ConfirmRotation`,
+ * `RevokeLeaves`, and a `RotateRoot` on the rotation leaf 63 only.
+ */
+export function allowsNoExpiry(tag: number, leaf: number): boolean {
+  if (tag === Tag.ConfirmRotation || tag === Tag.RevokeLeaves) return true;
+  return tag === Tag.RotateRoot && leaf === ROTATION_LEAF;
+}
 
 /** Hash address types (first byte of ADRS). */
 export const AdrsType = {
@@ -119,7 +143,7 @@ export const PROGRAM_ERRORS: Record<number, { name: string; message: string }> =
   13: { name: 'InvalidAccountFlags', message: 'Unknown account flag bits' },
   14: { name: 'GuardianSignatureMissing', message: 'Hybrid mode: the Ed25519 guardian must co-sign' },
   15: { name: 'InvalidGuardian', message: 'The guardian cannot be the wallet PDA, the state PDA or the program' },
-  16: { name: 'ExpiryRequired', message: 'Only rotation and revocation may be signed without an expiry slot' },
+  16: { name: 'ExpiryRequired', message: 'Only ConfirmRotation, RevokeLeaves and a leaf-63 RotateRoot may omit the expiry slot' },
   17: { name: 'ExpiryTooFar', message: 'The expiry slot is more than 1,512,000 slots ahead' },
   18: { name: 'InvalidRevocation', message: 'Revocation mask is empty or includes the rotation leaf' },
   19: { name: 'InvalidPendingRotation', message: 'No valid staged rotation for this wallet' },
@@ -128,4 +152,8 @@ export const PROGRAM_ERRORS: Record<number, { name: string; message: string }> =
   22: { name: 'EscapeNotReady', message: 'The guardian-escape delay has not passed' },
   23: { name: 'UnsupportedStateVersion', message: 'The state account version is not readable by this program' },
   24: { name: 'TooManyHookAccounts', message: 'TransferToken supports at most 8 transfer-hook accounts' },
+  25: { name: 'EscapeDisabled', message: 'Owner and guardian have not opted into the guardian escape (SetEscapeDelay)' },
+  26: { name: 'InvalidEscapeDelay', message: 'The escape delay must be 0 (off) or between 1 and 365 days' },
+  27: { name: 'InvalidEscapePolicy', message: 'The escape-policy account is missing, malformed or not this wallet\'s' },
+  28: { name: 'RotationAlreadyPending', message: 'A leaf-63 RotateRoot cannot replace a pending rotation: restage from another leaf' },
 };

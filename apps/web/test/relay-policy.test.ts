@@ -49,15 +49,17 @@ test('sponsors PQ wallet actions, initialize rent and bounded compute budget', (
   );
 });
 
-test('protocol v3: RotateRoot, ConfirmRotation, RevokeLeaves and GuardianEscape are sponsored', () => {
+test('protocol v3 and v4: RotateRoot, ConfirmRotation, RevokeLeaves, GuardianEscape and SetEscapeDelay are sponsored', () => {
   const rot = wallet.rotateRoot({ epoch: 0, expirySlot: 1_000n });
   ok(tx(rot.instruction));
   ok(tx(wallet.confirmRotation({ epoch: 0, expirySlot: 1_000n }).instruction));
   ok(tx(wallet.revokeLeaves({ epoch: 0, expirySlot: 0n, leaf: 4, leaves: [5, 6] }).instruction));
   ok(tx(wallet.guardianEscape({ epoch: 0, expirySlot: 1_000n, leaf: 7, currentGuardian: dest }).instruction));
+  // Protocol v4: SetEscapeDelay (tag 9); the wallet PDA, not the relayer, pays the policy rent.
+  ok(tx(wallet.setEscapeDelay({ epoch: 0, expirySlot: 1_000n, leaf: 8, guardian: dest, delaySecs: 86_400n }).instruction));
   // A tag past the protocol is still refused.
   const unknown = wallet.initializeInstruction(relayer);
-  unknown.data = Buffer.from([9]);
+  unknown.data = Buffer.from([10]);
   denied(tx(unknown), /unknown PQ wallet instruction/);
 });
 

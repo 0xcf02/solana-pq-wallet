@@ -11,9 +11,12 @@ import {
 import { getAssociatedTokenAddressSync, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { Buffer } from 'buffer';
 import {
+  allowsNoExpiry,
   CONFIRM_LEAF,
+  ESCAPE_SEED,
+  MAX_ESCAPE_DELAY_SECS,
   MAX_EXPIRY_HORIZON_SLOTS,
-  NO_EXPIRY_TAGS,
+  MIN_ESCAPE_DELAY_SECS,
   PENDING_SEED,
   PROGRAM_ID,
   ROTATION_LEAF,
@@ -29,6 +32,7 @@ import {
   messageDigest,
   revokeLeavesBody,
   rotateRootBody,
+  setEscapeDelayBody,
   setGuardianBody,
   transferSolBody,
   transferTokenArgsAndBody,
@@ -56,10 +60,11 @@ export interface AuthParams {
   /** One-time key to burn. */
   leaf: number;
   /**
-   * Last slot at which the intent is valid. Protocol v3 requires a nonzero
+   * Last slot at which the intent is valid. Protocol v4 requires a nonzero
    * expiry at most 1,512,000 slots ahead for every action except
-   * `RotateRoot`, `ConfirmRotation` and `RevokeLeaves` (SR-10); a missing
-   * or zero expiry on any other action throws before anything is signed.
+   * `ConfirmRotation`, `RevokeLeaves` and a `RotateRoot` signed by leaf 63
+   * (SR-10); a missing or zero expiry on any other action throws before
+   * anything is signed.
    */
   expirySlot?: bigint;
   /**
@@ -83,11 +88,18 @@ export function findPendingPda(vaultId: Uint8Array, programId: PublicKey = PROGR
   return PublicKey.findProgramAddressSync([PENDING_SEED, vaultId], programId);
 }
 
+/** Escape-policy PDA (protocol v4; exists while owner and guardian have opted into the escape). */
+export function findEscapePda(vaultId: Uint8Array, programId: PublicKey = PROGRAM_ID): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([ESCAPE_SEED, vaultId], programId);
+}
+
 /** Program-side expiry rule (mirror of `policy::check_expiry`), checked before signing. */
-export function checkExpiryPolicy(tag: Tag, expirySlot: bigint): void {
+export function checkExpiryPolicy(tag: Tag, expirySlot: bigint, leaf = 0): void {
   if (expirySlot === 0n) {
-    if (!NO_EXPIRY_TAGS.includes(tag)) {
-      throw new Error('expirySlot is required: protocol v3 rejects expiry 0 except for rotation and revocation (SR-10)');
+    if (!allowsNoExpiry(tag, leaf)) {
+      throw new Error(
+        'expirySlot is required: protocol v4 rejects expiry 0 except for ConfirmRotation, RevokeLeaves and a leaf-63 RotateRoot (SR-10)',
+      );
     }
     return;
   }
@@ -109,6 +121,8 @@ export class PqWallet {
   readonly address: PublicKey;
   /** Pending-rotation PDA (protocol v3 two-phase rotation). */
   readonly pending: PublicKey;
+  /** Escape-policy PDA (protocol v4 guardian-escape opt-in). */
+  readonly escape: PublicKey;
   private readonly masterSeed: Uint8Array;
   private readonly cache = new Map<number, XmssKeypair>();
 
@@ -120,6 +134,7 @@ export class PqWallet {
     this.state = findStatePda(this.vaultId, programId)[0];
     this.address = findWalletPda(this.vaultId, programId)[0];
     this.pending = findPendingPda(this.vaultId, programId)[0];
+    this.escape = findEscapePda(this.vaultId, programId)[0];
   }
 
   static fromMasterSeed(masterSeed: Uint8Array, programId: PublicKey = PROGRAM_ID): PqWallet {
@@ -163,7 +178,7 @@ export class PqWallet {
     keys: AccountMeta[],
   ): SignedAction {
     const expirySlot = p.expirySlot ?? 0n;
-    checkExpiryPolicy(tag, expirySlot);
+    checkExpiryPolicy(tag, expirySlot, p.leaf);
     const kp = this.keys(p.epoch);
     const randomizer = kp.randomizer(
       p.leaf,
@@ -316,15 +331,43 @@ export class PqWallet {
   }
 
   /**
-   * Guardian escape (gap 10): PQ-only. The first call starts a 1,512,000-slot
-   * timer, a second call (another leaf) after it removes the guardian. Any
-   * action the guardian co-signs in between cancels it. `currentGuardian` is
-   * the guardian on chain; the guardian does not sign.
+   * Guardian escape (gap 10): PQ-only, and only on a wallet whose owner and
+   * current guardian opted in with `setEscapeDelay` (protocol v4). The first
+   * call starts a timer of the opted-in delay in cluster seconds, a second
+   * call (another leaf) after it removes the guardian. Any action the
+   * guardian co-signs in between cancels it. `currentGuardian` is the
+   * guardian on chain; the guardian does not sign.
    */
   guardianEscape(p: Omit<AuthParams, 'guardian'> & { currentGuardian: PublicKey }): SignedAction {
     const body = guardianEscapeBody(p.currentGuardian);
     return this.authorized(Tag.GuardianEscape, { ...p, guardian: null }, body, new Uint8Array(0), [
       { pubkey: this.state, isSigner: false, isWritable: true },
+      { pubkey: this.escape, isSigner: false, isWritable: false },
+    ]);
+  }
+
+  /**
+   * Opt into the guardian escape with `delaySecs` (1 to 365 days), change
+   * the delay, or turn the escape off with 0 (protocol v4). Needs the PQ
+   * signature and the current guardian's co-signature (`guardian`); the
+   * wallet pays the policy account's rent and gets it back when the escape
+   * is turned off. With the escape on, the PQ seed alone can remove the
+   * guardian after `delaySecs` without a guardian co-signed action: run a
+   * watcher (`watchWalletEvents`, `scripts/escape-watch.ts`) that alerts the
+   * guardian when an escape starts.
+   */
+  setEscapeDelay(p: AuthParams & { delaySecs: bigint }): SignedAction {
+    if (!p.guardian) throw new Error('setEscapeDelay needs the current guardian: a wallet without a guardian has nothing to escape from');
+    const d = p.delaySecs;
+    if (d !== 0n && (d < BigInt(MIN_ESCAPE_DELAY_SECS) || d > BigInt(MAX_ESCAPE_DELAY_SECS))) {
+      throw new Error(`escape delay must be 0 or between ${MIN_ESCAPE_DELAY_SECS} and ${MAX_ESCAPE_DELAY_SECS} seconds`);
+    }
+    const body = setEscapeDelayBody(d);
+    return this.authorized(Tag.SetEscapeDelay, p, body, body, [
+      { pubkey: this.state, isSigner: false, isWritable: true },
+      { pubkey: this.escape, isSigner: false, isWritable: true },
+      { pubkey: this.address, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
     ]);
   }
 

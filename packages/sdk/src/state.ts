@@ -1,7 +1,16 @@
 import { PublicKey } from '@solana/web3.js';
-import { LEAVES, N, PENDING_LEN, ROTATION_LEAF, STATE_LEN, SUPPORTED_STATE_VERSIONS } from './constants.js';
+import {
+  ESCAPE_POLICY_LEN,
+  ESCAPE_TIMESTAMP_VERSION,
+  LEAVES,
+  N,
+  PENDING_LEN,
+  ROTATION_LEAF,
+  STATE_LEN,
+  SUPPORTED_STATE_VERSIONS,
+} from './constants.js';
 
-/** Decoded 128-byte state account (protocol v2 or v3; same layout). */
+/** Decoded 128-byte state account (protocol v2, v3 or v4; same layout). */
 export interface WalletState {
   version: number;
   stateBump: number;
@@ -17,8 +26,27 @@ export interface WalletState {
   pubSeed: Uint8Array;
   /** Hybrid mode: Ed25519 co-signer required on every PQ action, or null. */
   guardian: PublicKey | null;
-  /** Slot from which a started guardian escape can complete; 0n = none. */
+  /**
+   * Unix time (seconds) from which a started guardian escape can complete;
+   * 0n = none. A v3 state stored a slot here, which the v4 program never
+   * reads as a timer, so it is reported as 0n.
+   */
   escapeAfter: bigint;
+}
+
+/** Decoded escape-policy account (protocol v4). */
+export interface EscapePolicy {
+  bump: number;
+  /** Opted-in delay, seconds. */
+  delaySecs: bigint;
+  /** The guardian the opt-in was made with; it applies only while this is the guardian. */
+  guardian: PublicKey;
+}
+
+export function decodeEscapePolicy(data: Uint8Array): EscapePolicy {
+  if (data.length !== ESCAPE_POLICY_LEN || data[0] !== 0x45 || data[1] !== 1) throw new Error('not an escape-policy account');
+  const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return { bump: data[2]!, delaySecs: v.getBigUint64(8, true), guardian: new PublicKey(data.slice(16, 48)) };
 }
 
 /** Decoded pending-rotation account (between `RotateRoot` and `ConfirmRotation`). */
@@ -52,7 +80,7 @@ export function decodeState(data: Uint8Array): WalletState {
     root: data.slice(56, 72),
     pubSeed: data.slice(72, 88),
     guardian: guardian.every((b) => b === 0) ? null : new PublicKey(guardian),
-    escapeAfter: v.getBigUint64(120, true),
+    escapeAfter: data[1]! < ESCAPE_TIMESTAMP_VERSION ? 0n : v.getBigUint64(120, true),
   };
 }
 

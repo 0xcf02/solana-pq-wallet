@@ -113,6 +113,7 @@ export const PQ_ACTION_NAMES: Readonly<Record<number, string>> = {
   [Tag.RevokeLeaves]: 'RevokeLeaves',
   [Tag.GuardianEscape]: 'GuardianEscape',
   [Tag.SetGuardian]: 'SetGuardian',
+  [Tag.SetEscapeDelay]: 'SetEscapeDelay',
 };
 
 /**

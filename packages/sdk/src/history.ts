@@ -11,9 +11,18 @@
  *
  * `scanLeafExposures` rebuilds that record from the chain: it walks the
  * state PDA's transaction history for the current tree (failed
- * transactions included) back to the `RotateRoot` that installed it, and
- * reports every leaf of the current tree that carries a signature made by
- * this wallet's key. A look-alike instruction from anyone else is ignored,
+ * transactions included) back to the rotation that installed it (the
+ * successful `ConfirmRotation` of protocol v3 and later, or a protocol v2
+ * `RotateRoot`), and reports every leaf of the current tree that carries a
+ * signature made by this wallet's key, whatever the instruction (every
+ * PQ-authorized tag, including `RevokeLeaves`, `GuardianEscape` and
+ * `SetEscapeDelay`).
+ *
+ * Before v0.5.0 the scan ignored tags above `SetGuardian` (a leaf exposed by
+ * a failed `RevokeLeaves` or `GuardianEscape` stayed invisible to a fresh
+ * install) and stopped at the newest successful `RotateRoot`, which since
+ * protocol v3 only *stages* a tree: with a rotation pending, exposures of the
+ * current tree older than the stage were missed. A look-alike instruction from anyone else is ignored,
  * because only the secret seed can produce values on the leaf's WOTS+
  * chains (`XmssKeypair.revealedDigits`). Any RPC failure aborts the scan,
  * so the client refuses to sign rather than trust a partial history.
@@ -64,6 +73,9 @@ export interface HistoryScanOptions {
 
 const SIG_OFFSET = 1 + 4 + 8 + RANDOMIZER_BYTES;
 
+/** Every instruction tag that carries a PQ authorization header. */
+const PQ_TAGS: ReadonlySet<number> = new Set(Object.values(Tag).filter((t) => t !== Tag.Initialize));
+
 /**
  * Leaves of `wallet`'s tree `epoch` whose signatures are public on chain,
  * from the state PDA's history (newest first, back to the `RotateRoot` that
@@ -83,7 +95,7 @@ export async function scanLeafExposures(
   const exposures: LeafExposure[] = [];
   let scanned = 0;
   let before: string | undefined;
-  /** Slot of the newest successful `RotateRoot`: older transactions belong to an earlier tree. */
+  /** Slot of the newest rotation that installed a tree: older transactions belong to an earlier tree. */
   let boundarySlot: number | null = null;
 
   for (;;) {
@@ -109,7 +121,7 @@ export async function scanLeafExposures(
         if (!tx?.meta) throw new HistoryScanError(`leaf history scan: transaction ${info.signature} is not available from the RPC node`);
         scanned++;
         const found = examine(tx, info.signature, wallet, keys);
-        if (found.rotatedSuccessfully && (boundarySlot === null || info.slot > boundarySlot)) boundarySlot = info.slot;
+        if (found.installedTree && (boundarySlot === null || info.slot > boundarySlot)) boundarySlot = info.slot;
         exposures.push(...found.exposures);
       }
     }
@@ -125,9 +137,9 @@ function examine(
   signature: string,
   wallet: PqWallet,
   keys: ReturnType<PqWallet['keys']>,
-): { exposures: LeafExposure[]; rotatedSuccessfully: boolean } {
+): { exposures: LeafExposure[]; installedTree: boolean } {
   const out: LeafExposure[] = [];
-  let rotatedSuccessfully = false;
+  let installedTree = false;
   const msg = tx.transaction.message;
   const accountKeys = msg.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses ?? undefined });
   const failed = tx.meta?.err !== null;
@@ -136,15 +148,16 @@ function examine(
     if (!programId?.equals(wallet.programId)) continue;
     const data = Uint8Array.from(ci.data);
     const tag = data[0];
-    if (tag === undefined || tag === Tag.Initialize || tag > Tag.SetGuardian) continue;
+    if (tag === undefined || !PQ_TAGS.has(tag)) continue;
     const accounts = ci.accountKeyIndexes.map((i) => accountKeys.get(i));
     if (!accounts[0]?.equals(wallet.state) || data.length < AUTH_HEADER_BYTES) continue;
-    // Only a valid signature of the then-current tree succeeds, so a successful
-    // RotateRoot of this state is the one that ended an earlier tree.
-    if (tag === Tag.RotateRoot && !failed) {
-      rotatedSuccessfully = true;
-      continue;
-    }
+    // Only a valid signature succeeds, so a successful ConfirmRotation (v3+)
+    // or a v2 RotateRoot (state account only: it installed the tree directly)
+    // started a tree later than everything before it. A v3+ RotateRoot only
+    // stages: the tree it was signed under stays current.
+    const v2Rotation = tag === Tag.RotateRoot && accounts.length === 1;
+    if (!failed && (tag === Tag.ConfirmRotation || v2Rotation)) installedTree = true;
+    if (!failed && v2Rotation) continue;
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const leaf = view.getUint32(1, true);
     if (leaf >= LEAVES) continue;
@@ -158,8 +171,9 @@ function examine(
       slot: tx.slot,
       failed,
       expirySlot,
+      // A stage that landed needs no resend: only a failed one is kept.
       intent:
-        tag === Tag.RotateRoot
+        tag === Tag.RotateRoot && failed
           ? {
               tag,
               epoch: keys.epoch,
@@ -176,5 +190,5 @@ function examine(
           : null,
     });
   }
-  return { exposures: out, rotatedSuccessfully };
+  return { exposures: out, installedTree };
 }

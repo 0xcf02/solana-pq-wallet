@@ -22,6 +22,7 @@ import {
   pickNextLeaf,
   actionToPending,
   ROTATION_EXPIRY_SLOTS,
+  DEFAULT_EXPIRY_SLOTS,
   ROTATION_LEAF,
   StorageLeafTracker,
   toHex,
@@ -122,7 +123,9 @@ test('an expired v0.3.0 rotation intent is dropped and a fresh fallback leaf sig
   assert.equal(res.resumed, false);
   const sentIx = chain.sent[0]!.instructions.at(-1)!;
   assert.equal(sentIx.data.readUInt32LE(1), 61, 'leaf 63 already carries a public signature: never signed again');
-  assert.equal(sentIx.data.readBigUInt64LE(5), 0n, 'the fallback rotation never expires');
+  // Protocol v4: a stage from a spare leaf carries an expiry (only leaf 63 may omit it).
+  const expiry = sentIx.data.readBigUInt64LE(5);
+  assert.ok(expiry > BigInt(chain.slot) && expiry <= BigInt(chain.slot + DEFAULT_EXPIRY_SLOTS), `expiry ${expiry}`);
 });
 
 // ------------------------------------------------------------ inspector

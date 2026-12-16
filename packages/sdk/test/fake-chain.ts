@@ -131,6 +131,11 @@ export function fakeChain(wallet: PqWallet, spent = 0n): FakeChain {
         if (!ix.programId.equals(wallet.programId) || !chain.landRotations) continue;
         const leaf = ix.data.readUInt32LE(1);
         if (ix.data[0] === Tag.RotateRoot) {
+          // Protocol v4 (I7): a leaf-63 stage cannot replace a pending rotation
+          // unless leaf 63 is the last unspent leaf.
+          if (leaf === 63 && chain.pending && (chain.spent | (1n << 63n)) !== (1n << 64n) - 1n) {
+            throw new Error('Transaction simulation failed: custom program error: 0x1c');
+          }
           const args = ix.data.subarray(ix.data.length - 32);
           chain.spent |= 1n << BigInt(leaf);
           chain.pending = { nextEpoch: chain.epoch + 1, root: Uint8Array.from(args.subarray(0, 16)), pubSeed: Uint8Array.from(args.subarray(16)) };

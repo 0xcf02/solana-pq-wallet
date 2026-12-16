@@ -1,4 +1,4 @@
-Proof-of-concept check, scripts/poc-check.mjs, 2026-12-15.
+Proof-of-concept check, scripts/poc-check.mjs, 2026-12-16.
 Each fix is reverted in turn; the exploit-replaying test must fail (KILLED).
 
 KILLED   SR-01 no on-chain leaf-history scan before the first signature in a tree  (SR-01: a restored device finds the leaf exposed by a failed transaction and never signs it again; SR-01: a published rotation that did not land is found on chain and resent byte for byte)
