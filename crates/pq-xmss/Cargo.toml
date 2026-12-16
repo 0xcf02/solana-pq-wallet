@@ -27,3 +27,6 @@ check-cfg = ['cfg(target_os, values("solana"))']
 [[example]]
 name = "vectors"
 required-features = ["signer"]
+
+[dev-dependencies]
+serde_json = "1"
