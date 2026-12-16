@@ -475,3 +475,113 @@ fn squads_vectors() {
     );
     std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/sdk/test/squads-vectors.json"), out).unwrap();
 }
+
+/// Second review, item 11: a member that does not depend on this program.
+/// A Blueshift Vector account controlled by a Falcon-512 key (lattice-based,
+/// verified by Vector's Falcon-512 verifier program) joins two PQ wallet PDAs
+/// (hash-based, verified by this program) in a 2-of-3 Squads v4 multisig. One
+/// approval from each family executes a vault transaction, so neither a break
+/// of SHA-256-based WOTS+ nor of Falcon alone reaches the threshold, and a
+/// defect in this program cannot stop the Vector member from voting.
+///
+/// Binaries: `node scripts/fetch-vector-fixture.mjs` (Vector and its
+/// Falcon-512 verifier at Vector commit 4a6177e, SHA-256 pinned); the signer is
+/// built as Vector's own tests build it at that commit (`tests/keys.rs`). Falcon
+/// signatures are randomized, so compute units vary run to run; the result
+/// goes to docs/vector-squads.json, which CI does not compare byte for byte.
+#[test]
+fn vector_falcon512_account_is_a_squads_member_beside_pq_wallets() {
+    use pqcrypto_falcon::falcon512;
+    use pqcrypto_traits::sign::{DetachedSignature, PublicKey as _};
+    use solana_falcon512::{Falcon512Pubkey, FALCON_512_SIGNATURE_LEN};
+    use vector_signer::{execute, signed, Options, VectorSigner};
+    const FALCON512: Address = Address::from_str_const("Fa1con512JSkR6QYzxz7Sm3GVs6ETLwoSyexMSrMcHMb");
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/vector");
+    let vector_so = std::fs::read(dir.join("vector.so")).expect("run `node scripts/fetch-vector-fixture.mjs`");
+    let falcon_so = std::fs::read(dir.join("falcon512.so")).expect("run `node scripts/fetch-vector-fixture.mjs`");
+    let (mut svm, payer) = setup();
+    let treasury = load_squads(&mut svm);
+    svm.add_program(vector_signer::ID, &vector_so).unwrap();
+    svm.add_program(FALCON512, &falcon_so).unwrap();
+    let mut rows: Vec<String> = Vec::new();
+
+    // The Falcon-512 key and its Vector account.
+    let (pk, sk) = falcon512::keypair();
+    let wire: [u8; 897] = pk.as_bytes().try_into().unwrap();
+    let identity = *Falcon512Pubkey::<false>::from_bytes(wire).try_prepare_pubkey().unwrap().as_bytes();
+    // A signature is the compressed detached form over "vector:" || digest,
+    // zero-padded to the 666 bytes the verifier reads.
+    let mut signer = VectorSigner::new(FALCON512, &identity, move |digest| {
+        let mut sig = falcon512::detached_sign(&signed(digest), &sk).as_bytes().to_vec();
+        assert!(sig.len() <= FALCON_512_SIGNATURE_LEN);
+        sig.resize(FALCON_512_SIGNATURE_LEN, 0);
+        Ok(sig)
+    });
+    let vector_member = signer.address();
+    for ix in signer.initialize(&payer.pubkey()) {
+        let (l, _) = send_v1(&mut svm, &payer, &[ix], &[]).unwrap_or_else(|e| panic!("Vector Initialize: {:?}\n{:#?}", e.err, e.meta.logs));
+        rows.push(format!("{{\"step\": \"Vector Initialize (Falcon-512 key)\", \"cu\": {}, \"txBytes\": {}}}", l.compute_units, l.tx_bytes));
+    }
+    let nonce: [u8; 32] = svm.get_account(&vector_member).unwrap().data[..32].try_into().unwrap();
+    assert_ne!(nonce, [0u8; 32], "the Vector account is initialized");
+
+    // Two PQ wallets of this program.
+    let wallets: Vec<Vault> = (60..62u8)
+        .map(|s| {
+            let v = Vault::new([s; 32]);
+            send(&mut svm, &payer, &[v.initialize_ix(&payer.pubkey())]).unwrap();
+            svm.airdrop(&v.wallet, SOL).unwrap();
+            v
+        })
+        .collect();
+    let a = &wallets[0];
+
+    // 2-of-3 Squads multisig: two hash-based members, one lattice-based member.
+    let create_key = det_keypair(62);
+    let multisig = multisig_pda(&create_key.pubkey());
+    let members = [wallets[0].wallet, wallets[1].wallet, vector_member];
+    send_v1(&mut svm, &payer, &[multisig_create_ix(&treasury, &create_key.pubkey(), &payer.pubkey(), &members, 2, 0)], &[&create_key]).unwrap();
+    let vault = vault_pda(&multisig, 0);
+    svm.airdrop(&vault, 2 * SOL).unwrap();
+    let dest = det_keypair(63).pubkey();
+
+    // Wallet A proposes a vault transfer and approves it (PQ Execute).
+    let transfer = Instruction {
+        program_id: SYSTEM_PROGRAM,
+        accounts: vec![AccountMeta::new(vault, true), AccountMeta::new(dest, false)],
+        data: [2u32.to_le_bytes().as_slice(), SOL.to_le_bytes().as_slice()].concat(),
+    };
+    let (message, remaining) = vault_message(&vault, &[transfer]);
+    send_v1(&mut svm, &payer, &[a.execute_ix(0, EXP, &vault_transaction_create_ix(&multisig, 1, &a.wallet, &payer.pubkey(), &message))], &[]).unwrap();
+    send_v1(&mut svm, &payer, &[a.execute_ix(1, EXP, &proposal_create_ix(&multisig, 1, &a.wallet, &payer.pubkey()))], &[]).unwrap();
+    send_v1(&mut svm, &payer, &[a.execute_ix(2, EXP, &proposal_approve_ix(&multisig, 1, &a.wallet))], &[]).unwrap();
+    let exec = vault_transaction_execute_ix(&multisig, 1, &a.wallet, &remaining);
+    squads_error(send_v1(&mut svm, &payer, &[a.execute_ix(3, EXP, &exec)], &[]), "InvalidProposalStatus");
+
+    // The Vector member approves: Verify (Falcon-512) + Advance + Passthrough.
+    let approve = proposal_approve_ix(&multisig, 1, &vector_member);
+    let options = Options { valid_until: Some(slot(&svm) + 150), ..Options::default() };
+    let signed = execute(&mut [signer.at(nonce)], &payer.pubkey(), &[approve], &options).unwrap();
+    let (l, _) = send_v1(&mut svm, &payer, &signed.instructions, &[])
+        .unwrap_or_else(|e| panic!("Vector approve: {:?}\n{:#?}", e.err, e.meta.logs));
+    rows.push(format!("{{\"step\": \"Vector (Falcon-512) Verify + Advance + Passthrough -> squads proposal_approve\", \"cu\": {}, \"txBytes\": {}}}", l.compute_units, l.tx_bytes));
+    // Replaying the Vector approval fails: its nonce moved.
+    assert!(send_v1(&mut svm, &payer, &signed.instructions, &[]).is_err());
+
+    // Hash-based + lattice-based approvals: the vault transfer executes.
+    let (l, _) = send_v1(&mut svm, &payer, &[a.execute_ix(4, EXP, &exec)], &[]).unwrap();
+    rows.push(format!("{{\"step\": \"PQ Execute -> squads vault_transaction_execute (approved by 1 PQ wallet + 1 Vector Falcon-512 account)\", \"cu\": {}, \"txBytes\": {}}}", l.compute_units, l.tx_bytes));
+    assert_eq!(svm.get_balance(&dest).unwrap(), SOL);
+
+    let fetch: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("fetch.json")).unwrap()).unwrap();
+    let json = format!(
+        "{{\n  \"generator\": \"tests/integration/tests/squads.rs (vector_falcon512_account_is_a_squads_member_beside_pq_wallets)\",\n  \"runtime\": \"LiteSVM 0.18.4 (Agave 4.3 SVM)\",\n  \"deterministic\": false,\n  \"note\": \"Falcon-512 signatures are randomized: compute units vary run to run; sizes do not\",\n  \"pqWalletSha256\": \"{}\",\n  \"vectorCommit\": {},\n  \"vectorFiles\": {},\n  \"threshold\": \"2-of-3 (2 PQ wallets, 1 Vector Falcon-512 account)\",\n  \"results\": [\n    {}\n  ]\n}}\n",
+        program_sha256(),
+        fetch["commit"],
+        fetch["files"],
+        rows.join(",\n    ")
+    );
+    std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/vector-squads.json"), &json).unwrap();
+    println!("{json}");
+}

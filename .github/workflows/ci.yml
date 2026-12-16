@@ -83,6 +83,8 @@ jobs:
           key: squads-v4-SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf
       - if: steps.squads.outputs.cache-hit != 'true'
         run: node scripts/fetch-squads-fixture.mjs "${{ secrets.SQUADS_RPC_URL || 'https://api.mainnet-beta.solana.com' }}"
+      - name: Blueshift Vector and its Falcon-512 verifier (MIT, pinned commit and SHA-256; never committed)
+        run: node scripts/fetch-vector-fixture.mjs
       - name: Live Devnet ELF for the mandatory upgrade rehearsal (read-only RPC, checked against docs/deployment.json)
         run: node scripts/fetch-live-elf.mjs "${{ secrets.DEVNET_RPC_URL || 'https://api.devnet.solana.com' }}"
       - name: Clippy (core crates deny warnings, tests deny correctness)

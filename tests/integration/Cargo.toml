@@ -26,3 +26,12 @@ solana-clock = "3"
 spl-token-interface = "3.0"
 solana-account = "4"
 proptest = "1"
+
+# Blueshift Vector client (MIT) and the Falcon-512 primitives its Falcon-512
+# verifier uses, for the Squads test with a Vector account as a member (second
+# review, item 11). Test-only; pinned to the Vector commit whose binaries
+# scripts/fetch-vector-fixture.mjs fetches.
+vector-signer = { git = "https://github.com/blueshift-gg/vector", rev = "4a6177ecf1fe335c7172674c7c448b2b55312e51" }
+solana-falcon512 = "0.2.1"
+pqcrypto-falcon = "0.4"
+pqcrypto-traits = "0.3"
