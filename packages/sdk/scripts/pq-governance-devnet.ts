@@ -85,6 +85,7 @@ import {
   sha256v,
   squadsMultisigPda,
   STATE_VERSION,
+  StorageLeafTracker,
   squadsVaultPda,
   SQUADS_V4_PROGRAM_ID,
   toHex,
@@ -107,8 +108,16 @@ import {
   writeBufferIx,
   WRITE_CHUNK_BYTES,
 } from '../src/governance.js';
+import { FileKeyValueStore } from './file-store.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Leaves of a governance wallet are tracked next to its seed file, across
+ * runs: a signature that reached an RPC node in a failed preflight leaves no
+ * trace on chain, so an in-memory tracker would sign that leaf again.
+ */
+const fileTracker = (seedsPath: string) => new StorageLeafTracker(new FileKeyValueStore(`${seedsPath}.leaves.json`));
 const evidencePath = resolve(here, '../../../docs/pq-governance-evidence.json');
 const rpc = process.env.RPC_URL ?? 'https://api.devnet.solana.com';
 if (/mainnet/i.test(rpc)) throw new Error('refusing to run against mainnet');
@@ -280,7 +289,7 @@ function annotateSeed(path: string, fields: Record<string, string>) {
  */
 async function govern(program: PublicKey, seed: Uint8Array, elf: Uint8Array, sha: string, label: string, seedsPath: string) {
   const wallet = PqWallet.fromMasterSeed(seed, program);
-  const client = new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet' });
+  const client = new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet', tracker: fileTracker(seedsPath) });
   const gov = new PqUpgradeAuthority(client);
   annotateSeed(seedsPath, { programId: program.toBase58(), walletPda: wallet.address.toBase58(), statePda: wallet.state.toBase58(), guardian: payer.publicKey.toBase58() });
   console.log(`${label}: governance wallet ${wallet.address.toBase58()} (state ${wallet.state.toBase58()})`);
@@ -572,7 +581,7 @@ async function upgrade() {
   const doc = JSON.parse(readFileSync(seedsFile, 'utf8')) as { masterSeedHex: string; programId: string };
   if (doc.programId !== program.toBase58()) throw new Error(`${seedsFile} is not the governance seed of ${program.toBase58()}`);
   const wallet = PqWallet.fromMasterSeed(Uint8Array.from(Buffer.from(doc.masterSeedHex, 'hex')), program);
-  const client = new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet' });
+  const client = new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet', tracker: fileTracker(seedsFile) });
   const gov = new PqUpgradeAuthority(client);
   const g = await fetchProgramGovernance(conn, program);
   if (!g.authority?.equals(wallet.address)) throw new Error(`upgrade authority is ${g.authority?.toBase58()}, not the governance wallet`);
@@ -685,7 +694,7 @@ async function handoffToSquads() {
   const doc = JSON.parse(readFileSync(seedsFile, 'utf8')) as { masterSeedHex: string; programId: string };
   if (doc.programId !== program.toBase58()) throw new Error(`${seedsFile} is not the governance seed of ${program.toBase58()}`);
   const wallet = PqWallet.fromMasterSeed(Uint8Array.from(Buffer.from(doc.masterSeedHex, 'hex')), program);
-  const gov = new PqUpgradeAuthority(new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet' }));
+  const gov = new PqUpgradeAuthority(new PqWalletClient(conn, wallet, payer, { guardian: payer, cluster: 'devnet', tracker: fileTracker(seedsFile) }));
   const g = await fetchProgramGovernance(conn, program);
   if (!g.authority?.equals(wallet.address)) throw new Error(`upgrade authority is ${g.authority?.toBase58()}, not the stage-1 governance wallet`);
   record(

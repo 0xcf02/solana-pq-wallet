@@ -117,5 +117,7 @@ test('v1 defaults set the compute and loaded-data limits SIMD-0385 would zero', 
   });
   const d = decodeTransaction(serializeTransaction(built));
   assert.equal(d.v1Config?.computeUnitLimit, 400_000);
-  assert.equal(d.v1Config?.loadedAccountsDataSizeLimit, 256 * 1024);
+  // Found on Devnet: 256 KiB could not load the Squads v4 program (1,774,845 B of ProgramData).
+  assert.ok(d.v1Config!.loadedAccountsDataSizeLimit! >= 1_774_845 + 51_296, 'the default must load Squads v4 and this program');
+  assert.equal(d.v1Config?.loadedAccountsDataSizeLimit, 4 * 1024 * 1024);
 });

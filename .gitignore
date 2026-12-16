@@ -32,3 +32,6 @@ apps/extension/dist-zip/
 apps/mobile/dist/
 next-env.d.ts
 .vercel/
+
+# Local key backups (Devnet governance seeds); never commit
+.secrets/

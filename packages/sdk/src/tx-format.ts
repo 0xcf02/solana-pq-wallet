@@ -52,15 +52,23 @@ export interface V1Config {
   priorityFeeLamports?: bigint;
   /** Compute-unit limit (bit 2). Default 400,000; unset on the wire means 0. */
   computeUnitLimit?: number;
-  /** Loaded-accounts data-size limit in bytes (bit 3). Default 256 KiB. */
+  /** Loaded-accounts data-size limit in bytes (bit 3). Default 4 MiB (see V1_DEFAULT_LOADED_ACCOUNTS_LIMIT). */
   loadedAccountsDataSizeLimit?: number;
   /** Heap size in bytes, a multiple of 1 KiB in [32 KiB, 256 KiB] (bit 4). */
   heapSize?: number;
 }
 
 export const V1_DEFAULT_COMPUTE_UNIT_LIMIT = 400_000;
-/** Covers the 46.8 KB program, SPL Token and their accounts; Token-2022 needs more. */
-export const V1_DEFAULT_LOADED_ACCOUNTS_LIMIT = 256 * 1024;
+/**
+ * Default loaded-accounts data-size limit of a v1 transaction. It counts the
+ * ProgramData of every program the transaction loads, so it must hold the
+ * largest program a PQ `Execute` calls: the Squads v4 ProgramData on Devnet is
+ * 1,774,845 bytes (read 2026-12-16), and the earlier default of 256 KiB made
+ * every PQ call into Squads fail on a real cluster ("exceeded max loaded
+ * accounts data size cap"), which LiteSVM does not enforce. 4 MiB is also the
+ * most the relayer sponsors (`apps/web/src/lib/relay-policy.ts`).
+ */
+export const V1_DEFAULT_LOADED_ACCOUNTS_LIMIT = 4 * 1024 * 1024;
 
 export interface BuildOptions {
   format: TxFormat;
