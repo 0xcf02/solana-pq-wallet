@@ -2,19 +2,19 @@
   "generator": "tests/integration/tests/lms_bench.rs",
   "runtime": "LiteSVM 0.18.4 (Agave 4.3 SVM)",
   "programElf": "target/deploy/lms_bench.so",
-  "programSha256": "07a1a1359c79c4138c4803a1530a59a157609b49f56571e2be13515296a6abfd",
+  "programSha256": "e9c077248f00666e66b91455c37d25cf47ffa5eb559dddad6c24850a9d49387a",
   "transaction": "v1, compute-unit limit 1,400,000; instruction data = u16 pk_len || public key || u16 msg_len || 32-byte message || signature",
   "deterministic": true,
   "results": [
-    {"case": "rfc8554-tc1", "params": "HSS L=2, LMS_SHA256_M32_H5 / LMOTS_SHA256_N32_W8", "samples": 1, "cuMin": 1254566, "cuMean": 1254566, "cuMax": 1254566, "signatureBytes": 2644, "publicKeyBytes": 60, "txBytes": 3052},
+    {"case": "rfc8554-tc1", "params": "HSS L=2, LMS_SHA256_M32_H5 / LMOTS_SHA256_N32_W8", "samples": 1, "cuMin": 1254703, "cuMean": 1254703, "cuMax": 1254703, "signatureBytes": 2644, "publicKeyBytes": 60, "txBytes": 3052},
     {"case": "rfc8554-tc2", "params": "HSS L=2, LMS_SHA256_M32_H10 / LMOTS_SHA256_N32_W4, top", "samples": 0, "fitsV1": false, "signatureBytes": 3860, "publicKeyBytes": 60, "txBytes": 4237},
-    {"case": "rfc9858-a1", "params": "HSS L=1, LMS_SHA256_M24_H5 / LMOTS_SHA256_N24_W8", "samples": 1, "cuMin": 444754, "cuMean": 444754, "cuMax": 444754, "signatureBytes": 784, "publicKeyBytes": 52, "txBytes": 1050},
-    {"case": "rfc9858-a4", "params": "HSS L=1, LMS_SHA256_M24_H20 / LMOTS_SHA256_N24_W4", "samples": 1, "cuMin": 83032, "cuMean": 83032, "cuMax": 83032, "signatureBytes": 1744, "publicKeyBytes": 52, "txBytes": 2013},
-    {"case": "hss-l1-b-8", "params": "HSS L=1, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W8", "samples": 16, "cuMin": 409804, "cuMean": 516177, "cuMax": 590861, "signatureBytes": 904, "publicKeyBytes": 52, "txBytes": 1174},
-    {"case": "hss-l1-b-7", "params": "HSS L=1, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W4", "samples": 16, "cuMin": 65600, "cuMean": 72522, "cuMax": 78380, "signatureBytes": 1504, "publicKeyBytes": 52, "txBytes": 1774},
-    {"case": "hss-l1-6-4", "params": "HSS L=1, LMS_SHA256_M32_H10 / LMOTS_SHA256_N32_W8", "samples": 16, "cuMin": 572594, "cuMean": 663342, "cuMax": 795967, "signatureBytes": 1456, "publicKeyBytes": 60, "txBytes": 1734},
-    {"case": "hss-l1-6-3", "params": "HSS L=1, LMS_SHA256_M32_H10 / LMOTS_SHA256_N32_W4", "samples": 16, "cuMin": 85163, "cuMean": 93786, "cuMax": 104866, "signatureBytes": 2512, "publicKeyBytes": 60, "txBytes": 2790},
-    {"case": "hss-l2-m24-h10-w8", "params": "HSS L=2, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W8 at both levels", "samples": 4, "cuMin": 892301, "cuMean": 955668, "cuMax": 1000938, "signatureBytes": 1852, "publicKeyBytes": 52, "txBytes": 2122},
-    {"case": "hss-l2-m24-h10-w4", "params": "HSS L=2, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W4 at both levels", "samples": 4, "cuMin": 142109, "cuMean": 147966, "cuMax": 154882, "signatureBytes": 3052, "publicKeyBytes": 52, "txBytes": 3322}
+    {"case": "rfc9858-a1", "params": "HSS L=1, LMS_SHA256_M24_H5 / LMOTS_SHA256_N24_W8", "samples": 1, "cuMin": 444842, "cuMean": 444842, "cuMax": 444842, "signatureBytes": 784, "publicKeyBytes": 52, "txBytes": 1050},
+    {"case": "rfc9858-a4", "params": "HSS L=1, LMS_SHA256_M24_H20 / LMOTS_SHA256_N24_W4", "samples": 1, "cuMin": 83120, "cuMean": 83120, "cuMax": 83120, "signatureBytes": 1744, "publicKeyBytes": 52, "txBytes": 2013},
+    {"case": "hss-l1-b-8", "params": "HSS L=1, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W8", "samples": 16, "cuMin": 409892, "cuMean": 516265, "cuMax": 590949, "signatureBytes": 904, "publicKeyBytes": 52, "txBytes": 1174},
+    {"case": "hss-l1-b-7", "params": "HSS L=1, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W4", "samples": 16, "cuMin": 65688, "cuMean": 72610, "cuMax": 78468, "signatureBytes": 1504, "publicKeyBytes": 52, "txBytes": 1774},
+    {"case": "hss-l1-6-4", "params": "HSS L=1, LMS_SHA256_M32_H10 / LMOTS_SHA256_N32_W8", "samples": 16, "cuMin": 572676, "cuMean": 663424, "cuMax": 796049, "signatureBytes": 1456, "publicKeyBytes": 60, "txBytes": 1734},
+    {"case": "hss-l1-6-3", "params": "HSS L=1, LMS_SHA256_M32_H10 / LMOTS_SHA256_N32_W4", "samples": 16, "cuMin": 85245, "cuMean": 93868, "cuMax": 104948, "signatureBytes": 2512, "publicKeyBytes": 60, "txBytes": 2790},
+    {"case": "hss-l2-m24-h10-w8", "params": "HSS L=2, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W8 at both levels", "samples": 4, "cuMin": 892450, "cuMean": 955817, "cuMax": 1001087, "signatureBytes": 1852, "publicKeyBytes": 52, "txBytes": 2122},
+    {"case": "hss-l2-m24-h10-w4", "params": "HSS L=2, LMS_SHA256_M24_H10 / LMOTS_SHA256_N24_W4 at both levels", "samples": 4, "cuMin": 142258, "cuMean": 148115, "cuMax": 155031, "signatureBytes": 3052, "publicKeyBytes": 52, "txBytes": 3322}
   ]
 }

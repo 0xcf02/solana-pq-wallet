@@ -696,8 +696,8 @@ current key's signature and a proof of possession by the new key. Every action c
 | `ReplaceKey` (two L=1 signatures) | 151,979 | | 3,322 |
 
 A complete HSS L=1 action costs 1.83 times a WOTS+ transfer (**Derived**). The verifier alone, from
-the earlier feasibility study, costs 72,522 CU for the same set; RFC 9858's $H = 20$ set costs
-83,032 CU with a 1,744-byte signature, and W8 sets cost several hundred thousand CU [R13].
+the earlier feasibility study, costs 72,610 CU for the same set; RFC 9858's $H = 20$ set costs
+83,120 CU with a 1,744-byte signature, and W8 sets cost several hundred thousand CU [R13].
 Tests cover reuse of an index with the same and with a different message, skipping ahead, forged, expired and
 expiry-0 intents, key replacement with a wrong proof, a two-level key across subtrees, and unsupported keys; five
 mutants of the index, expiry and proof rules are killed [R15]. Mutation testing of `lms-verify` led to tests that found a real defect: a truncated
