@@ -114,6 +114,21 @@ mod indexed {
         LmsKey::generate(0x0a, 8, [seed; 16], &[seed; 24])
     }
 
+    /// The maximum of 8 HSS levels is accepted (a mutant that refused it
+    /// survived the other tests), and the index concatenates all eight.
+    #[test]
+    fn eight_levels_verify_and_concatenate() {
+        let key = HssKey { levels: (0..8u8).map(|i| small(40 + i)).collect() };
+        let links: Vec<(u32, Vec<u8>)> = (0..7u32).map(|i| (i, vec![i as u8; 24])).collect();
+        let sig = key.sign(&links, 9, &[9; 24], b"m");
+        let mut want = 0u64;
+        for q in 0..7u64 {
+            want = (want << 5) | q;
+        }
+        want = (want << 5) | 9;
+        assert_eq!(hss_verify_indexed(&key.public_key(), b"m", &sig), Ok(want));
+    }
+
     #[test]
     fn index_is_q_for_one_level_and_concatenated_for_two() {
         let one = HssKey { levels: vec![small(1)] };

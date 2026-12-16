@@ -105,32 +105,36 @@ def sbf(d):
 
 
 def crates(d):
-    doc = {"generator": "cargo-mutants 27.1.0, each crate with its own tests (--features signer, release)"}
+    """Merge a full cargo-mutants run (mutants.out.old) with a later --iterate
+    run (mutants.out): each mutant keeps its most recent outcome."""
+    doc = {"generator": "cargo-mutants 27.1.0, each crate with its own tests (--features signer, release); full run, then --iterate after new tests"}
+    kinds = {"CaughtMutant": "caught", "MissedMutant": "missed", "Unviable": "unviable", "Timeout": "timeout"}
     for c in ("pq-xmss", "lms-verify"):
-        path = os.path.join(d, c, "mutants.out", "outcomes.json")
-        o = json.load(open(path))
-        names = {"caught": [], "missed": [], "unviable": [], "timeout": []}
-        for oc in o["outcomes"]:
-            summary = oc.get("summary", "")
-            scen = oc.get("scenario")
-            if not isinstance(scen, dict) or "Mutant" not in scen:
+        status = {}
+        total = None
+        for run in ("mutants.out.old", "mutants.out"):
+            path = os.path.join(d, c, run, "outcomes.json")
+            if not os.path.exists(path):
                 continue
-            m = scen["Mutant"]
-            label = f"{m.get('file', '')}: {m.get('name', '') or m.get('replacement', '')}"
-            key = {"CaughtMutant": "caught", "MissedMutant": "missed", "Unviable": "unviable", "Timeout": "timeout"}.get(summary)
-            if key:
-                names[key].append(label)
-        doc[c] = {
-            "total": o.get("total_mutants"),
-            "caught": o.get("caught", len(names["caught"])),
-            "missed": o.get("missed", len(names["missed"])),
-            "unviable": o.get("unviable", len(names["unviable"])),
-            "timeout": o.get("timeout", len(names["timeout"])),
-            "missedList": sorted(names["missed"]),
-        }
-    commit = os.path.join(d, "commit.txt")
-    if os.path.exists(commit):
-        doc["commit"] = open(commit).read().strip()
+            o = json.load(open(path))
+            if run == "mutants.out.old" or total is None:
+                total = o.get("total_mutants") if total is None else total
+            for oc in o["outcomes"]:
+                scen = oc.get("scenario")
+                if not isinstance(scen, dict) or "Mutant" not in scen:
+                    continue
+                m = scen["Mutant"]
+                key = kinds.get(oc.get("summary", ""))
+                if key:
+                    status[m.get("name") or json.dumps(m, sort_keys=True)] = key
+        count = {k: sum(1 for v in status.values() if v == k) for k in kinds.values()}
+        doc[c] = {"total": total, **count,
+                  "missedList": sorted(k for k, v in status.items() if v == "missed"),
+                  "timeoutList": sorted(k for k, v in status.items() if v == "timeout")}
+    for name in ("commit.txt", "commit-iterate.txt"):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            doc[name.replace(".txt", "").replace("-", "_")] = open(p).read().strip()
     json.dump(doc, open(os.path.join(OUT, "mutants-crates.json"), "w"), indent=2)
     return doc
 
