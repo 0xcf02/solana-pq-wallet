@@ -45,7 +45,8 @@ jobs:
       - name: Devnet evidence page and web data match the committed Devnet JSON
         run: |
           npm run devnet:md -w @0xcf02/solana-pq -- --check
-          for f in deployment devnet-evidence governance-evidence; do cmp docs/$f.json apps/web/src/data/$f.json; done
+          for f in benchmarks deployment devnet-evidence governance-evidence; do cmp docs/$f.json apps/web/src/data/$f.json; done
+          node scripts/render-readme.mjs --check
       - name: Build SDK, extension and web hub
         run: npm run build
 
