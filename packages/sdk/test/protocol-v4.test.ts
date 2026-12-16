@@ -134,3 +134,23 @@ test('monitor: escape events are decoded only from the wallet program frame', ()
   const opt = parseWalletEvents([`Program ${id} invoke [1]`, `Program data: ${b64('pq:escape-delay-set')} ${b64(u64le(0n))} ${b64(guardian.toBytes())}`, `Program ${id} success`], wallet.programId);
   assert.match(alertFor(opt[0]!, wallet.address, null)!.message, /turned off/);
 });
+
+test('rotation: a stored leaf-63 intent is not resent over a foreign pending tree (I7); a spare leaf restages', async () => {
+  const wallet = PqWallet.fromMasterSeed(seed);
+  const chain = fakeChain(wallet);
+  const tracker = new MemoryLeafTracker();
+  const client = new PqWalletClient(chain.conn, wallet, payer, { tracker, historyScan: false, ...fast });
+  // An earlier attempt stored a leaf-63 stage that never landed...
+  chain.landRotations = false;
+  await assert.rejects(client.rotateRoot(), /staged tree is not on chain/);
+  assert.equal(leafOf(chain.sent[0]!.instructions.at(-1)!), ROTATION_LEAF);
+  // ...and meanwhile a foreign tree was staged.
+  chain.landRotations = true;
+  chain.pending = { nextEpoch: 1, root: new Uint8Array(16).fill(0x42), pubSeed: new Uint8Array(16).fill(0x43) };
+  const res = await client.rotateRoot();
+  assert.equal(res.resumed, false, 'the leaf-63 intent is not resent');
+  const restage = chain.sent[1]!.instructions.at(-1)!;
+  assert.notEqual(leafOf(restage), ROTATION_LEAF);
+  assert.ok(expiryOf(restage) > 0n);
+  assert.equal(chain.epoch, 1);
+});

@@ -463,7 +463,11 @@ export class PqWalletClient {
       if (!ours) {
         const stored = await this.tracker.loadPendingRotation!(stateKey);
         let stage: TransactionInstruction;
-        if (stored && (await this.pendingStillValid(stored, state))) {
+        // Protocol v4 (I7): a stored leaf-63 stage cannot replace the foreign tree
+        // staged now, so it is never resent; its leaf stays burned and a spare
+        // leaf, with an expiry, restages.
+        const blocked = !!onChain && stored?.leaf === ROTATION_LEAF;
+        if (stored && !blocked && (await this.pendingStillValid(stored, state))) {
           stage = this.pendingInstruction(stored, state.guardian);
           resumed = true;
         } else {
