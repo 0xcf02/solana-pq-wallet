@@ -994,7 +994,7 @@ index 0000000..6517395
 +  process.exit(1);
 +});
 diff --git a/packages/sdk/src/client.ts b/packages/sdk/src/client.ts
-index b2be572..ede4fb9 100644
+index b2be572..b5c6c34 100644
 --- a/packages/sdk/src/client.ts
 +++ b/packages/sdk/src/client.ts
 @@ -12,6 +12,7 @@ import {
@@ -1224,7 +1224,7 @@ index b2be572..ede4fb9 100644
      await this.send([createAta]);
      return this.sendAction(action, [], signers);
    }
-@@ -332,41 +419,180 @@ export class PqWalletClient {
+@@ -332,41 +419,184 @@ export class PqWalletClient {
    }
  
    /**
@@ -1293,7 +1293,11 @@ index b2be572..ede4fb9 100644
 +      if (!ours) {
 +        const stored = await this.tracker.loadPendingRotation!(stateKey);
 +        let stage: TransactionInstruction;
-+        if (stored && (await this.pendingStillValid(stored, state))) {
++        // Protocol v4 (I7): a stored leaf-63 stage cannot replace the foreign tree
++        // staged now, so it is never resent; its leaf stays burned and a spare
++        // leaf, with an expiry, restages.
++        const blocked = !!onChain && stored?.leaf === ROTATION_LEAF;
++        if (stored && !blocked && (await this.pendingStillValid(stored, state))) {
 +          stage = this.pendingInstruction(stored, state.guardian);
 +          resumed = true;
 +        } else {
@@ -1434,7 +1438,7 @@ index b2be572..ede4fb9 100644
    }
  
    /**
-@@ -392,7 +618,7 @@ export class PqWalletClient {
+@@ -392,7 +622,7 @@ export class PqWalletClient {
      );
    }
  
@@ -1443,7 +1447,7 @@ index b2be572..ede4fb9 100644
    private async pendingStillValid(p: PendingIntent, state: WalletState): Promise<boolean> {
      if (p.tag !== Tag.RotateRoot || p.epoch !== state.epoch || isLeafSpent(state.spent, p.leaf)) return false;
      if (p.programId !== this.wallet.programId.toBase58()) return false;
-@@ -461,8 +687,26 @@ export class PqWalletClient {
+@@ -461,8 +691,26 @@ export class PqWalletClient {
      return tx;
    }
  
@@ -1470,7 +1474,7 @@ index b2be572..ede4fb9 100644
      const tx = await this.buildTx(ixs, extraSigners);
      const size = wireSize(tx);
      if (size > TX_PACKET_LIMIT) {
-@@ -478,16 +722,48 @@ export class PqWalletClient {
+@@ -478,16 +726,48 @@ export class PqWalletClient {
          ({ signature, raw } = await this.feePayer.submit(tx));
        }
      } catch (e) {
@@ -1526,7 +1530,7 @@ index b2be572..ede4fb9 100644
    }
  
    /**
-@@ -539,10 +815,13 @@ export class PqWalletClient {
+@@ -539,10 +819,13 @@ export class PqWalletClient {
  
    private async measure(signature: string): Promise<{ computeUnits: number | null; slot: number | null }> {
      for (let i = 0; i < 10; i++) {
@@ -1544,7 +1548,7 @@ index b2be572..ede4fb9 100644
        if (tx?.meta) return { computeUnits: tx.meta.computeUnitsConsumed ?? null, slot: tx.slot };
        await new Promise((r) => setTimeout(r, 800));
      }
-@@ -572,10 +851,12 @@ export function actionToPending(action: SignedAction): PendingIntent {
+@@ -572,10 +855,12 @@ export function actionToPending(action: SignedAction): PendingIntent {
   * the signed digest, so the PQ-signed data stays byte-identical.
   */
  export function pendingToInstruction(p: PendingIntent, guardian?: PublicKey | null): TransactionInstruction {
